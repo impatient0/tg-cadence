@@ -1,0 +1,2440 @@
+"""Async SQLite (WAL + trigram FTS5) persistence store and query layer (ADR 0002 & ADR 0003)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import enum
+import json
+import math
+import re
+import statistics
+import time
+from collections import Counter
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from tg_cadence.config import Settings
+from tg_cadence.models import (
+    IMMUTABLE_DENYLIST_CHAT_IDS,
+    AbortedDraftSummary,
+    ContactRecord,
+    InboxDialogSummary,
+    InboxStatusResponse,
+    MediaMetadata,
+    MessageOrigin,
+    MessageReaction,
+    MessageRecord,
+    OutboundJobRecord,
+    OutboundJobStatus,
+    ReadChatResponse,
+    SearchChatHistoryResponse,
+    SearchMatch,
+    StyleProfile,
+    StyleSampleTurn,
+    is_chat_visible,
+    is_denylisted_chat_id,
+)
+
+__all__ = [
+    "ChatNotAllowedError",
+    "DenylistedChatError",
+    "SqliteStore",
+]
+
+_ACTIVE_JOB_STATUSES: tuple[OutboundJobStatus, ...] = ("queued", "in_progress")
+_ABORTED_JOB_STATUSES: tuple[OutboundJobStatus, ...] = (
+    "aborted_new_message",
+    "aborted_human_takeover",
+)
+_CANCELLABLE_TARGET_STATUSES: tuple[OutboundJobStatus, ...] = (
+    "cancelled",
+    "aborted_human_takeover",
+    "aborted_new_message",
+    "failed",
+)
+_JOB_TYPE_CHECK_RE = re.compile(
+    r"\bjob_type\b[^,)]*\bCHECK\s*\(|\bCHECK\s*\([^)]*\bjob_type\b",
+    re.IGNORECASE,
+)
+_RETIRED_CONTACT_COLUMNS: frozenset[str] = frozenset(
+    {
+        "tags_json",
+        "external_peer_id",
+        "ignored",
+        "allow_write",
+        "autonomy_paused",
+        "autonomy_paused_reason",
+        "typing_patience",
+    }
+)
+_KNOWN_ORIGINS: frozenset[str] = frozenset({"human", "daemon", "peer"})
+
+_STYLE_MAX_LOOKBACK_DAYS = 365
+_STYLE_SCAN_LIMIT = 300
+_STYLE_TURN_GAP_SEC = 60
+_STYLE_SESSION_GAP_SEC = 3600
+_STYLE_PEER_PROMPT_MAX_CHARS = 80
+_STYLE_MIN_TURNS = 3
+_STYLE_MIN_SAMPLE_TURNS = 3
+_STYLE_MAX_SAMPLE_TURNS = 20
+_STYLE_DEFAULT_SAMPLE_TURNS = 8
+
+_EMOJI_UNIT = (
+    r"(?:"
+    r"[\U0001F1E6-\U0001F1FF]{2}"
+    r"|[0-9#*]\uFE0F?\u20E3"
+    r"|[\U0001F300-\U0001F3FA\U0001F400-\U0001F5FF\U0001F600-\U0001F64F"
+    r"\U0001F680-\U0001F6FF\U0001F7E0-\U0001F7EB\U0001F900-\U0001F9FF"
+    r"\U0001FA70-\U0001FAFF"
+    r"\U0001F004\U0001F0CF\U0001F18E\U0001F191-\U0001F19A"
+    r"\U0001F201-\U0001F202\U0001F21A\U0001F22F\U0001F232-\U0001F23A\U0001F250-\U0001F251"
+    r"\u231A-\u231B\u23E9-\u23F3\u23F8-\u23FA\u25FD-\u25FE\u2614-\u2615\u2648-\u2653"
+    r"\u267F\u2693\u26A1\u26AA-\u26AB\u26BD-\u26BE\u26C4-\u26C5\u26CE\u26D4\u26EA"
+    r"\u26F2-\u26F3\u26F5\u26FA\u26FD\u2705\u270A-\u270B\u2728\u274C\u274E"
+    r"\u2753-\u2755\u2757\u2764\u2795-\u2797\u27B0\u27BF\u2B1B-\u2B1C\u2B50\u2B55]"
+    r"[\uFE0F\U0001F3FB-\U0001F3FF]*[\U000E0020-\U000E007F]*"
+    r"|[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u2199\u21A9-\u21AA\u2328\u23CF"
+    r"\u24C2\u25AA-\u25AB\u25B6\u25C0\u25FB-\u25FC\u2600-\u26FF\u2700-\u27BF"
+    r"\u2934-\u2935\u2B05-\u2B07\u3030\u303D\u3297\u3299]\uFE0F[\U0001F3FB-\U0001F3FF]*"
+    r")"
+)
+_EMOJI_RE = re.compile(f"{_EMOJI_UNIT}(?:\\u200D{_EMOJI_UNIT})*")
+
+
+class _UnsetType(enum.Enum):
+    UNSET = enum.auto()
+
+
+_UNSET = _UnsetType.UNSET
+
+
+class DenylistedChatError(ValueError):
+    """Raised when reading or writing a Telegram service, OTP, Saved Messages, or denylisted chat."""
+
+
+class ChatNotAllowedError(ValueError):
+    """Raised when reading or writing a chat outside configured ALLOWED_CHAT_IDS (ADR 0006 §2)."""
+
+
+# ADR 0002 §4 & ADR 0006 §1: Canonical SQLite schema with WAL, trigram FTS5, and pure-mirror contacts.
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS contacts (
+    chat_id                INTEGER PRIMARY KEY,
+    username               TEXT,
+    display_name           TEXT NOT NULL,
+    read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+    last_human_activity_at INTEGER,
+    last_human_message_at  INTEGER,
+    created_at             INTEGER NOT NULL,
+    updated_at             INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    rowid_pk         INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id          INTEGER NOT NULL,
+    msg_id           INTEGER NOT NULL,
+    sender_id        INTEGER,
+    is_outgoing      INTEGER NOT NULL CHECK (is_outgoing IN (0, 1)),
+    origin           TEXT NOT NULL DEFAULT 'unknown'
+                     CHECK (origin IN ('human', 'daemon', 'peer', 'unknown')),
+    text             TEXT,
+    media_type       TEXT,
+    media_meta_json  TEXT,
+    reply_to_msg_id  INTEGER,
+    timestamp        INTEGER NOT NULL,
+    edited_at        INTEGER,
+    deleted_at       INTEGER,
+    reactions_json   TEXT,
+    ingested_at      INTEGER NOT NULL,
+    UNIQUE (chat_id, msg_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_chat_msgid ON messages (chat_id, msg_id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages (chat_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages (timestamp DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    text,
+    chat_id UNINDEXED,
+    msg_id UNINDEXED,
+    content='messages',
+    content_rowid='rowid_pk',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, text, chat_id, msg_id)
+    VALUES (new.rowid_pk, new.text, new.chat_id, new.msg_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text, chat_id, msg_id)
+    VALUES ('delete', old.rowid_pk, old.text, old.chat_id, old.msg_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text, chat_id, msg_id)
+    VALUES ('delete', old.rowid_pk, old.text, old.chat_id, old.msg_id);
+    INSERT INTO messages_fts(rowid, text, chat_id, msg_id)
+    VALUES (new.rowid_pk, new.text, new.chat_id, new.msg_id);
+END;
+
+CREATE TABLE IF NOT EXISTS outbound_jobs (
+    job_id            TEXT PRIMARY KEY,
+    chat_id           INTEGER NOT NULL,
+    job_type          TEXT NOT NULL,
+    bubbles_json      TEXT,
+    payload_json      TEXT,
+    up_to_msg_id      INTEGER,
+    mark_read         INTEGER NOT NULL DEFAULT 1 CHECK (mark_read IN (0, 1)),
+    patience          REAL CHECK (patience IS NULL OR (patience >= 0.0 AND patience <= 1.0)),
+    reply_to_msg_id   INTEGER,
+    status            TEXT NOT NULL CHECK (status IN (
+                          'queued', 'in_progress', 'sent', 'completed',
+                          'aborted_new_message', 'aborted_human_takeover',
+                          'cancelled', 'failed'
+                      )),
+    sent_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+    error             TEXT,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbound_jobs_chat_status
+    ON outbound_jobs (chat_id, status, created_at DESC);
+"""
+
+
+def _validate_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _resolve_now(now: int | None) -> int:
+    if now is None:
+        return int(time.time())
+    return _validate_int(now, "now")
+
+
+def _sql_casefold(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return value.casefold()
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _escape_fts5_phrase(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _build_snippet(text: str, query: str, *, radius: int = 40) -> str:
+    if not text:
+        return ""
+    folded_text = text.casefold()
+    folded_query = query.casefold()
+    match_idx = folded_text.find(folded_query)
+    if match_idx < 0:
+        max_len = (radius * 2) + len(query)
+        return text if len(text) <= max_len else text[:max_len].rstrip() + "..."
+    start = max(0, min(match_idx, len(text)) - radius)
+    end = min(len(text), max(0, match_idx) + len(query) + radius)
+    snippet = text[start:end]
+    if start > 0:
+        snippet = "..." + snippet
+    if end < len(text):
+        snippet = snippet + "..."
+    return snippet
+
+
+def _truncate_preview(text: str, max_chars: int) -> str:
+    if max_chars == 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3] + "..."
+
+
+def _truncate_peer_prompt(
+    text: str | None, max_chars: int = _STYLE_PEER_PROMPT_MAX_CHARS
+) -> str | None:
+    if text is None:
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    cutoff = max_chars - 3
+    prefix = cleaned[:cutoff]
+    last_ws = max(prefix.rfind(" "), prefix.rfind("\n"), prefix.rfind("\t"))
+    if last_ws >= max_chars // 2:
+        prefix = prefix[:last_ws]
+    return prefix.rstrip() + "..."
+
+
+def _extract_emojis(text: str) -> list[str]:
+    return _EMOJI_RE.findall(text)
+
+
+@dataclass(frozen=True, slots=True)
+class _SegmentedOwnerTurn:
+    """Internal segmented owner turn with boundary timestamps for session-gap clustering (ADR 0005 §3)."""
+
+    turn: StyleSampleTurn
+    start_ts: int
+    end_ts: int
+
+
+def _turn_dedup_key(turn: StyleSampleTurn) -> str | None:
+    if len(turn.owner_bubbles) == 1:
+        return turn.owner_bubbles[0].strip().casefold()
+    return None
+
+
+def _classify_turn_shape(turn: StyleSampleTurn) -> str:
+    """Classify turn into shape bucket for stratified StyleProfile sampling (ADR 0005 §3)."""
+    bubble_count = len(turn.owner_bubbles)
+    total_chars = sum(len(b) for b in turn.owner_bubbles)
+    max_bubble_chars = max((len(b) for b in turn.owner_bubbles), default=0)
+    # Check long_substantive before multi_bubble so multi-bubble turns > 150 chars classify as long_substantive.
+    if max_bubble_chars > 120 or total_chars > 150:
+        return "long_substantive"
+    if bubble_count >= 2:
+        return "multi_bubble"
+    if max_bubble_chars >= 26:
+        return "medium_single"
+    return "short_single"
+
+
+def _select_style_sample_turns(
+    segmented_turns: Sequence[_SegmentedOwnerTurn],
+    *,
+    max_samples: int = _STYLE_DEFAULT_SAMPLE_TURNS,
+) -> list[StyleSampleTurn]:
+    """Select shape- and session-gap-stratified turns in chronological order (ADR 0005 §3)."""
+    total = len(segmented_turns)
+    target_count = min(max_samples, total)
+    if total <= target_count:
+        return [item.turn for item in segmented_turns]
+
+    # Cluster consecutive turns separated by >= 1h (3600s) gaps into conversation sessions (ADR 0005 §3).
+    session_ids: list[int] = [0]
+    for idx in range(1, total):
+        gap_sec = segmented_turns[idx].start_ts - segmented_turns[idx - 1].end_ts
+        prev_session = session_ids[-1]
+        session_ids.append(prev_session + 1 if gap_sec >= _STYLE_SESSION_GAP_SEC else prev_session)
+    num_sessions = session_ids[-1] + 1
+
+    # Partition recent (~1/3) vs older (~2/3) by sessions when multiple sessions exist so a single
+    # dense recent thread cannot crowd out older sessions; fall back to index split for 1 session.
+    if num_sessions >= 2:
+        recent_sessions = max(1, round(num_sessions / 3))
+        split_session = num_sessions - recent_sessions
+        older_indices = [idx for idx in range(total) if session_ids[idx] < split_session]
+        recent_indices = [idx for idx in range(total) if session_ids[idx] >= split_session]
+        per_session_cap: int | None = max(1, math.ceil(target_count / num_sessions))
+    else:
+        recent_size = max(1, round(total / 3))
+        split_idx = total - recent_size
+        older_indices = list(range(0, split_idx))
+        recent_indices = list(range(split_idx, total))
+        per_session_cap = None
+
+    recent_target = min(len(recent_indices), round(target_count * 0.6))
+    older_target = target_count - recent_target
+    if older_target > len(older_indices):
+        older_target = len(older_indices)
+        recent_target = min(len(recent_indices), target_count - older_target)
+
+    shapes = [_classify_turn_shape(item.turn) for item in segmented_turns]
+    prompted_flags = [item.turn.peer_prompt is not None for item in segmented_turns]
+    dedup_keys = [_turn_dedup_key(item.turn) for item in segmented_turns]
+
+    selected_set: set[int] = set()
+    used_keys: set[str] = set()
+    session_counts: Counter[int] = Counter()
+    shape_counts: Counter[str] = Counter()
+    prompted_counts: Counter[bool] = Counter()
+    recent_picked = 0
+    older_picked = 0
+
+    def _pick_from_pool(
+        pool: list[int],
+        limit: int,
+        *,
+        prefer_latest: bool,
+        session_cap: int | None,
+        allow_duplicates: bool,
+    ) -> int:
+        if limit <= 0 or not pool:
+            return 0
+        picked_positions = [pos for pos, idx in enumerate(pool) if idx in selected_set]
+        picked_here = 0
+        pool_len = len(pool)
+
+        while picked_here < limit:
+            best_pos: int | None = None
+            best_score: tuple[int, int, int, int, int, int] | None = None
+            for pos, idx in enumerate(pool):
+                if idx in selected_set:
+                    continue
+                sess_id = session_ids[idx]
+                if session_cap is not None and session_counts[sess_id] >= session_cap:
+                    continue
+                dkey = dedup_keys[idx]
+                if not allow_duplicates and dkey is not None and dkey in used_keys:
+                    continue
+
+                shape = shapes[idx]
+                prompted = prompted_flags[idx]
+                if not picked_positions:
+                    spacing_score = pos if prefer_latest else -abs(pos - (pool_len // 2))
+                else:
+                    spacing_score = min(abs(pos - p) for p in picked_positions)
+
+                score = (
+                    1 if shape_counts[shape] == 0 else 0,
+                    -session_counts[sess_id],
+                    -prompted_counts[prompted],
+                    -shape_counts[shape],
+                    spacing_score,
+                    pos,
+                )
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_pos = pos
+
+            if best_pos is None:
+                break
+
+            chosen_idx = pool[best_pos]
+            selected_set.add(chosen_idx)
+            picked_positions.append(best_pos)
+            picked_here += 1
+            session_counts[session_ids[chosen_idx]] += 1
+            shape_counts[shapes[chosen_idx]] += 1
+            prompted_counts[prompted_flags[chosen_idx]] += 1
+            dkey = dedup_keys[chosen_idx]
+            if dkey is not None:
+                used_keys.add(dkey)
+
+        return picked_here
+
+    # Multi-pass selection: (1) capped unique per-pool, (2) uncapped unique per-pool spillover,
+    # (3) cross-pool unique spillover, (4) capped duplicate fallback, (5) uncapped duplicate fallback.
+    for session_cap, allow_duplicates, respect_targets in (
+        (per_session_cap, False, True),
+        (None, False, True),
+        (None, False, False),
+        (per_session_cap, True, True),
+        (None, True, False),
+    ):
+        if len(selected_set) >= target_count:
+            break
+        recent_need = (
+            max(0, recent_target - recent_picked)
+            if respect_targets
+            else target_count - len(selected_set)
+        )
+        recent_picked += _pick_from_pool(
+            recent_indices,
+            recent_need,
+            prefer_latest=True,
+            session_cap=session_cap,
+            allow_duplicates=allow_duplicates,
+        )
+        older_need = (
+            max(0, older_target - older_picked)
+            if respect_targets
+            else target_count - len(selected_set)
+        )
+        older_picked += _pick_from_pool(
+            older_indices,
+            older_need,
+            prefer_latest=False,
+            session_cap=session_cap,
+            allow_duplicates=allow_duplicates,
+        )
+
+    return [segmented_turns[idx].turn for idx in sorted(selected_set)]
+
+
+def _segment_owner_turns(
+    dialog_rows: Sequence[aiosqlite.Row],
+    prev_row: aiosqlite.Row | None,
+    authentic_owner_text_ids: set[int],
+) -> list[_SegmentedOwnerTurn]:
+    """Group <60s consecutive authentic owner text bubbles into turns paired with peer_prompt."""
+    turns: list[_SegmentedOwnerTurn] = []
+    current_bubbles: list[str] = []
+    current_prompt: str | None = None
+    first_owner_text_ts: int | None = None
+    last_owner_text_ts: int | None = None
+    prev_dialog_row: aiosqlite.Row | None = prev_row
+
+    def _flush() -> None:
+        nonlocal current_bubbles, current_prompt, first_owner_text_ts, last_owner_text_ts
+        if current_bubbles:
+            assert first_owner_text_ts is not None and last_owner_text_ts is not None
+            turns.append(
+                _SegmentedOwnerTurn(
+                    turn=StyleSampleTurn(peer_prompt=current_prompt, owner_bubbles=current_bubbles),
+                    start_ts=first_owner_text_ts,
+                    end_ts=last_owner_text_ts,
+                )
+            )
+        current_bubbles = []
+        current_prompt = None
+        first_owner_text_ts = None
+        last_owner_text_ts = None
+
+    for row in dialog_rows:
+        msg_id = int(row["msg_id"])
+        if msg_id in authentic_owner_text_ids:
+            bubble = (row["text"] or "").strip()
+            ts = int(row["timestamp"])
+            if (
+                current_bubbles
+                and last_owner_text_ts is not None
+                and (ts - last_owner_text_ts) < _STYLE_TURN_GAP_SEC
+            ):
+                current_bubbles.append(bubble)
+            else:
+                _flush()
+                if prev_dialog_row is not None and not bool(prev_dialog_row["is_outgoing"]):
+                    current_prompt = _truncate_peer_prompt(prev_dialog_row["text"])
+                else:
+                    current_prompt = None
+                current_bubbles = [bubble]
+                first_owner_text_ts = ts
+            last_owner_text_ts = ts
+        else:
+            if not bool(row["is_outgoing"]) or row["origin"] == "daemon":
+                _flush()
+        prev_dialog_row = row
+
+    _flush()
+    return turns
+
+
+def _build_style_descriptors(
+    turns: Sequence[StyleSampleTurn],
+    *,
+    sticker_count: int,
+    total_owner_messages: int,
+    reaction_rate: float | None,
+    top_reactions: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Map active-window owner habits to deterministic qualitative descriptors (ADR 0002 §4)."""
+    all_bubbles = [bubble for turn in turns for bubble in turn.owner_bubbles]
+    descriptors: list[str] = []
+
+    mean_bubbles = len(all_bubbles) / len(turns)
+    if mean_bubbles < 1.25:
+        descriptors.append("Usually sends single-message replies rather than multi-bubble bursts.")
+    elif mean_bubbles < 1.9:
+        descriptors.append("Occasionally splits replies into two sequential bubbles.")
+    else:
+        descriptors.append("Frequently sends multi-bubble bursts in rapid sequence.")
+
+    median_len = statistics.median(len(b) for b in all_bubbles)
+    if median_len < 30:
+        descriptors.append("Message bubbles are very brief and punchy.")
+    elif median_len <= 90:
+        descriptors.append("Message bubbles are concise and conversational.")
+    else:
+        descriptors.append("Message bubbles tend to be detailed and paragraph-style.")
+
+    alpha_bubbles = [b for b in all_bubbles if b[0].isalpha()]
+    if alpha_bubbles:
+        lowercase_frac = sum(1 for b in alpha_bubbles if b[0].islower()) / len(alpha_bubbles)
+        if lowercase_frac >= 0.7:
+            descriptors.append("Starts most messages in lowercase.")
+        elif lowercase_frac <= 0.2:
+            descriptors.append("Uses standard sentence capitalization.")
+        else:
+            descriptors.append("Uses mixed capitalization.")
+
+    period_frac = (
+        sum(1 for b in all_bubbles if b.endswith(".") and not b.endswith("..."))
+        / len(all_bubbles)
+    )
+    if period_frac >= 0.6:
+        descriptors.append("Usually ends messages with periods.")
+    elif period_frac <= 0.15:
+        descriptors.append("Rarely uses trailing periods at the end of messages.")
+    else:
+        descriptors.append("Occasionally uses trailing periods.")
+
+    emoji_counts: Counter[str] = Counter()
+    bubbles_with_emoji = 0
+    for bubble in all_bubbles:
+        emojis = _extract_emojis(bubble)
+        if emojis:
+            bubbles_with_emoji += 1
+            emoji_counts.update(emojis)
+    top_emojis = [emoji for emoji, count in emoji_counts.most_common() if count >= 2][:5]
+    emoji_rate = bubbles_with_emoji / len(all_bubbles)
+    fav_emoji_suffix = f" (favorites: {' '.join(top_emojis)})" if top_emojis else ""
+    if emoji_rate < 0.05:
+        if top_emojis:
+            descriptors.append(f"Rarely uses emojis in messages{fav_emoji_suffix}.")
+        else:
+            descriptors.append("Rarely or never uses emojis in messages.")
+    elif emoji_rate <= 0.35:
+        descriptors.append(f"Occasionally uses emojis in messages{fav_emoji_suffix}.")
+    else:
+        descriptors.append(f"Frequently uses emojis in messages{fav_emoji_suffix}.")
+
+    sticker_share = (
+        sticker_count / total_owner_messages if total_owner_messages > 0 else 0.0
+    )
+    if sticker_count == 0 or sticker_share < 0.03:
+        descriptors.append("Rarely or never sends stickers.")
+    elif sticker_share <= 0.15:
+        descriptors.append("Occasionally sends stickers.")
+    else:
+        descriptors.append("Frequently sends stickers.")
+
+    if reaction_rate is not None:
+        fav_reaction_suffix = f" (favorites: {' '.join(top_reactions)})" if top_reactions else ""
+        if reaction_rate < 0.05:
+            if top_reactions:
+                descriptors.append(f"Rarely reacts to peer messages{fav_reaction_suffix}.")
+            else:
+                descriptors.append("Rarely or never reacts to peer messages.")
+        elif reaction_rate <= 0.25:
+            descriptors.append(f"Occasionally reacts to peer messages{fav_reaction_suffix}.")
+        else:
+            descriptors.append(f"Frequently reacts to peer messages{fav_reaction_suffix}.")
+
+    return descriptors, top_emojis
+
+
+def _encode_inbox_cursor(has_msg: int, last_message_at: int, chat_id: int) -> str:
+    payload = {"h": has_msg, "ts": last_message_at, "id": chat_id}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _decode_inbox_cursor(cursor: str) -> tuple[int, int, int]:
+    if not isinstance(cursor, str) or not cursor or len(cursor) % 4 == 1:
+        raise ValueError("Invalid pagination cursor")
+    padded = cursor + ("=" * (-len(cursor) % 4))
+    try:
+        decoded = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+        obj = json.loads(decoded.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, UnicodeEncodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError("Invalid pagination cursor") from exc
+    if not isinstance(obj, dict) or set(obj.keys()) != {"h", "ts", "id"}:
+        raise ValueError("Invalid pagination cursor")
+    has_msg = _validate_int(obj["h"], "cursor.h")
+    if has_msg not in (0, 1):
+        raise ValueError("Invalid pagination cursor")
+    ts = _validate_int(obj["ts"], "cursor.ts")
+    chat_id = _validate_int(obj["id"], "cursor.id")
+    return has_msg, ts, chat_id
+
+
+def _denylist_ids(
+    owner_user_id: int | None,
+    denylisted_chat_ids: Iterable[int] = (),
+) -> list[int]:
+    id_set = set(IMMUTABLE_DENYLIST_CHAT_IDS)
+    if owner_user_id is not None:
+        id_set.add(owner_user_id)
+    id_set.update(denylisted_chat_ids)
+    return sorted(id_set)
+
+
+def _denylist_sql_clause(
+    column: str,
+    owner_user_id: int | None,
+    denylisted_chat_ids: Iterable[int] = (),
+) -> tuple[str, list[int]]:
+    ids = _denylist_ids(owner_user_id, denylisted_chat_ids)
+    placeholders = ", ".join("?" for _ in ids)
+    return f"{column} NOT IN ({placeholders})", ids
+
+
+def _visibility_sql_clause(
+    column: str,
+    owner_user_id: int | None,
+    denylisted_chat_ids: Iterable[int] = (),
+    allowed_chat_ids: Collection[int] | None = None,
+) -> tuple[str, list[int]]:
+    deny_sql, deny_params = _denylist_sql_clause(
+        column,
+        owner_user_id,
+        denylisted_chat_ids,
+    )
+    if allowed_chat_ids is None:
+        return deny_sql, deny_params
+    deny_set = set(deny_params)
+    visible_allowed = sorted(cid for cid in allowed_chat_ids if cid not in deny_set)
+    if not visible_allowed:
+        return "1 = 0", []
+    placeholders = ", ".join("?" for _ in visible_allowed)
+    return f"{deny_sql} AND {column} IN ({placeholders})", [*deny_params, *visible_allowed]
+
+
+def _row_to_contact(row: aiosqlite.Row) -> ContactRecord:
+    return ContactRecord(
+        chat_id=row["chat_id"],
+        username=row["username"],
+        display_name=row["display_name"],
+        read_inbox_max_id=row["read_inbox_max_id"],
+        last_human_activity_at=row["last_human_activity_at"],
+        last_human_message_at=row["last_human_message_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
+    raw_meta = row["media_meta_json"]
+    media_meta = MediaMetadata.model_validate_json(raw_meta) if raw_meta is not None else None
+    raw_reactions = row["reactions_json"]
+    reactions = (
+        [MessageReaction.model_validate(item) for item in json.loads(raw_reactions)]
+        if raw_reactions is not None
+        else []
+    )
+    return MessageRecord(
+        chat_id=row["chat_id"],
+        msg_id=row["msg_id"],
+        sender_id=row["sender_id"],
+        is_outgoing=bool(row["is_outgoing"]),
+        origin=row["origin"],
+        text=row["text"],
+        media_type=row["media_type"],
+        media_meta=media_meta,
+        reply_to_msg_id=row["reply_to_msg_id"],
+        timestamp=row["timestamp"],
+        edited_at=row["edited_at"],
+        deleted_at=row["deleted_at"],
+        reactions=reactions,
+        ingested_at=row["ingested_at"],
+    )
+
+
+def _row_to_outbound_job(row: aiosqlite.Row) -> OutboundJobRecord:
+    raw_bubbles = row["bubbles_json"]
+    bubbles = json.loads(raw_bubbles) if raw_bubbles is not None else None
+    raw_payload = row["payload_json"]
+    payload = json.loads(raw_payload) if raw_payload is not None else None
+    sent_msg_ids = json.loads(row["sent_msg_ids_json"])
+    return OutboundJobRecord(
+        job_id=row["job_id"],
+        chat_id=row["chat_id"],
+        job_type=row["job_type"],
+        bubbles=bubbles,
+        payload=payload,
+        up_to_msg_id=row["up_to_msg_id"],
+        mark_read=bool(row["mark_read"]),
+        patience=row["patience"],
+        reply_to_msg_id=row["reply_to_msg_id"],
+        status=row["status"],
+        sent_msg_ids=sent_msg_ids,
+        error=row["error"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+class SqliteStore:
+    """Async SQLite (WAL + trigram FTS5) repository for tg-cadence."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        owner_user_id: int | None = None,
+        human_takeover_cooldown_sec: int = 1200,
+        denylisted_chat_ids: Sequence[int] = (),
+        allowed_chat_ids: Sequence[int] | None = None,
+    ) -> None:
+        self.db_path = db_path
+        self.owner_user_id = (
+            _validate_int(owner_user_id, "owner_user_id")
+            if owner_user_id is not None
+            else None
+        )
+        cooldown = _validate_int(human_takeover_cooldown_sec, "human_takeover_cooldown_sec")
+        if cooldown < 1:
+            raise ValueError("human_takeover_cooldown_sec must be >= 1")
+        self.human_takeover_cooldown_sec = cooldown
+        self.denylisted_chat_ids: frozenset[int] = frozenset(
+            _validate_int(cid, "denylisted_chat_ids[]") for cid in denylisted_chat_ids
+        )
+        self.allowed_chat_ids: frozenset[int] | None = (
+            frozenset(_validate_int(cid, "allowed_chat_ids[]") for cid in allowed_chat_ids)
+            if allowed_chat_ids is not None
+            else None
+        )
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> SqliteStore:
+        """Construct a SqliteStore configured from validated Settings."""
+        return cls(
+            settings.db_path,
+            owner_user_id=settings.owner_user_id,
+            human_takeover_cooldown_sec=settings.human_takeover_cooldown_sec,
+            denylisted_chat_ids=settings.denylisted_chat_ids,
+            allowed_chat_ids=settings.allowed_chat_ids,
+        )
+
+    @property
+    def connection(self) -> aiosqlite.Connection:
+        """Return the active aiosqlite connection or raise RuntimeError if disconnected."""
+        if self._conn is None:
+            raise RuntimeError("SqliteStore is not connected; call connect() or use 'async with'")
+        return self._conn
+
+    async def __aenter__(self) -> SqliteStore:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def connect(self) -> None:
+        """Open the SQLite connection, apply WAL/FK PRAGMAs, register UDFs, and ensure schema."""
+        if self._conn is not None:
+            return
+
+        db_str = str(self.db_path)
+        is_memory = db_str == ":memory:" or db_str.startswith("file::memory:")
+        if not is_memory and not db_str.startswith("file:"):
+            Path(self.db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+
+        conn = await aiosqlite.connect(db_str)
+        conn.row_factory = aiosqlite.Row
+        try:
+            # ADR 0002 §4: WAL mode, 5s busy timeout, and strict foreign keys.
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            # Register Unicode casefold() because SQLite LIKE is ASCII-only (ADR 0002 §4).
+            await conn.create_function("casefold", 1, _sql_casefold, deterministic=True)
+            await conn.executescript(_SCHEMA_SQL)
+            await self._migrate_schema(conn)
+            await conn.commit()
+        except Exception:
+            await conn.close()
+            raise
+        self._conn = conn
+
+    async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
+        """Idempotently migrate pre-v1.2 SQLite schemas to ADR 0002 §4 and ADR 0006 §1."""
+        async with conn.execute("PRAGMA table_info(contacts)") as cur:
+            contact_cols = {row["name"] for row in await cur.fetchall()}
+        # ADR 0006 §1: Idempotently rebuild pre-v1.2 contacts tables to drop the 7 retired
+        # policy columns and backfill last_human_message_at from origin='human' messages.
+        if contact_cols & _RETIRED_CONTACT_COLUMNS:
+            if "last_human_message_at" in contact_cols:
+                human_msg_expr = (
+                    "COALESCE(c.last_human_message_at, ("
+                    "SELECT MAX(m.timestamp) FROM messages m "
+                    "WHERE m.chat_id = c.chat_id AND m.origin = 'human'"
+                    "))"
+                )
+            else:
+                human_msg_expr = (
+                    "(SELECT MAX(m.timestamp) FROM messages m "
+                    "WHERE m.chat_id = c.chat_id AND m.origin = 'human')"
+                )
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                await conn.execute("DROP TABLE IF EXISTS contacts_new")
+                await conn.execute(
+                    """
+                    CREATE TABLE contacts_new (
+                        chat_id                INTEGER PRIMARY KEY,
+                        username               TEXT,
+                        display_name           TEXT NOT NULL,
+                        read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+                        last_human_activity_at INTEGER,
+                        last_human_message_at  INTEGER,
+                        created_at             INTEGER NOT NULL,
+                        updated_at             INTEGER NOT NULL
+                    )
+                    """
+                )
+                await conn.execute(
+                    f"""
+                    INSERT INTO contacts_new (
+                        chat_id, username, display_name, read_inbox_max_id,
+                        last_human_activity_at, last_human_message_at,
+                        created_at, updated_at
+                    )
+                    SELECT
+                        c.chat_id,
+                        c.username,
+                        c.display_name,
+                        c.read_inbox_max_id,
+                        c.last_human_activity_at,
+                        {human_msg_expr},
+                        c.created_at,
+                        c.updated_at
+                    FROM contacts c
+                    """
+                )
+                await conn.execute("DROP TABLE contacts")
+                await conn.execute("ALTER TABLE contacts_new RENAME TO contacts")
+                await conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    await conn.rollback()
+                raise
+        elif "last_human_message_at" not in contact_cols:
+            # ADR 0006 §1: Add factual last_human_message_at and backfill from origin='human' messages.
+            await conn.execute("ALTER TABLE contacts ADD COLUMN last_human_message_at INTEGER")
+            await conn.execute(
+                """
+                UPDATE contacts
+                SET last_human_message_at = (
+                    SELECT MAX(m.timestamp)
+                    FROM messages m
+                    WHERE m.chat_id = contacts.chat_id
+                      AND m.origin = 'human'
+                )
+                """
+            )
+            await conn.commit()
+
+        async with conn.execute("PRAGMA table_info(messages)") as cur:
+            message_cols = {row["name"] for row in await cur.fetchall()}
+        if "edited_at" not in message_cols:
+            # ADR 0002 §4: Idempotently add nullable edited_at on pre-M3.1b SQLite DBs.
+            await conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER")
+            await conn.commit()
+        if "deleted_at" not in message_cols:
+            # ADR 0002 §4: Idempotently add nullable deleted_at on pre-M4.3 SQLite DBs.
+            await conn.execute("ALTER TABLE messages ADD COLUMN deleted_at INTEGER")
+            await conn.commit()
+        if "reactions_json" not in message_cols:
+            # ADR 0002 §4: Idempotently add nullable reactions_json on pre-M4.2 SQLite DBs.
+            await conn.execute("ALTER TABLE messages ADD COLUMN reactions_json TEXT")
+            await conn.commit()
+
+        async with conn.execute("PRAGMA table_info(outbound_jobs)") as cur:
+            job_cols = {row["name"] for row in await cur.fetchall()}
+        async with conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'outbound_jobs'"
+        ) as cur:
+            table_row = await cur.fetchone()
+        table_sql = table_row["sql"] if table_row is not None and table_row["sql"] else ""
+
+        has_job_type_check = bool(_JOB_TYPE_CHECK_RE.search(table_sql))
+        needs_outbound_rebuild = (
+            "abort_on_new_message" in job_cols
+            or "patience" not in job_cols
+            or "payload_json" not in job_cols
+            or has_job_type_check
+        )
+        if not needs_outbound_rebuild:
+            return
+
+        if "abort_on_new_message" in job_cols and "patience" not in job_cols:
+            patience_expr = "CASE WHEN abort_on_new_message = 0 THEN 0.0 ELSE NULL END"
+        elif "patience" in job_cols:
+            patience_expr = "patience"
+        else:
+            patience_expr = "NULL"
+        payload_expr = "payload_json" if "payload_json" in job_cols else "NULL"
+
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            await conn.execute("DROP TABLE IF EXISTS outbound_jobs_new")
+            await conn.execute(
+                """
+                CREATE TABLE outbound_jobs_new (
+                    job_id            TEXT PRIMARY KEY,
+                    chat_id           INTEGER NOT NULL,
+                    job_type          TEXT NOT NULL,
+                    bubbles_json      TEXT,
+                    payload_json      TEXT,
+                    up_to_msg_id      INTEGER,
+                    mark_read         INTEGER NOT NULL DEFAULT 1 CHECK (mark_read IN (0, 1)),
+                    patience          REAL CHECK (patience IS NULL OR (patience >= 0.0 AND patience <= 1.0)),
+                    reply_to_msg_id   INTEGER,
+                    status            TEXT NOT NULL CHECK (status IN (
+                                          'queued', 'in_progress', 'sent', 'completed',
+                                          'aborted_new_message', 'aborted_human_takeover',
+                                          'cancelled', 'failed'
+                                      )),
+                    sent_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+                    error             TEXT,
+                    created_at        INTEGER NOT NULL,
+                    updated_at        INTEGER NOT NULL
+                )
+                """
+            )
+            await conn.execute(
+                f"""
+                INSERT INTO outbound_jobs_new (
+                    job_id, chat_id, job_type, bubbles_json, payload_json, up_to_msg_id,
+                    mark_read, patience, reply_to_msg_id, status, sent_msg_ids_json,
+                    error, created_at, updated_at
+                )
+                SELECT
+                    job_id, chat_id, job_type, bubbles_json, {payload_expr}, up_to_msg_id,
+                    mark_read, {patience_expr}, reply_to_msg_id, status, sent_msg_ids_json,
+                    error, created_at, updated_at
+                FROM outbound_jobs
+                """
+            )
+            await conn.execute("DROP TABLE outbound_jobs")
+            await conn.execute("ALTER TABLE outbound_jobs_new RENAME TO outbound_jobs")
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_outbound_jobs_chat_status
+                    ON outbound_jobs (chat_id, status, created_at DESC)
+                """
+            )
+            await conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                await conn.rollback()
+            raise
+
+    async def close(self) -> None:
+        """Close the active aiosqlite connection."""
+        if self._conn is not None:
+            conn = self._conn
+            self._conn = None
+            await conn.close()
+
+    def _require_allowed_chat_id(self, chat_id: int) -> int:
+        validated = _validate_int(chat_id, "chat_id")
+        # ADR 0002 §2 & ADR 0006 §2: Denylists always take precedence over ALLOWED_CHAT_IDS.
+        if is_denylisted_chat_id(
+            validated,
+            owner_user_id=self.owner_user_id,
+            denylisted_chat_ids=self.denylisted_chat_ids,
+        ):
+            raise DenylistedChatError(f"chat_id={validated} is on the denylist")
+        if self.allowed_chat_ids is not None and validated not in self.allowed_chat_ids:
+            raise ChatNotAllowedError(f"chat_id={validated} is not in ALLOWED_CHAT_IDS")
+        return validated
+
+    def _is_human_active_recently(self, last_human_activity_at: int | None, current_now: int) -> bool:
+        if last_human_activity_at is None:
+            return False
+        return (current_now - last_human_activity_at) < self.human_takeover_cooldown_sec
+
+    async def _fetch_contact_row(
+        self, conn: aiosqlite.Connection, chat_id: int
+    ) -> ContactRecord | None:
+        async with conn.execute("SELECT * FROM contacts WHERE chat_id = ?", (chat_id,)) as cur:
+            row = await cur.fetchone()
+        return _row_to_contact(row) if row is not None else None
+
+    async def _insert_contact_row(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        chat_id: int,
+        username: str | None,
+        display_name: str,
+        read_inbox_max_id: int,
+        now_ts: int,
+    ) -> None:
+        await conn.execute(
+            """
+            INSERT INTO contacts (
+                chat_id, username, display_name, read_inbox_max_id,
+                last_human_activity_at, last_human_message_at,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)
+            """,
+            (
+                chat_id,
+                username,
+                display_name,
+                read_inbox_max_id,
+                now_ts,
+                now_ts,
+            ),
+        )
+
+    async def _update_contact_row(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        chat_id: int,
+        username: str | None,
+        display_name: str,
+        read_inbox_max_id: int,
+        now_ts: int,
+    ) -> None:
+        await conn.execute(
+            """
+            UPDATE contacts
+            SET username = ?,
+                display_name = ?,
+                read_inbox_max_id = ?,
+                updated_at = ?
+            WHERE chat_id = ?
+            """,
+            (
+                username,
+                display_name,
+                read_inbox_max_id,
+                now_ts,
+                chat_id,
+            ),
+        )
+
+    async def get_contact(self, chat_id: int) -> ContactRecord | None:
+        """Return ContactRecord for chat_id, or None if absent; rejects denylisted chat IDs."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        return await self._fetch_contact_row(conn, target_chat_id)
+
+    async def list_contacts(self) -> list[ContactRecord]:
+        """List visible non-denylisted contacts ordered deterministically."""
+        conn = self.connection
+        vis_sql, params = _visibility_sql_clause(
+            "chat_id",
+            self.owner_user_id,
+            self.denylisted_chat_ids,
+            self.allowed_chat_ids,
+        )
+        sql = f"SELECT * FROM contacts WHERE {vis_sql} ORDER BY chat_id ASC"
+        async with conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_contact(row) for row in rows]
+
+    async def upsert_contact(
+        self,
+        chat_id: int,
+        *,
+        display_name: str,
+        username: str | None | _UnsetType = _UNSET,
+        read_inbox_max_id: int | None = None,
+        now: int | None = None,
+    ) -> ContactRecord:
+        """Insert a pure-mirror contact or update profile metadata and read_inbox_max_id."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        if not isinstance(display_name, str) or not display_name.strip():
+            raise ValueError("display_name must not be empty")
+        if read_inbox_max_id is not None:
+            validated_max_id = _validate_int(read_inbox_max_id, "read_inbox_max_id")
+            if validated_max_id < 0:
+                raise ValueError("read_inbox_max_id must be >= 0")
+        else:
+            validated_max_id = None
+        ts = _resolve_now(now)
+
+        async with self._write_lock:
+            existing = await self._fetch_contact_row(conn, target_chat_id)
+            if existing is None:
+                await self._insert_contact_row(
+                    conn,
+                    chat_id=target_chat_id,
+                    username=None if username is _UNSET or not username else username,
+                    display_name=display_name,
+                    read_inbox_max_id=validated_max_id if validated_max_id is not None else 0,
+                    now_ts=ts,
+                )
+            else:
+                await self._update_contact_row(
+                    conn,
+                    chat_id=target_chat_id,
+                    username=existing.username if username is _UNSET else (username or None),
+                    display_name=display_name,
+                    read_inbox_max_id=(
+                        max(existing.read_inbox_max_id, validated_max_id)
+                        if validated_max_id is not None
+                        else existing.read_inbox_max_id
+                    ),
+                    now_ts=ts,
+                )
+            await conn.commit()
+            updated = await self._fetch_contact_row(conn, target_chat_id)
+        assert updated is not None
+        return updated
+
+    async def advance_read_inbox_max_id(
+        self,
+        chat_id: int,
+        max_id: int,
+        *,
+        now: int | None = None,
+    ) -> ContactRecord | None:
+        """Monotonically advance contacts.read_inbox_max_id from server read receipts."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        validated_max_id = _validate_int(max_id, "max_id")
+        if validated_max_id < 0:
+            raise ValueError("max_id must be >= 0")
+        ts = _resolve_now(now)
+
+        async with self._write_lock:
+            existing = await self._fetch_contact_row(conn, target_chat_id)
+            if existing is None:
+                return None
+            if validated_max_id > existing.read_inbox_max_id:
+                await conn.execute(
+                    """
+                    UPDATE contacts
+                    SET read_inbox_max_id = ?,
+                        updated_at = ?
+                    WHERE chat_id = ?
+                    """,
+                    (validated_max_id, ts, target_chat_id),
+                )
+                await conn.commit()
+                return await self._fetch_contact_row(conn, target_chat_id)
+            return existing
+
+    async def record_human_activity(
+        self,
+        chat_id: int,
+        timestamp: int,
+        *,
+        is_human_message: bool = False,
+        now: int | None = None,
+    ) -> ContactRecord | None:
+        """Persist per-chat manual owner activity timestamp and optional human message timestamp (ADR 0006 §1)."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        activity_ts = _validate_int(timestamp, "timestamp")
+        if not isinstance(is_human_message, bool):
+            raise ValueError("is_human_message must be a boolean")
+        ts = _resolve_now(now)
+
+        async with self._write_lock:
+            existing = await self._fetch_contact_row(conn, target_chat_id)
+            if existing is None:
+                return None
+            new_activity_ts = (
+                activity_ts
+                if existing.last_human_activity_at is None
+                else max(existing.last_human_activity_at, activity_ts)
+            )
+            # ADR 0006 §1: Update last_human_message_at strictly for manual outgoing messages, never read receipts.
+            if is_human_message:
+                new_human_message_ts: int | None = (
+                    activity_ts
+                    if existing.last_human_message_at is None
+                    else max(existing.last_human_message_at, activity_ts)
+                )
+            else:
+                new_human_message_ts = existing.last_human_message_at
+
+            await conn.execute(
+                """
+                UPDATE contacts
+                SET last_human_activity_at = ?,
+                    last_human_message_at = ?,
+                    updated_at = ?
+                WHERE chat_id = ?
+                """,
+                (new_activity_ts, new_human_message_ts, ts, target_chat_id),
+            )
+            await conn.commit()
+            return await self._fetch_contact_row(conn, target_chat_id)
+
+    async def upsert_message(self, message: MessageRecord) -> None:
+        """Idempotently insert or update a single message without altering read_inbox_max_id."""
+        await self.upsert_messages([message])
+
+    async def upsert_messages(self, messages: Sequence[MessageRecord]) -> int:
+        """Idempotently mirror a batch of messages without altering read_inbox_max_id."""
+        conn = self.connection
+        if not messages:
+            return 0
+
+        params_batch: list[tuple[Any, ...]] = []
+        for message in messages:
+            self._require_allowed_chat_id(message.chat_id)
+            media_meta_json = (
+                message.media_meta.model_dump_json() if message.media_meta is not None else None
+            )
+            reactions_json = (
+                json.dumps([r.model_dump() for r in message.reactions], ensure_ascii=False)
+                if message.reactions
+                else None
+            )
+            params_batch.append(
+                (
+                    message.chat_id,
+                    message.msg_id,
+                    message.sender_id,
+                    int(message.is_outgoing),
+                    message.origin,
+                    message.text,
+                    message.media_type,
+                    media_meta_json,
+                    message.reply_to_msg_id,
+                    message.timestamp,
+                    message.edited_at,
+                    message.deleted_at,
+                    reactions_json,
+                    message.ingested_at,
+                )
+            )
+
+        sql = """
+        INSERT INTO messages (
+            chat_id, msg_id, sender_id, is_outgoing, origin,
+            text, media_type, media_meta_json, reply_to_msg_id,
+            timestamp, edited_at, deleted_at, reactions_json, ingested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+            sender_id = excluded.sender_id,
+            is_outgoing = excluded.is_outgoing,
+            origin = CASE
+                WHEN messages.origin IN ('human', 'daemon', 'peer') AND excluded.origin = 'unknown'
+                THEN messages.origin
+                ELSE excluded.origin
+            END,
+            text = excluded.text,
+            media_type = excluded.media_type,
+            media_meta_json = excluded.media_meta_json,
+            reply_to_msg_id = excluded.reply_to_msg_id,
+            timestamp = excluded.timestamp,
+            edited_at = COALESCE(excluded.edited_at, messages.edited_at),
+            deleted_at = COALESCE(excluded.deleted_at, messages.deleted_at),
+            reactions_json = excluded.reactions_json,
+            ingested_at = excluded.ingested_at
+        """
+
+        async with self._write_lock:
+            await conn.executemany(sql, params_batch)
+            await conn.commit()
+        return len(params_batch)
+
+    async def mark_messages_deleted(
+        self,
+        msg_ids: Sequence[int],
+        *,
+        chat_id: int | None = None,
+        deleted_at: int | None = None,
+    ) -> int:
+        """Soft-delete stored messages by stamping deleted_at when currently NULL (ADR 0002 §4)."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id) if chat_id is not None else None
+        unique_ids = list(
+            dict.fromkeys(_validate_int(mid, "msg_ids[]") for mid in msg_ids)
+        )
+        if not unique_ids:
+            return 0
+        ts = _resolve_now(deleted_at)
+
+        updated = 0
+        chunk_size = 500
+        async with self._write_lock:
+            for idx in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[idx : idx + chunk_size]
+                placeholders = ", ".join("?" for _ in chunk)
+                if target_chat_id is not None:
+                    sql = f"""
+                    UPDATE messages
+                    SET deleted_at = ?
+                    WHERE chat_id = ?
+                      AND msg_id IN ({placeholders})
+                      AND deleted_at IS NULL
+                    """
+                    params: list[Any] = [ts, target_chat_id, *chunk]
+                else:
+                    vis_sql, vis_params = _visibility_sql_clause(
+                        "chat_id",
+                        self.owner_user_id,
+                        self.denylisted_chat_ids,
+                        self.allowed_chat_ids,
+                    )
+                    sql = f"""
+                    UPDATE messages
+                    SET deleted_at = ?
+                    WHERE chat_id > 0
+                      AND {vis_sql}
+                      AND msg_id IN ({placeholders})
+                      AND deleted_at IS NULL
+                    """
+                    params = [ts, *vis_params, *chunk]
+
+                async with conn.execute(sql, params) as cur:
+                    if cur.rowcount is not None and cur.rowcount > 0:
+                        updated += cur.rowcount
+            await conn.commit()
+        return updated
+
+    async def update_message_reactions(
+        self,
+        chat_id: int,
+        msg_id: int,
+        reactions: Sequence[MessageReaction],
+    ) -> MessageRecord | None:
+        """Update reactions_json on an existing mirrored message without clobbering other columns."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        target_msg_id = _validate_int(msg_id, "msg_id")
+        if target_msg_id <= 0:
+            raise ValueError("msg_id must be a positive integer")
+        validated = [
+            r if isinstance(r, MessageReaction) else MessageReaction.model_validate(r)
+            for r in reactions
+        ]
+        reactions_json = (
+            json.dumps([r.model_dump() for r in validated], ensure_ascii=False)
+            if validated
+            else None
+        )
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE messages
+                SET reactions_json = ?
+                WHERE chat_id = ? AND msg_id = ?
+                """,
+                (reactions_json, target_chat_id, target_msg_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            await conn.commit()
+            async with conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?",
+                (target_chat_id, target_msg_id),
+            ) as fetch_cur:
+                row = await fetch_cur.fetchone()
+        return _row_to_message(row) if row is not None else None
+
+    async def get_message(self, chat_id: int, msg_id: int) -> MessageRecord | None:
+        """Return mirrored MessageRecord for (chat_id, msg_id) or None; enforces denylist."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        target_msg_id = _validate_int(msg_id, "msg_id")
+        async with conn.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?",
+            (target_chat_id, target_msg_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_message(row) if row is not None else None
+
+    async def count_messages_after(self, chat_id: int, msg_id: int) -> int:
+        """Count non-deleted mirrored messages in chat_id with msg_id > msg_id; enforces denylist."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        target_msg_id = _validate_int(msg_id, "msg_id")
+        # ADR 0002 §4: Exclude soft-deleted rows so deleted messages do not inflate edit-wake depth.
+        async with conn.execute(
+            "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND msg_id > ? AND deleted_at IS NULL",
+            (target_chat_id, target_msg_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    async def _count_unread_messages(
+        self, conn: aiosqlite.Connection, chat_id: int, read_inbox_max_id: int
+    ) -> int:
+        # ADR 0002 §4–5: Server-truth unread count from contacts.read_inbox_max_id, excluding soft-deleted rows.
+        async with conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM messages
+            WHERE chat_id = ? AND is_outgoing = 0 AND msg_id > ? AND deleted_at IS NULL
+            """,
+            (chat_id, read_inbox_max_id),
+        ) as cur:
+            unread_row = await cur.fetchone()
+        return int(unread_row["cnt"]) if unread_row is not None else 0
+
+    async def get_unread_count(
+        self,
+        chat_id: int,
+        *,
+        read_inbox_max_id: int | None = None,
+    ) -> int:
+        """Return server-truth unread incoming message count for a non-denylisted chat."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        if read_inbox_max_id is None:
+            contact = await self._fetch_contact_row(conn, target_chat_id)
+            effective_max_id = contact.read_inbox_max_id if contact is not None else 0
+        else:
+            effective_max_id = _validate_int(read_inbox_max_id, "read_inbox_max_id")
+            if effective_max_id < 0:
+                raise ValueError("read_inbox_max_id must be >= 0")
+        return await self._count_unread_messages(conn, target_chat_id, effective_max_id)
+
+    async def get_last_aborted_draft(self, chat_id: int) -> AbortedDraftSummary | None:
+        """Return the latest post-delivery aborted send_message draft for chat_id, if any."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        return await self._compute_last_aborted_draft(conn, target_chat_id)
+
+    async def _compute_last_aborted_draft(
+        self, conn: aiosqlite.Connection, chat_id: int
+    ) -> AbortedDraftSummary | None:
+        async with conn.execute(
+            """
+            SELECT *
+            FROM outbound_jobs
+            WHERE chat_id = ?
+              AND job_type = 'send_message'
+              AND status IN ('sent', 'aborted_new_message', 'aborted_human_takeover')
+            ORDER BY updated_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (chat_id,),
+        ) as cur:
+            latest_row = await cur.fetchone()
+
+        if latest_row is None:
+            return None
+
+        latest_job = _row_to_outbound_job(latest_row)
+        if latest_job.status not in _ABORTED_JOB_STATUSES:
+            return None
+
+        # Suppress stale aborted draft if a later outgoing message was delivered after the abort.
+        if latest_job.sent_msg_ids:
+            placeholders = ", ".join("?" for _ in latest_job.sent_msg_ids)
+            sql = (
+                f"SELECT MAX(timestamp) AS max_ts FROM messages "
+                f"WHERE chat_id = ? AND is_outgoing = 1 AND msg_id NOT IN ({placeholders})"
+            )
+            params: list[Any] = [chat_id, *latest_job.sent_msg_ids]
+        else:
+            sql = "SELECT MAX(timestamp) AS max_ts FROM messages WHERE chat_id = ? AND is_outgoing = 1"
+            params = [chat_id]
+
+        async with conn.execute(sql, params) as cur:
+            delivered_row = await cur.fetchone()
+        max_delivered_ts = delivered_row["max_ts"] if delivered_row is not None else None
+        if max_delivered_ts is not None and max_delivered_ts > latest_job.updated_at:
+            return None
+
+        bubbles = latest_job.bubbles or []
+        sent_count = len(latest_job.sent_msg_ids)
+        return AbortedDraftSummary(
+            job_id=latest_job.job_id,
+            status=latest_job.status,
+            sent_bubbles=bubbles[:sent_count],
+            unsent_bubbles=bubbles[sent_count:],
+        )
+
+    async def read_chat(
+        self,
+        chat_id: int,
+        limit: int = 30,
+        before_msg_id: int | None = None,
+        around_msg_id: int | None = None,
+        after_msg_id: int | None = None,
+        *,
+        now: int | None = None,
+    ) -> ReadChatResponse:
+        """Read ordered messages for chat_id with pagination, unread count, and outbound state."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        validated_limit = _validate_int(limit, "limit")
+        if validated_limit < 1:
+            raise ValueError("limit must be >= 1")
+        if sum(cursor is not None for cursor in (before_msg_id, around_msg_id, after_msg_id)) > 1:
+            raise ValueError(
+                "Cannot specify more than one of before_msg_id, around_msg_id, and after_msg_id"
+            )
+        if before_msg_id is not None:
+            before_msg_id = _validate_int(before_msg_id, "before_msg_id")
+        if around_msg_id is not None:
+            around_msg_id = _validate_int(around_msg_id, "around_msg_id")
+        if after_msg_id is not None:
+            after_msg_id = _validate_int(after_msg_id, "after_msg_id")
+
+        current_now = _resolve_now(now)
+        contact = await self._fetch_contact_row(conn, target_chat_id)
+        read_inbox_max_id = contact.read_inbox_max_id if contact is not None else 0
+
+        if around_msg_id is not None:
+            async with conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE chat_id = ? AND msg_id < ?
+                ORDER BY msg_id DESC
+                LIMIT ?
+                """,
+                (target_chat_id, around_msg_id, validated_limit),
+            ) as cur:
+                older_rows_desc = await cur.fetchall()
+            async with conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE chat_id = ? AND msg_id >= ?
+                ORDER BY msg_id ASC
+                LIMIT ?
+                """,
+                (target_chat_id, around_msg_id, validated_limit),
+            ) as cur:
+                newer_rows = await cur.fetchall()
+
+            older_rows = list(reversed(older_rows_desc))
+            older_target = (validated_limit - 1) // 2
+            take_older = min(len(older_rows), older_target)
+            take_newer = min(len(newer_rows), validated_limit - take_older)
+            if take_older + take_newer < validated_limit:
+                if len(older_rows) > take_older:
+                    take_older = min(len(older_rows), validated_limit - take_newer)
+                elif len(newer_rows) > take_newer:
+                    take_newer = min(len(newer_rows), validated_limit - take_older)
+
+            selected_rows = older_rows[len(older_rows) - take_older :] + newer_rows[:take_newer]
+            messages = [_row_to_message(row) for row in selected_rows]
+            if messages:
+                async with conn.execute(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = ? AND msg_id < ?) AS has_more",
+                    (target_chat_id, messages[0].msg_id),
+                ) as cur:
+                    more_row = await cur.fetchone()
+                has_more = bool(more_row["has_more"]) if more_row is not None else False
+            else:
+                has_more = False
+            next_before_msg_id = messages[0].msg_id if (has_more and messages) else None
+            next_after_msg_id = None
+        elif after_msg_id is not None:
+            async with conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE chat_id = ? AND msg_id > ?
+                ORDER BY msg_id ASC
+                LIMIT ?
+                """,
+                (target_chat_id, after_msg_id, validated_limit + 1),
+            ) as cur:
+                rows_asc = await cur.fetchall()
+            has_more = len(rows_asc) > validated_limit
+            selected_asc = rows_asc[:validated_limit]
+            messages = [_row_to_message(row) for row in selected_asc]
+            next_before_msg_id = None
+            next_after_msg_id = messages[-1].msg_id if (has_more and messages) else None
+        else:
+            if before_msg_id is not None:
+                sql = """
+                SELECT * FROM messages
+                WHERE chat_id = ? AND msg_id < ?
+                ORDER BY msg_id DESC
+                LIMIT ?
+                """
+                params: tuple[Any, ...] = (target_chat_id, before_msg_id, validated_limit + 1)
+            else:
+                sql = """
+                SELECT * FROM messages
+                WHERE chat_id = ?
+                ORDER BY msg_id DESC
+                LIMIT ?
+                """
+                params = (target_chat_id, validated_limit + 1)
+
+            async with conn.execute(sql, params) as cur:
+                rows_desc = await cur.fetchall()
+            has_more = len(rows_desc) > validated_limit
+            selected_desc = rows_desc[:validated_limit]
+            messages = [_row_to_message(row) for row in reversed(selected_desc)]
+            next_before_msg_id = messages[0].msg_id if (has_more and messages) else None
+            next_after_msg_id = None
+
+        unread_count = await self._count_unread_messages(conn, target_chat_id, read_inbox_max_id)
+
+        async with conn.execute(
+            """
+            SELECT *
+            FROM outbound_jobs
+            WHERE chat_id = ? AND status IN ('queued', 'in_progress')
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (target_chat_id,),
+        ) as cur:
+            active_job_row = await cur.fetchone()
+        active_outbound_job = (
+            _row_to_outbound_job(active_job_row) if active_job_row is not None else None
+        )
+
+        last_aborted_draft = await self._compute_last_aborted_draft(conn, target_chat_id)
+
+        return ReadChatResponse(
+            chat_id=target_chat_id,
+            display_name=contact.display_name if contact is not None else str(target_chat_id),
+            username=contact.username if contact is not None else None,
+            unread_count=unread_count,
+            human_active_in_chat_recently=(
+                self._is_human_active_recently(contact.last_human_activity_at, current_now)
+                if contact is not None
+                else False
+            ),
+            last_human_message_at=(
+                contact.last_human_message_at if contact is not None else None
+            ),
+            active_outbound_job=active_outbound_job,
+            last_aborted_draft=last_aborted_draft,
+            messages=messages,
+            has_more=has_more,
+            next_before_msg_id=next_before_msg_id,
+            next_after_msg_id=next_after_msg_id,
+        )
+
+    async def get_inbox_status(
+        self,
+        *,
+        limit: int = 20,
+        cursor: str | None = None,
+        unread_only: bool = False,
+        chat_ids: Sequence[int] | None = None,
+        since: int | None = None,
+        include_preview: bool = True,
+        preview_chars: int = 120,
+        now: int | None = None,
+    ) -> InboxStatusResponse:
+        """Return cursor-paginated inbox summary across visible non-denylisted contacts."""
+        conn = self.connection
+        validated_limit = _validate_int(limit, "limit")
+        if validated_limit < 1:
+            raise ValueError("limit must be >= 1")
+        validated_preview_chars = _validate_int(preview_chars, "preview_chars")
+        if validated_preview_chars < 0:
+            raise ValueError("preview_chars must be >= 0")
+        if since is not None:
+            since = _validate_int(since, "since")
+
+        cursor_tuple = _decode_inbox_cursor(cursor) if cursor is not None else None
+        current_now = _resolve_now(now)
+
+        vis_sql, vis_params = _visibility_sql_clause(
+            "c.chat_id",
+            self.owner_user_id,
+            self.denylisted_chat_ids,
+            self.allowed_chat_ids,
+        )
+        inner_clauses = [vis_sql]
+        inner_params: list[Any] = list(vis_params)
+
+        if chat_ids is not None:
+            allowed_filter_ids: list[int] = []
+            for raw_id in chat_ids:
+                cid = _validate_int(raw_id, "chat_ids[]")
+                if is_chat_visible(
+                    cid,
+                    owner_user_id=self.owner_user_id,
+                    denylisted_chat_ids=self.denylisted_chat_ids,
+                    allowed_chat_ids=self.allowed_chat_ids,
+                ):
+                    if cid not in allowed_filter_ids:
+                        allowed_filter_ids.append(cid)
+            if not allowed_filter_ids:
+                inner_clauses.append("1 = 0")
+            else:
+                placeholders = ", ".join("?" for _ in allowed_filter_ids)
+                inner_clauses.append(f"c.chat_id IN ({placeholders})")
+                inner_params.extend(allowed_filter_ids)
+
+        outer_clauses: list[str] = []
+        outer_params: list[Any] = []
+
+        if unread_only:
+            outer_clauses.append("unread_count > 0")
+        if since is not None:
+            outer_clauses.append("last_message_at IS NOT NULL AND last_message_at >= ?")
+            outer_params.append(since)
+        if cursor_tuple is not None:
+            outer_clauses.append("(sort_has_msg, sort_ts, chat_id) < (?, ?, ?)")
+            outer_params.extend(cursor_tuple)
+
+        outer_where = f"WHERE {' AND '.join(outer_clauses)}" if outer_clauses else ""
+
+        # ADR 0002 §4 & ADR 0006 §4: Exclude soft-deleted rows; emit pure-mirror columns only.
+        sql = f"""
+        WITH contact_stats AS (
+            SELECT
+                c.chat_id,
+                c.username,
+                c.display_name,
+                c.last_human_activity_at,
+                c.last_human_message_at,
+                (
+                    SELECT COUNT(*)
+                    FROM messages m_unread
+                    WHERE m_unread.chat_id = c.chat_id
+                      AND m_unread.is_outgoing = 0
+                      AND m_unread.msg_id > c.read_inbox_max_id
+                      AND m_unread.deleted_at IS NULL
+                ) AS unread_count,
+                EXISTS (
+                    SELECT 1
+                    FROM outbound_jobs oj
+                    WHERE oj.chat_id = c.chat_id
+                      AND oj.status IN ('queued', 'in_progress')
+                ) AS has_pending_outbound,
+                (
+                    SELECT m_last.rowid_pk
+                    FROM messages m_last
+                    WHERE m_last.chat_id = c.chat_id
+                      AND m_last.deleted_at IS NULL
+                    ORDER BY m_last.timestamp DESC, m_last.msg_id DESC
+                    LIMIT 1
+                ) AS last_msg_rowid
+            FROM contacts c
+            WHERE {' AND '.join(inner_clauses)}
+        ),
+        dialog_rows AS (
+            SELECT
+                cs.*,
+                m.timestamp AS last_message_at,
+                m.is_outgoing AS last_message_outgoing,
+                m.origin AS last_message_origin,
+                m.text AS last_message_text,
+                m.media_type AS last_message_media_type,
+                m.media_meta_json AS last_message_media_meta_json,
+                CASE WHEN m.timestamp IS NOT NULL THEN 1 ELSE 0 END AS sort_has_msg,
+                COALESCE(m.timestamp, 0) AS sort_ts
+            FROM contact_stats cs
+            LEFT JOIN messages m ON m.rowid_pk = cs.last_msg_rowid
+        )
+        SELECT *
+        FROM dialog_rows
+        {outer_where}
+        ORDER BY sort_has_msg DESC, sort_ts DESC, chat_id DESC
+        LIMIT ?
+        """
+
+        async with conn.execute(sql, [*inner_params, *outer_params, validated_limit + 1]) as cur:
+            rows = await cur.fetchall()
+
+        has_more = len(rows) > validated_limit
+        selected_rows = rows[:validated_limit]
+
+        dialogs: list[InboxDialogSummary] = []
+        for row in selected_rows:
+            last_message_at = row["last_message_at"]
+            last_message_outgoing = (
+                bool(row["last_message_outgoing"])
+                if row["last_message_outgoing"] is not None
+                else None
+            )
+            last_message_origin: MessageOrigin | None = row["last_message_origin"]
+            preview: str | None = None
+            if include_preview and last_message_at is not None:
+                raw_meta = row["last_message_media_meta_json"]
+                media_meta = (
+                    MediaMetadata.model_validate_json(raw_meta)
+                    if raw_meta is not None
+                    else None
+                )
+                msg_stub = MessageRecord(
+                    chat_id=row["chat_id"],
+                    msg_id=1,
+                    is_outgoing=bool(row["last_message_outgoing"]),
+                    origin=last_message_origin or "unknown",
+                    text=row["last_message_text"],
+                    media_type=row["last_message_media_type"],
+                    media_meta=media_meta,
+                    timestamp=last_message_at,
+                    ingested_at=last_message_at,
+                )
+                preview = _truncate_preview(msg_stub.rendered_text(), validated_preview_chars)
+
+            dialogs.append(
+                InboxDialogSummary(
+                    chat_id=row["chat_id"],
+                    display_name=row["display_name"],
+                    username=row["username"],
+                    unread_count=int(row["unread_count"]),
+                    has_pending_outbound=bool(row["has_pending_outbound"]),
+                    human_active_in_chat_recently=self._is_human_active_recently(
+                        row["last_human_activity_at"], current_now
+                    ),
+                    last_human_message_at=row["last_human_message_at"],
+                    last_message_at=last_message_at,
+                    last_message_outgoing=last_message_outgoing,
+                    last_message_origin=last_message_origin,
+                    last_message_preview=preview,
+                )
+            )
+
+        next_cursor: str | None = None
+        if has_more and selected_rows:
+            last_row = selected_rows[-1]
+            next_cursor = _encode_inbox_cursor(
+                int(last_row["sort_has_msg"]),
+                int(last_row["sort_ts"]),
+                int(last_row["chat_id"]),
+            )
+
+        global_vis_sql, global_vis_params = _visibility_sql_clause(
+            "chat_id",
+            self.owner_user_id,
+            self.denylisted_chat_ids,
+            self.allowed_chat_ids,
+        )
+        async with conn.execute(
+            f"SELECT MAX(last_human_activity_at) AS max_ts FROM contacts WHERE {global_vis_sql}",
+            global_vis_params,
+        ) as cur:
+            activity_row = await cur.fetchone()
+        last_human_activity_at = (
+            activity_row["max_ts"] if activity_row is not None else None
+        )
+
+        return InboxStatusResponse(
+            last_human_activity_at=last_human_activity_at,
+            dialogs=dialogs,
+            next_cursor=next_cursor,
+        )
+
+    async def search_chat_history(
+        self,
+        chat_id: int,
+        query: str,
+        limit: int = 10,
+    ) -> SearchChatHistoryResponse:
+        """Search messages strictly within chat_id using trigram FTS5 (>=3 chars) or LIKE (<3)."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        if not isinstance(query, str):
+            raise ValueError("query must be a string")
+        validated_limit = _validate_int(limit, "limit")
+        if validated_limit < 1:
+            raise ValueError("limit must be >= 1")
+
+        stripped = query.strip()
+        if not stripped or "\x00" in query:
+            return SearchChatHistoryResponse(chat_id=target_chat_id, query=query, matches=[])
+
+        matches: list[SearchMatch] = []
+        if len(stripped) >= 3:
+            fts_expr = _escape_fts5_phrase(stripped)
+            sql = """
+            SELECT
+                m.msg_id,
+                m.timestamp,
+                m.origin,
+                m.is_outgoing,
+                m.text,
+                snippet(messages_fts, 0, '', '', '...', 48) AS fts_snippet
+            FROM messages_fts
+            JOIN messages m ON m.rowid_pk = messages_fts.rowid
+            WHERE m.chat_id = ?
+              AND m.deleted_at IS NULL
+              AND messages_fts MATCH ?
+            ORDER BY m.timestamp DESC, m.msg_id DESC
+            LIMIT ?
+            """
+            async with conn.execute(sql, (target_chat_id, fts_expr, validated_limit)) as cur:
+                rows = await cur.fetchall()
+            for row in rows:
+                text = row["text"]
+                snippet = row["fts_snippet"] or _build_snippet(text or "", stripped)
+                matches.append(
+                    SearchMatch(
+                        msg_id=row["msg_id"],
+                        timestamp=row["timestamp"],
+                        origin=row["origin"],
+                        is_outgoing=bool(row["is_outgoing"]),
+                        text=text,
+                        snippet=snippet,
+                    )
+                )
+        else:
+            # ADR 0002 §4: <3-char fallback with escaped wildcards and Unicode casefold().
+            like_pattern = f"%{_escape_like(stripped.casefold())}%"
+            sql = """
+            SELECT
+                msg_id,
+                timestamp,
+                origin,
+                is_outgoing,
+                text
+            FROM messages
+            WHERE chat_id = ?
+              AND deleted_at IS NULL
+              AND text IS NOT NULL
+              AND casefold(text) LIKE ? ESCAPE '\\'
+            ORDER BY timestamp DESC, msg_id DESC
+            LIMIT ?
+            """
+            async with conn.execute(sql, (target_chat_id, like_pattern, validated_limit)) as cur:
+                rows = await cur.fetchall()
+            for row in rows:
+                text = row["text"]
+                matches.append(
+                    SearchMatch(
+                        msg_id=row["msg_id"],
+                        timestamp=row["timestamp"],
+                        origin=row["origin"],
+                        is_outgoing=bool(row["is_outgoing"]),
+                        text=text,
+                        snippet=_build_snippet(text or "", stripped),
+                    )
+                )
+
+        return SearchChatHistoryResponse(chat_id=target_chat_id, query=query, matches=matches)
+
+    async def create_outbound_job(self, job: OutboundJobRecord) -> OutboundJobRecord:
+        """Persist a new OutboundJobRecord after verifying chat_id is not denylisted."""
+        conn = self.connection
+        self._require_allowed_chat_id(job.chat_id)
+        bubbles_json = json.dumps(job.bubbles, ensure_ascii=False) if job.bubbles is not None else None
+        payload_json = json.dumps(job.payload, ensure_ascii=False) if job.payload is not None else None
+        sent_msg_ids_json = json.dumps(job.sent_msg_ids)
+
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO outbound_jobs (
+                    job_id, chat_id, job_type, bubbles_json, payload_json, up_to_msg_id,
+                    mark_read, patience, reply_to_msg_id,
+                    status, sent_msg_ids_json, error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.job_id,
+                    job.chat_id,
+                    job.job_type,
+                    bubbles_json,
+                    payload_json,
+                    job.up_to_msg_id,
+                    int(job.mark_read),
+                    job.patience,
+                    job.reply_to_msg_id,
+                    job.status,
+                    sent_msg_ids_json,
+                    job.error,
+                    job.created_at,
+                    job.updated_at,
+                ),
+            )
+            await conn.commit()
+        return job
+
+    async def get_outbound_job(self, job_id: str) -> OutboundJobRecord | None:
+        """Fetch an outbound job by job_id; raises DenylistedChatError if row is denylisted."""
+        conn = self.connection
+        async with conn.execute("SELECT * FROM outbound_jobs WHERE job_id = ?", (job_id,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        self._require_allowed_chat_id(row["chat_id"])
+        return _row_to_outbound_job(row)
+
+    async def update_outbound_job(
+        self,
+        job_id: str,
+        *,
+        status: OutboundJobStatus | None = None,
+        sent_msg_ids: Sequence[int] | None = None,
+        error: str | None | _UnsetType = _UNSET,
+        updated_at: int | None = None,
+    ) -> OutboundJobRecord | None:
+        """Update status, sent_msg_ids, error, or updated_at on an existing outbound job."""
+        conn = self.connection
+        ts = _resolve_now(updated_at)
+
+        async with self._write_lock:
+            async with conn.execute("SELECT * FROM outbound_jobs WHERE job_id = ?", (job_id,)) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None
+
+            existing = _row_to_outbound_job(row)
+            self._require_allowed_chat_id(existing.chat_id)
+
+            new_sent_msg_ids = (
+                [_validate_int(mid, "sent_msg_ids[]") for mid in sent_msg_ids]
+                if sent_msg_ids is not None
+                else existing.sent_msg_ids
+            )
+            new_error = existing.error if error is _UNSET else error
+            updated = existing.model_copy(
+                update={
+                    "status": status if status is not None else existing.status,
+                    "sent_msg_ids": new_sent_msg_ids,
+                    "error": new_error,
+                    "updated_at": ts,
+                }
+            )
+            # Re-validate updated fields against OutboundJobRecord Literal/model constraints.
+            updated = OutboundJobRecord.model_validate(updated.model_dump())
+
+            await conn.execute(
+                """
+                UPDATE outbound_jobs
+                SET status = ?,
+                    sent_msg_ids_json = ?,
+                    error = ?,
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    updated.status,
+                    json.dumps(updated.sent_msg_ids),
+                    updated.error,
+                    updated.updated_at,
+                    job_id,
+                ),
+            )
+            await conn.commit()
+        return updated
+
+    async def list_active_outbound_jobs(
+        self, chat_id: int | None = None
+    ) -> list[OutboundJobRecord]:
+        """Return queued or in_progress outbound jobs in FIFO creation order."""
+        conn = self.connection
+        clauses = ["status IN ('queued', 'in_progress')"]
+        params: list[Any] = []
+        if chat_id is not None:
+            target_chat_id = self._require_allowed_chat_id(chat_id)
+            clauses.append("chat_id = ?")
+            params.append(target_chat_id)
+        else:
+            vis_sql, vis_params = _visibility_sql_clause(
+                "chat_id",
+                self.owner_user_id,
+                self.denylisted_chat_ids,
+                self.allowed_chat_ids,
+            )
+            clauses.append(vis_sql)
+            params.extend(vis_params)
+
+        sql = f"""
+        SELECT *
+        FROM outbound_jobs
+        WHERE {' AND '.join(clauses)}
+        ORDER BY created_at ASC, rowid ASC
+        """
+        async with conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [_row_to_outbound_job(row) for row in rows]
+
+    async def cancel_active_outbound_jobs(
+        self,
+        chat_id: int | None = None,
+        *,
+        status: OutboundJobStatus = "cancelled",
+        error: str | None = None,
+        updated_at: int | None = None,
+    ) -> list[OutboundJobRecord]:
+        """Transition all queued/in_progress jobs (scoped or global) to a terminal abort/cancel status."""
+        conn = self.connection
+        if status not in _CANCELLABLE_TARGET_STATUSES:
+            raise ValueError(
+                f"status must be one of {_CANCELLABLE_TARGET_STATUSES}, got {status!r}"
+            )
+        ts = _resolve_now(updated_at)
+
+        clauses = ["status IN ('queued', 'in_progress')"]
+        where_params: list[Any] = []
+        if chat_id is not None:
+            target_chat_id = self._require_allowed_chat_id(chat_id)
+            clauses.append("chat_id = ?")
+            where_params.append(target_chat_id)
+        else:
+            vis_sql, vis_params = _visibility_sql_clause(
+                "chat_id",
+                self.owner_user_id,
+                self.denylisted_chat_ids,
+                self.allowed_chat_ids,
+            )
+            clauses.append(vis_sql)
+            where_params.extend(vis_params)
+
+        where_sql = " AND ".join(clauses)
+        async with self._write_lock:
+            async with conn.execute(
+                f"SELECT * FROM outbound_jobs WHERE {where_sql} ORDER BY created_at ASC, rowid ASC",
+                where_params,
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                return []
+
+            set_clauses = ["status = ?"]
+            update_params: list[Any] = [status]
+            if error is not None:
+                set_clauses.append("error = ?")
+                update_params.append(error)
+            set_clauses.append("updated_at = ?")
+            update_params.append(ts)
+
+            await conn.execute(
+                f"UPDATE outbound_jobs SET {', '.join(set_clauses)} WHERE {where_sql}",
+                [*update_params, *where_params],
+            )
+            await conn.commit()
+
+        updated_jobs: list[OutboundJobRecord] = []
+        for row in rows:
+            existing = _row_to_outbound_job(row)
+            updates: dict[str, Any] = {"status": status, "updated_at": ts}
+            if error is not None:
+                updates["error"] = error
+            updated_jobs.append(
+                OutboundJobRecord.model_validate(existing.model_copy(update=updates).model_dump())
+            )
+        return updated_jobs
+
+    async def get_style_profile(
+        self,
+        chat_id: int,
+        lookback_days: int = 180,
+        *,
+        now: int | None = None,
+        max_samples: int | None = None,
+    ) -> StyleProfile | None:
+        """Build per-dialog authentic owner StyleProfile or return None on cold start (ADR 0002 §4, ADR 0005 §3)."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        validated_days = _validate_int(lookback_days, "lookback_days")
+        if validated_days < 1 or validated_days > _STYLE_MAX_LOOKBACK_DAYS:
+            raise ValueError(f"lookback_days must be between 1 and {_STYLE_MAX_LOOKBACK_DAYS}")
+        if max_samples is None:
+            effective_max_samples = _STYLE_DEFAULT_SAMPLE_TURNS
+        else:
+            effective_max_samples = _validate_int(max_samples, "max_samples")
+            if (
+                effective_max_samples < _STYLE_MIN_SAMPLE_TURNS
+                or effective_max_samples > _STYLE_MAX_SAMPLE_TURNS
+            ):
+                raise ValueError(
+                    f"max_samples must be between {_STYLE_MIN_SAMPLE_TURNS} and {_STYLE_MAX_SAMPLE_TURNS}"
+                )
+        current_now = _resolve_now(now)
+
+        async with conn.execute("PRAGMA table_info(messages)") as cur:
+            message_cols = {row["name"] for row in await cur.fetchall()}
+        has_deleted_at = "deleted_at" in message_cols
+        has_reactions_json = "reactions_json" in message_cols
+        deleted_clause = "AND deleted_at IS NULL" if has_deleted_at else ""
+
+        daemon_sent_msg_ids: set[int] = set()
+        async with conn.execute(
+            "SELECT sent_msg_ids_json FROM outbound_jobs WHERE chat_id = ? AND sent_msg_ids_json != '[]'",
+            (target_chat_id,),
+        ) as cur:
+            job_rows = await cur.fetchall()
+        for job_row in job_rows:
+            try:
+                parsed_ids = json.loads(job_row["sent_msg_ids_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed_ids, list):
+                for mid in parsed_ids:
+                    if isinstance(mid, int) and not isinstance(mid, bool):
+                        daemon_sent_msg_ids.add(mid)
+        daemon_ids_json = json.dumps(sorted(daemon_sent_msg_ids))
+
+        async def _load_window(
+            cutoff_ts: int,
+        ) -> tuple[list[_SegmentedOwnerTurn], list[aiosqlite.Row]]:
+            # ADR 0002 §4: Authentic owner history excludes origin='daemon' and outbound_jobs.sent_msg_ids_json.
+            async with conn.execute(
+                f"""
+                SELECT msg_id, is_outgoing, origin, text, media_type, timestamp
+                FROM messages
+                WHERE chat_id = ?
+                  AND timestamp >= ?
+                  {deleted_clause}
+                  AND is_outgoing = 1
+                  AND (
+                      origin = 'human'
+                      OR (
+                          origin = 'unknown'
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM json_each(?) AS d
+                              WHERE d.value = messages.msg_id
+                          )
+                      )
+                  )
+                ORDER BY timestamp DESC, msg_id DESC
+                LIMIT ?
+                """,
+                (target_chat_id, cutoff_ts, daemon_ids_json, _STYLE_SCAN_LIMIT),
+            ) as cur:
+                owner_rows_desc = await cur.fetchall()
+
+            if not owner_rows_desc:
+                return [], []
+
+            owner_rows = list(reversed(owner_rows_desc))
+            authentic_owner_text_ids = {
+                int(row["msg_id"])
+                for row in owner_rows
+                if isinstance(row["text"], str) and row["text"].strip()
+            }
+            if not authentic_owner_text_ids:
+                return [], owner_rows
+
+            min_ts = int(owner_rows[0]["timestamp"])
+            min_msg_id = int(owner_rows[0]["msg_id"])
+            max_ts = int(owner_rows[-1]["timestamp"])
+            max_msg_id = int(owner_rows[-1]["msg_id"])
+
+            async with conn.execute(
+                f"""
+                SELECT msg_id, is_outgoing, origin, text, media_type, timestamp
+                FROM messages
+                WHERE chat_id = ?
+                  {deleted_clause}
+                  AND (timestamp < ? OR (timestamp = ? AND msg_id < ?))
+                ORDER BY timestamp DESC, msg_id DESC
+                LIMIT 1
+                """,
+                (target_chat_id, min_ts, min_ts, min_msg_id),
+            ) as cur:
+                prev_row = await cur.fetchone()
+
+            async with conn.execute(
+                f"""
+                SELECT msg_id, is_outgoing, origin, text, media_type, timestamp
+                FROM messages
+                WHERE chat_id = ?
+                  {deleted_clause}
+                  AND (timestamp > ? OR (timestamp = ? AND msg_id >= ?))
+                  AND (timestamp < ? OR (timestamp = ? AND msg_id <= ?))
+                ORDER BY timestamp ASC, msg_id ASC
+                """,
+                (target_chat_id, min_ts, min_ts, min_msg_id, max_ts, max_ts, max_msg_id),
+            ) as cur:
+                dialog_rows = await cur.fetchall()
+
+            turns = _segment_owner_turns(dialog_rows, prev_row, authentic_owner_text_ids)
+            return turns, owner_rows
+
+        primary_cutoff_ts = current_now - (validated_days * 86400)
+        active_cutoff_ts = primary_cutoff_ts
+        segmented_turns, owner_rows = await _load_window(primary_cutoff_ts)
+
+        if len(segmented_turns) < _STYLE_MIN_TURNS and validated_days < _STYLE_MAX_LOOKBACK_DAYS:
+            fallback_cutoff_ts = current_now - (_STYLE_MAX_LOOKBACK_DAYS * 86400)
+            segmented_turns, owner_rows = await _load_window(fallback_cutoff_ts)
+            active_cutoff_ts = fallback_cutoff_ts
+
+        if len(segmented_turns) < _STYLE_MIN_TURNS:
+            return None
+
+        turns = [item.turn for item in segmented_turns]
+
+        sticker_count = sum(1 for row in owner_rows if row["media_type"] == "sticker")
+
+        reaction_rate: float | None = None
+        top_reactions: list[str] = []
+        if has_reactions_json:
+            daemon_reactions: set[tuple[int, str]] = set()
+            async with conn.execute(
+                """
+                SELECT payload_json, reply_to_msg_id
+                FROM outbound_jobs
+                WHERE chat_id = ? AND job_type = 'send_reaction' AND status = 'completed'
+                """,
+                (target_chat_id,),
+            ) as cur:
+                reaction_job_rows = await cur.fetchall()
+            for job_row in reaction_job_rows:
+                raw_payload = job_row["payload_json"]
+                if not raw_payload:
+                    continue
+                try:
+                    payload_obj = json.loads(raw_payload)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(payload_obj, dict):
+                    continue
+                target_mid = payload_obj.get("msg_id")
+                if target_mid is None:
+                    target_mid = job_row["reply_to_msg_id"]
+                emoji = payload_obj.get("emoji")
+                if (
+                    isinstance(target_mid, int)
+                    and not isinstance(target_mid, bool)
+                    and isinstance(emoji, str)
+                    and emoji
+                ):
+                    daemon_reactions.add((target_mid, emoji))
+
+            async with conn.execute(
+                f"""
+                SELECT msg_id, reactions_json
+                FROM messages
+                WHERE chat_id = ?
+                  AND timestamp >= ?
+                  {deleted_clause}
+                  AND is_outgoing = 0
+                ORDER BY timestamp DESC, msg_id DESC
+                """,
+                (target_chat_id, active_cutoff_ts),
+            ) as cur:
+                peer_rows = await cur.fetchall()
+
+            if peer_rows and any(
+                isinstance(row["reactions_json"], str) and row["reactions_json"].strip() != ""
+                for row in peer_rows
+            ):
+                reaction_counts: Counter[str] = Counter()
+                reacted_peer_count = 0
+                for peer_row in peer_rows:
+                    raw_reactions = peer_row["reactions_json"]
+                    if not raw_reactions:
+                        continue
+                    try:
+                        entries = json.loads(raw_reactions)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(entries, list):
+                        continue
+                    peer_msg_id = int(peer_row["msg_id"])
+                    peer_has_authentic = False
+                    for entry in entries:
+                        if not isinstance(entry, dict) or entry.get("chosen") is not True:
+                            continue
+                        emoji = entry.get("emoji")
+                        if not isinstance(emoji, str) or not emoji:
+                            continue
+                        if (peer_msg_id, emoji) in daemon_reactions:
+                            continue
+                        reaction_counts[emoji] += 1
+                        peer_has_authentic = True
+                    if peer_has_authentic:
+                        reacted_peer_count += 1
+                reaction_rate = reacted_peer_count / len(peer_rows)
+                top_reactions = [
+                    emoji for emoji, count in reaction_counts.most_common() if count >= 2
+                ][:5]
+
+        descriptors, top_emojis = _build_style_descriptors(
+            turns,
+            sticker_count=sticker_count,
+            total_owner_messages=len(owner_rows),
+            reaction_rate=reaction_rate,
+            top_reactions=top_reactions,
+        )
+        sample_turns = _select_style_sample_turns(
+            segmented_turns,
+            max_samples=effective_max_samples,
+        )
+        return StyleProfile(
+            sample_size_turns=len(turns),
+            descriptors=descriptors,
+            top_emojis=top_emojis,
+            top_reactions=top_reactions,
+            sample_turns=sample_turns,
+        )

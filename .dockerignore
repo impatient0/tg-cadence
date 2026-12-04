@@ -1,0 +1,9 @@
+# Strict allowlist: only package metadata and source enter the Docker build context.
+# Prevents local secrets (.env), MTProto sessions, SQLite DBs, .venv, and .worktrees from leaking.
+*
+!pyproject.toml
+!README.md
+!src/
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/

@@ -1,0 +1,1962 @@
+"""Unit tests for M1.1c SQLite WAL + trigram FTS5 store and `contact` CLI commands."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from tg_cadence.cli import main
+from tg_cadence.config import Settings
+from tg_cadence.db import ChatNotAllowedError, DenylistedChatError, SqliteStore
+from tg_cadence.models import (
+    IMMUTABLE_DENYLIST_CHAT_IDS,
+    MediaMetadata,
+    MessageReaction,
+    MessageRecord,
+    OutboundJobRecord,
+)
+
+
+def _msg(
+    chat_id: int,
+    msg_id: int,
+    *,
+    is_outgoing: bool = False,
+    origin: str = "peer",
+    text: str | None = "hello",
+    media_type: str | None = None,
+    media_meta: MediaMetadata | None = None,
+    timestamp: int = 1_700_000_000,
+    ingested_at: int | None = None,
+) -> MessageRecord:
+    return MessageRecord(
+        chat_id=chat_id,
+        msg_id=msg_id,
+        sender_id=chat_id if not is_outgoing else 999,
+        is_outgoing=is_outgoing,
+        origin=origin,  # type: ignore[arg-type]
+        text=text,
+        media_type=media_type,
+        media_meta=media_meta,
+        timestamp=timestamp,
+        ingested_at=timestamp if ingested_at is None else ingested_at,
+    )
+
+
+async def test_schema_pragmas_parent_dir_creation_and_idempotency(tmp_path: Path) -> None:
+    db_file = tmp_path / "nested" / "state" / "messages.db"
+    async with SqliteStore(db_file) as store:
+        assert db_file.is_file()
+        async with store.connection.execute("PRAGMA journal_mode;") as cur:
+            row = await cur.fetchone()
+            assert row is not None and str(row[0]).lower() == "wal"
+        async with store.connection.execute("PRAGMA foreign_keys;") as cur:
+            row = await cur.fetchone()
+            assert row is not None and row[0] == 1
+        async with store.connection.execute("PRAGMA busy_timeout;") as cur:
+            row = await cur.fetchone()
+            assert row is not None and row[0] == 5000
+
+        async with store.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')"
+        ) as cur:
+            objects = {r[0] for r in await cur.fetchall()}
+        assert {
+            "contacts",
+            "messages",
+            "messages_fts",
+            "outbound_jobs",
+            "idx_messages_chat_msgid",
+            "idx_messages_chat_ts",
+            "idx_messages_ts",
+            "idx_outbound_jobs_chat_status",
+            "messages_ai",
+            "messages_ad",
+            "messages_au",
+        }.issubset(objects)
+
+        await store.upsert_contact(101, display_name="Alice", now=100)
+
+    # Re-opening existing DB is idempotent and preserves rows + connection PRAGMAs.
+    async with SqliteStore(db_file) as store2:
+        contact = await store2.get_contact(101)
+        assert contact is not None
+        assert contact.display_name == "Alice"
+        async with store2.connection.execute("PRAGMA foreign_keys;") as cur:
+            assert (await cur.fetchone())[0] == 1
+
+
+async def test_fts5_trigger_sync_across_insert_conflict_update_and_delete() -> None:
+    async with SqliteStore(":memory:") as store:
+        await store.upsert_contact(101, display_name="Alice", now=100)
+        await store.upsert_message(
+            _msg(101, 1, text="Первое сообщение о встрече", origin="daemon", is_outgoing=True, timestamp=100)
+        )
+        await store.upsert_message(
+            _msg(
+                101,
+                2,
+                text=None,
+                media_type="voice",
+                media_meta=MediaMetadata(duration_sec=14, size_bytes=4096),
+                timestamp=101,
+            )
+        )
+
+        # Conflict update preserving known origin when backfill passes origin='unknown'
+        await store.upsert_message(
+            _msg(101, 1, text="Обновленное сообщение про договор", origin="unknown", is_outgoing=True, timestamp=100)
+        )
+        # Replacing NULL text with caption and vice versa
+        await store.upsert_message(
+            _msg(
+                101,
+                2,
+                text="Добавлена подпись к голосу",
+                media_type="voice",
+                media_meta=MediaMetadata(duration_sec=14, size_bytes=4096),
+                timestamp=101,
+            )
+        )
+        await store.upsert_message(
+            _msg(
+                101,
+                2,
+                text=None,
+                media_type="voice",
+                media_meta=MediaMetadata(duration_sec=14, size_bytes=4096),
+                timestamp=101,
+            )
+        )
+
+        chat = await store.read_chat(101)
+        assert chat.messages[0].origin == "daemon"
+        assert chat.messages[0].text == "Обновленное сообщение про договор"
+        assert chat.messages[1].media_meta == MediaMetadata(duration_sec=14, size_bytes=4096)
+
+        old_hits = await store.search_chat_history(101, "встрече")
+        assert old_hits.matches == []
+        new_hits = await store.search_chat_history(101, "договор")
+        assert [m.msg_id for m in new_hits.matches] == [1]
+
+        # Delete from messages and verify FTS5 trigger cleanup + SQLite FTS5 integrity-check
+        await store.connection.execute("DELETE FROM messages WHERE chat_id = ? AND msg_id = ?", (101, 1))
+        await store.connection.commit()
+
+        after_delete = await store.search_chat_history(101, "договор")
+        assert after_delete.matches == []
+        await store.connection.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+
+
+async def test_search_cyrillic_latin_fts5_short_like_special_chars_and_chat_isolation() -> None:
+    async with SqliteStore(":memory:") as store:
+        await store.upsert_contact(101, display_name="Alice", now=100)
+        await store.upsert_contact(202, display_name="Other", now=100)
+
+        await store.upsert_messages(
+            [
+                _msg(101, 1, text="Привет, давай встретимся в четверг!", timestamp=100),
+                _msg(101, 2, text="Ёжик любит кофе", timestamp=101),
+                _msg(101, 3, text="Hello World from Berlin", timestamp=102),
+                _msg(101, 4, text='Special "quoted" foo-bar: (AND/OR/NOT) *test* --- NEAR', timestamp=103),
+                _msg(101, 5, text="100% pass_rate and path\\file", timestamp=104),
+                _msg(101, 6, text="OK!", timestamp=105),
+                # Other chat containing overlapping terms (must never leak to chat 101)
+                _msg(202, 1, text="Привет из секретного чата 202!", timestamp=106),
+            ]
+        )
+
+        # >= 3 char Cyrillic FTS5 trigram substring + case-insensitive
+        res_ru = await store.search_chat_history(101, "четв")
+        assert [m.msg_id for m in res_ru.matches] == [1]
+        assert "четверг" in res_ru.matches[0].snippet
+
+        res_yo = await store.search_chat_history(101, "ЁЖИ")
+        assert [m.msg_id for m in res_yo.matches] == [2]
+
+        # >= 3 char Latin FTS5 trigram
+        res_en = await store.search_chat_history(101, "WORL")
+        assert [m.msg_id for m in res_en.matches] == [3]
+
+        # FTS5 syntax / punctuation / NUL safety
+        for tricky in ('"quoted"', "foo-bar:", "(AND/OR/NOT)", "*test*", "---", "NEAR"):
+            res_special = await store.search_chat_history(101, tricky)
+            assert [m.msg_id for m in res_special.matches] == [4]
+
+        assert (await store.search_chat_history(101, "foo\x00bar")).matches == []
+        assert (await store.search_chat_history(101, "   ")).matches == []
+
+        # < 3 char Cyrillic + Latin case-insensitive LIKE fallback (via SQLite casefold UDF)
+        res_short_ru = await store.search_chat_history(101, "пр")
+        assert [m.msg_id for m in res_short_ru.matches] == [1]
+        res_short_ru_upper = await store.search_chat_history(101, "  ПР  ")
+        assert [m.msg_id for m in res_short_ru_upper.matches] == [1]
+        res_short_yo = await store.search_chat_history(101, "ёж")
+        assert [m.msg_id for m in res_short_yo.matches] == [2]
+        res_short_en = await store.search_chat_history(101, "ok")
+        assert [m.msg_id for m in res_short_en.matches] == [6]
+
+        # LIKE wildcards (%, _, \) must be escaped cleanly
+        assert [m.msg_id for m in (await store.search_chat_history(101, "%")).matches] == [5]
+        assert [m.msg_id for m in (await store.search_chat_history(101, "_")).matches] == [5]
+        assert [m.msg_id for m in (await store.search_chat_history(101, "\\")).matches] == [5]
+
+        # Strict per-chat isolation
+        res_other = await store.search_chat_history(202, "Привет")
+        assert [m.msg_id for m in res_other.matches] == [1]
+        res_101_secret = await store.search_chat_history(101, "секретного")
+        assert res_101_secret.matches == []
+
+
+@pytest.mark.parametrize("blocked_id", [*sorted(IMMUTABLE_DENYLIST_CHAT_IDS), 999888777])
+async def test_denylist_guards_across_writes_reads_and_multi_chat_queries(blocked_id: int) -> None:
+    owner_id = 999888777
+    async with SqliteStore(":memory:", owner_user_id=owner_id) as store:
+        await store.upsert_contact(101, display_name="Safe Contact", now=100)
+        await store.upsert_message(_msg(101, 1, text="safe", timestamp=100))
+
+        with pytest.raises(DenylistedChatError):
+            await store.upsert_contact(blocked_id, display_name="Blocked")
+        with pytest.raises(DenylistedChatError):
+            await store.upsert_message(_msg(blocked_id, 1, text="OTP 12345"))
+        # Batch reject is atomic: safe message 2 must not persist alongside blocked_id
+        with pytest.raises(DenylistedChatError):
+            await store.upsert_messages([_msg(101, 2, text="batch"), _msg(blocked_id, 1, text="OTP")])
+        assert len((await store.read_chat(101)).messages) == 1
+
+        with pytest.raises(DenylistedChatError):
+            await store.create_outbound_job(
+                OutboundJobRecord(
+                    job_id="job-bad",
+                    chat_id=blocked_id,
+                    job_type="mark_as_read",
+                    status="queued",
+                    created_at=100,
+                    updated_at=100,
+                )
+            )
+        with pytest.raises(DenylistedChatError):
+            await store.advance_read_inbox_max_id(blocked_id, 5)
+        with pytest.raises(DenylistedChatError):
+            await store.record_human_activity(blocked_id, 100)
+
+        with pytest.raises(DenylistedChatError):
+            await store.get_contact(blocked_id)
+        with pytest.raises(DenylistedChatError):
+            await store.read_chat(blocked_id)
+        with pytest.raises(DenylistedChatError):
+            await store.search_chat_history(blocked_id, "123")
+        with pytest.raises(DenylistedChatError):
+            await store.list_active_outbound_jobs(chat_id=blocked_id)
+
+        # Even if a denylisted row were manually planted via raw SQL, targeted & list queries block it.
+        await store.connection.execute(
+            """
+            INSERT INTO contacts (chat_id, display_name, created_at, updated_at)
+            VALUES (?, 'Planted', 100, 100)
+            """,
+            (blocked_id,),
+        )
+        await store.connection.execute(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, status, created_at, updated_at
+            ) VALUES ('planted-job', ?, 'mark_as_read', 'queued', 100, 100)
+            """,
+            (blocked_id,),
+        )
+        await store.connection.commit()
+
+        with pytest.raises(DenylistedChatError):
+            await store.get_outbound_job("planted-job")
+        with pytest.raises(DenylistedChatError):
+            await store.update_outbound_job("planted-job", status="cancelled")
+
+        listed_contacts = await store.list_contacts()
+        assert [c.chat_id for c in listed_contacts] == [101]
+        active_jobs = await store.list_active_outbound_jobs()
+        assert active_jobs == []
+        inbox = await store.get_inbox_status(chat_ids=[blocked_id, 101])
+        assert [d.chat_id for d in inbox.dialogs] == [101]
+
+
+async def test_contact_crud_policy_preservation_and_human_activity() -> None:
+    async with SqliteStore(":memory:", human_takeover_cooldown_sec=1200) as store:
+        c1 = await store.upsert_contact(101, display_name="Alice", username="alice_s", read_inbox_max_id=10, now=100)
+        assert c1.username == "alice_s"
+        assert c1.read_inbox_max_id == 10
+        assert c1.last_human_activity_at is None
+        assert c1.last_human_message_at is None
+
+        # Subsequent sync upsert updates profile & monotonically keeps read_inbox_max_id without clearing username
+        c1 = await store.upsert_contact(101, display_name="Alice Smith", read_inbox_max_id=5, now=300)
+        assert c1.display_name == "Alice Smith"
+        assert c1.username == "alice_s"
+        assert c1.read_inbox_max_id == 10
+
+        c2 = await store.upsert_contact(202, display_name="Bob", now=450)
+        assert [c.chat_id for c in await store.list_contacts()] == [101, 202]
+
+        # record_human_activity tracks monotonic timestamp and optional human message timestamp
+        c1 = await store.record_human_activity(101, 500, is_human_message=True, now=501)
+        assert c1 is not None
+        assert c1.last_human_activity_at == 500
+        assert c1.last_human_message_at == 500
+        c1_back = await store.record_human_activity(101, 450, is_human_message=True, now=502)
+        assert c1_back is not None
+        assert c1_back.last_human_activity_at == 500
+        assert c1_back.last_human_message_at == 500
+        assert c2.chat_id == 202
+
+
+async def test_unread_count_read_chat_pagination_and_outbound_draft_context() -> None:
+    async with SqliteStore(":memory:", human_takeover_cooldown_sec=1200) as store:
+        await store.upsert_contact(101, display_name="Alice", read_inbox_max_id=3, now=100)
+        await store.record_human_activity(101, 1000, now=1000)
+
+        # Insert 10 messages (1..10): outgoing msgs must never count as unread
+        msgs = [
+            _msg(
+                101,
+                i,
+                is_outgoing=(i % 3 == 0),
+                origin="daemon" if i % 3 == 0 else "peer",
+                text=f"msg {i}",
+                timestamp=900 + i,
+            )
+            for i in range(1, 11)
+        ]
+        await store.upsert_messages(msgs)
+
+        # Ingest never advances read_inbox_max_id
+        contact = await store.get_contact(101)
+        assert contact is not None and contact.read_inbox_max_id == 3
+
+        # Incoming msgs with msg_id > 3 are: 4, 5, 7, 8, 10 -> 5 unread
+        latest = await store.read_chat(101, limit=4, now=1500)
+        assert latest.unread_count == 5
+        assert latest.human_active_in_chat_recently is True
+        assert [m.msg_id for m in latest.messages] == [7, 8, 9, 10]
+        assert latest.has_more is True
+        assert latest.next_before_msg_id == 7
+        assert latest.next_after_msg_id is None
+
+        # Cooldown boundary: at 1000 + 1200 = 2200, human_active_in_chat_recently expires
+        expired = await store.read_chat(101, limit=4, now=2200)
+        assert expired.human_active_in_chat_recently is False
+
+        # Page backwards through full history without skips or duplicates
+        page2 = await store.read_chat(101, limit=4, before_msg_id=latest.next_before_msg_id)
+        assert [m.msg_id for m in page2.messages] == [3, 4, 5, 6]
+        assert page2.has_more is True
+        assert page2.next_before_msg_id == 3
+        assert page2.next_after_msg_id is None
+
+        page3 = await store.read_chat(101, limit=4, before_msg_id=page2.next_before_msg_id)
+        assert [m.msg_id for m in page3.messages] == [1, 2]
+        assert page3.has_more is False
+        assert page3.next_before_msg_id is None
+        assert page3.next_after_msg_id is None
+
+        # Advance read watermark monotonically
+        await store.advance_read_inbox_max_id(101, 8, now=1510)
+        await store.advance_read_inbox_max_id(101, 5, now=1511)  # ignored regression
+        assert (await store.read_chat(101, limit=2)).unread_count == 1  # only msg 10
+
+        # around_msg_id middle, start edge, end edge
+        around_mid = await store.read_chat(101, limit=5, around_msg_id=6)
+        assert [m.msg_id for m in around_mid.messages] == [4, 5, 6, 7, 8]
+        assert around_mid.has_more is True
+        assert around_mid.next_before_msg_id == 4
+        assert around_mid.next_after_msg_id is None
+
+        around_start = await store.read_chat(101, limit=5, around_msg_id=1)
+        assert [m.msg_id for m in around_start.messages] == [1, 2, 3, 4, 5]
+        assert around_start.has_more is False
+        assert around_start.next_before_msg_id is None
+        assert around_start.next_after_msg_id is None
+
+        around_end = await store.read_chat(101, limit=5, around_msg_id=10)
+        assert [m.msg_id for m in around_end.messages] == [6, 7, 8, 9, 10]
+        assert around_end.has_more is True
+        assert around_end.next_after_msg_id is None
+
+        # Validation checks
+        with pytest.raises(ValueError):
+            await store.read_chat(101, limit=0)
+        with pytest.raises(ValueError):
+            await store.read_chat(101, before_msg_id=5, around_msg_id=5)
+
+        # Outbound jobs: aborted draft splitting + active job + suppression after newer delivery
+        aborted_job = OutboundJobRecord(
+            job_id="job-aborted",
+            chat_id=101,
+            job_type="send_message",
+            bubbles=["First bubble", "Second bubble", "Third bubble"],
+            status="aborted_new_message",
+            sent_msg_ids=[9001],
+            created_at=2000,
+            updated_at=2005,
+        )
+        await store.create_outbound_job(aborted_job)
+        await store.upsert_message(
+            _msg(101, 9001, is_outgoing=True, origin="daemon", text="First bubble", timestamp=2005)
+        )
+        queued_job = OutboundJobRecord(
+            job_id="job-queued",
+            chat_id=101,
+            job_type="send_message",
+            bubbles=["Retry bubble"],
+            status="queued",
+            created_at=2006,
+            updated_at=2006,
+        )
+        await store.create_outbound_job(queued_job)
+
+        with_draft = await store.read_chat(101)
+        assert with_draft.active_outbound_job is not None
+        assert with_draft.active_outbound_job.job_id == "job-queued"
+        assert with_draft.last_aborted_draft is not None
+        assert with_draft.last_aborted_draft.job_id == "job-aborted"
+        assert with_draft.last_aborted_draft.sent_bubbles == ["First bubble"]
+        assert with_draft.last_aborted_draft.unsent_bubbles == ["Second bubble", "Third bubble"]
+
+        # Completing the queued job as 'sent' clears active_outbound_job and supersedes last_aborted_draft
+        await store.update_outbound_job("job-queued", status="sent", sent_msg_ids=[9002], updated_at=2010)
+        after_sent = await store.read_chat(101)
+        assert after_sent.active_outbound_job is None
+        assert after_sent.last_aborted_draft is None
+
+
+async def test_get_inbox_status_filters_media_preview_and_cursor_pagination() -> None:
+    async with SqliteStore(":memory:", human_takeover_cooldown_sec=1200) as store:
+        await store.upsert_contact(101, display_name="Alice", now=100)
+        await store.upsert_contact(102, display_name="Bob", now=100)
+        await store.upsert_contact(103, display_name="Charlie", now=100)
+        await store.upsert_contact(105, display_name="No Messages", now=100)
+
+        # Same timestamp tie on 101 and 102 -> chat_id DESC orders 102 before 101
+        await store.upsert_message(
+            _msg(
+                101,
+                10,
+                is_outgoing=False,
+                origin="peer",
+                text=None,
+                media_type="voice",
+                media_meta=MediaMetadata(duration_sec=14.2),
+                timestamp=2000,
+            )
+        )
+        await store.upsert_message(_msg(102, 20, is_outgoing=True, origin="human", text="Sent reply", timestamp=2000))
+        await store.upsert_message(_msg(103, 30, is_outgoing=False, origin="peer", text="Earlier note", timestamp=1500))
+
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job-101",
+                chat_id=101,
+                job_type="mark_as_read",
+                status="in_progress",
+                created_at=2001,
+                updated_at=2001,
+            )
+        )
+
+        # Page through all dialogs with limit=2 (4 dialogs total: 102, 101, 103, 105)
+        page1 = await store.get_inbox_status(limit=2, preview_chars=120)
+        assert [d.chat_id for d in page1.dialogs] == [102, 101]
+        assert page1.next_cursor is not None
+        assert page1.dialogs[1].last_message_preview == "[voice, 14s]"
+        assert page1.dialogs[1].has_pending_outbound is True
+        assert page1.dialogs[1].unread_count == 1
+        assert page1.dialogs[0].unread_count == 0
+
+        page2 = await store.get_inbox_status(limit=2, cursor=page1.next_cursor)
+        assert [d.chat_id for d in page2.dialogs] == [103, 105]
+        assert page2.next_cursor is None
+        assert page2.dialogs[1].last_message_preview is None
+
+        # Filters: unread_only, chat_ids, since, include_preview=False
+        unread = await store.get_inbox_status(unread_only=True)
+        assert [d.chat_id for d in unread.dialogs] == [101, 103]
+
+        no_preview = await store.get_inbox_status(include_preview=False)
+        assert [d.chat_id for d in no_preview.dialogs] == [102, 101, 103, 105]
+        assert all(d.last_message_preview is None for d in no_preview.dialogs)
+
+        since_1800 = await store.get_inbox_status(since=1800)
+        assert [d.chat_id for d in since_1800.dialogs] == [102, 101]
+
+        scoped = await store.get_inbox_status(chat_ids=[103, 105])
+        assert [d.chat_id for d in scoped.dialogs] == [103, 105]
+
+        short_preview = await store.get_inbox_status(chat_ids=[103], preview_chars=10)
+        assert short_preview.dialogs[0].last_message_preview == "Earlier..."
+
+        for bad_cursor in ("", "not-valid-base64!", "A", "eyJiYWQiOjF9"):
+            with pytest.raises(ValueError, match="cursor"):
+                await store.get_inbox_status(cursor=bad_cursor)
+
+        # read_chat without a pre-existing contact row returns empty summary
+        unknown_chat = await store.read_chat(777888)
+        assert unknown_chat.display_name == "777888"
+        assert unknown_chat.messages == []
+        assert unknown_chat.has_more is False
+        assert unknown_chat.next_after_msg_id is None
+
+
+async def test_read_chat_after_msg_id_forward_pagination_and_validation() -> None:
+    async with SqliteStore(":memory:", owner_user_id=999000) as store:
+        await store.upsert_contact(101, display_name="Alice", now=100)
+        await store.upsert_contact(102, display_name="Empty", now=100)
+        await store.upsert_messages([_msg(101, i, text=f"msg {i}", timestamp=1000 + i) for i in range(1, 11)])
+
+        # Multi-page forward catch-up strictly ascending from after_msg_id=0
+        p1 = await store.read_chat(101, limit=3, after_msg_id=0)
+        assert [m.msg_id for m in p1.messages] == [1, 2, 3]
+        assert p1.has_more is True
+        assert p1.next_after_msg_id == 3
+        assert p1.next_before_msg_id is None
+
+        p2 = await store.read_chat(101, limit=3, after_msg_id=p1.next_after_msg_id)
+        assert [m.msg_id for m in p2.messages] == [4, 5, 6]
+        assert p2.has_more is True
+        assert p2.next_after_msg_id == 6
+        assert p2.next_before_msg_id is None
+
+        p3 = await store.read_chat(101, limit=3, after_msg_id=p2.next_after_msg_id)
+        assert [m.msg_id for m in p3.messages] == [7, 8, 9]
+        assert p3.has_more is True
+        assert p3.next_after_msg_id == 9
+        assert p3.next_before_msg_id is None
+
+        p4 = await store.read_chat(101, limit=3, after_msg_id=p3.next_after_msg_id)
+        assert [m.msg_id for m in p4.messages] == [10]
+        assert p4.has_more is False
+        assert p4.next_after_msg_id is None
+        assert p4.next_before_msg_id is None
+
+        # Exact page boundary (remaining == limit) yields has_more=False and next_after_msg_id=None
+        exact = await store.read_chat(101, limit=4, after_msg_id=6)
+        assert [m.msg_id for m in exact.messages] == [7, 8, 9, 10]
+        assert exact.has_more is False
+        assert exact.next_after_msg_id is None
+        assert exact.next_before_msg_id is None
+
+        # Empty delta (at latest, past latest, and empty chat)
+        for chat_id, cursor in ((101, 10), (101, 999), (102, 0)):
+            empty = await store.read_chat(chat_id, limit=5, after_msg_id=cursor)
+            assert empty.messages == []
+            assert empty.has_more is False
+            assert empty.next_after_msg_id is None
+            assert empty.next_before_msg_id is None
+
+        # Mutual exclusivity across all combinations
+        for kwargs in (
+            {"before_msg_id": 5, "after_msg_id": 5},
+            {"around_msg_id": 5, "after_msg_id": 5},
+            {"before_msg_id": 5, "around_msg_id": 5, "after_msg_id": 5},
+        ):
+            with pytest.raises(ValueError):
+                await store.read_chat(101, **kwargs)
+
+        # Bool and non-integer after_msg_id rejection
+        for bad_after in (True, False, "5", 5.5):
+            with pytest.raises(ValueError, match="after_msg_id must be an integer"):
+                await store.read_chat(101, after_msg_id=bad_after)  # type: ignore[arg-type]
+
+        # Denylist enforcement still applies
+        for blocked in (*sorted(IMMUTABLE_DENYLIST_CHAT_IDS), 999000):
+            with pytest.raises(DenylistedChatError):
+                await store.read_chat(blocked, after_msg_id=0)
+
+
+async def test_outbound_job_crud_and_fifo_ordering() -> None:
+    async with SqliteStore(":memory:") as store:
+        j1 = OutboundJobRecord(
+            job_id="j1",
+            chat_id=101,
+            job_type="send_message",
+            bubbles=["one", "two"],
+            status="queued",
+            created_at=100,
+            updated_at=100,
+        )
+        j2 = OutboundJobRecord(
+            job_id="j2",
+            chat_id=101,
+            job_type="mark_as_read",
+            up_to_msg_id=50,
+            status="in_progress",
+            created_at=100,
+            updated_at=101,
+        )
+        j3 = OutboundJobRecord(
+            job_id="j3",
+            chat_id=202,
+            job_type="send_message",
+            bubbles=["hi"],
+            status="queued",
+            created_at=102,
+            updated_at=102,
+        )
+        await store.create_outbound_job(j1)
+        await store.create_outbound_job(j2)
+        await store.create_outbound_job(j3)
+
+        assert [j.job_id for j in await store.list_active_outbound_jobs()] == ["j1", "j2", "j3"]
+        assert [j.job_id for j in await store.list_active_outbound_jobs(chat_id=101)] == ["j1", "j2"]
+
+        updated = await store.update_outbound_job(
+            "j1",
+            status="aborted_human_takeover",
+            sent_msg_ids=[700],
+            error="owner replied",
+            updated_at=110,
+        )
+        assert updated is not None
+        assert updated.status == "aborted_human_takeover"
+        assert updated.sent_msg_ids == [700]
+        assert updated.error == "owner replied"
+
+        fetched = await store.get_outbound_job("j1")
+        assert fetched == updated
+        assert await store.get_outbound_job("missing") is None
+        assert [j.job_id for j in await store.list_active_outbound_jobs(chat_id=101)] == ["j2"]
+
+
+def test_cli_contact_list_and_error_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in ("DB_PATH", "MCP_SECRET", "OWNER_USER_ID", "TG_CADENCE_CONFIG_TOML"):
+        monkeypatch.delenv(key, raising=False)
+
+    db_path = tmp_path / "db" / "cadence.db"
+    env_file = tmp_path / "test.env"
+    env_file.write_text(
+        f"DB_PATH={db_path}\nOWNER_USER_ID=555666\nMCP_SECRET={'s' * 32}\n",
+        encoding="utf-8",
+    )
+
+    # List on uninitialized DB prints human message & empty JSON array without creating DB file
+    assert main(["--env-file", str(env_file), "contact", "list"]) == 0
+    assert "No contacts found" in capsys.readouterr().out
+    assert main(["--env-file", str(env_file), "contact", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert not db_path.exists()
+
+    # Retired 'contact set' and '--include-ignored' flag are rejected cleanly.
+    with pytest.raises(SystemExit) as set_exc:
+        main(["--env-file", str(env_file), "contact", "set", "123456", "--display-name", "Alice"])
+    assert set_exc.value.code != 0
+    with pytest.raises(SystemExit) as ign_exc:
+        main(["--env-file", str(env_file), "contact", "list", "--include-ignored"])
+    assert ign_exc.value.code != 0
+    capsys.readouterr()
+
+    # Populate pure-mirror contacts via SqliteStore
+    async def _seed() -> None:
+        async with SqliteStore(db_path, owner_user_id=555666) as store:
+            await store.upsert_contact(
+                123456, display_name="Alice Smith", username="alice_s", read_inbox_max_id=12, now=100
+            )
+            await store.record_human_activity(123456, 250, is_human_message=True, now=250)
+            await store.upsert_contact(999, display_name="Bob", now=100)
+
+    asyncio.run(_seed())
+
+    assert main(["--env-file", str(env_file), "contact", "list"]) == 0
+    table_out = capsys.readouterr().out
+    assert "999" in table_out
+    assert "Alice Smith" in table_out
+    for retired_tok in ("allow_write=", "ignored=", "paused=", "tags=", "peer_id=", "typing_patience="):
+        assert retired_tok not in table_out
+
+    assert main(["--env-file", str(env_file), "contact", "list", "--json"]) == 0
+    listed = {c["chat_id"]: c for c in json.loads(capsys.readouterr().out)}
+    assert set(listed.keys()) == {999, 123456}
+    assert set(listed[123456].keys()) == {
+        "chat_id",
+        "username",
+        "display_name",
+        "read_inbox_max_id",
+        "last_human_activity_at",
+        "last_human_message_at",
+        "created_at",
+        "updated_at",
+    }
+    assert listed[123456]["last_human_message_at"] == 250
+
+    # Secret validation error never leaks secret value to stderr or stdout
+    short_secret = "do-not-leak-this-secret"
+    bad_env = tmp_path / "bad.env"
+    bad_env.write_text(f"DB_PATH={db_path}\nMCP_SECRET={short_secret}\n", encoding="utf-8")
+    assert main(["--env-file", str(bad_env), "contact", "list"]) != 0
+    cap_bad = capsys.readouterr()
+    assert cap_bad.out == ""
+    assert short_secret not in cap_bad.err
+    assert "32 bytes" in cap_bad.err
+
+
+async def test_fresh_schema_has_pure_mirror_contacts_and_open_job_type() -> None:
+    async with SqliteStore(":memory:") as store:
+        async with store.connection.execute("PRAGMA table_info(contacts)") as cur:
+            contact_cols = {row["name"] for row in await cur.fetchall()}
+        assert contact_cols == {
+            "chat_id",
+            "username",
+            "display_name",
+            "read_inbox_max_id",
+            "last_human_activity_at",
+            "last_human_message_at",
+            "created_at",
+            "updated_at",
+        }
+
+        async with store.connection.execute("PRAGMA table_info(outbound_jobs)") as cur:
+            job_cols = {row["name"] for row in await cur.fetchall()}
+        assert {"patience", "payload_json"}.issubset(job_cols)
+        assert "abort_on_new_message" not in job_cols
+
+        async with store.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'outbound_jobs'"
+        ) as cur:
+            table_sql = (await cur.fetchone())["sql"]
+        assert "job_type IN" not in table_sql
+
+        # Open job_type accepts future action types at SQLite layer without table rebuild.
+        await store.connection.execute(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, payload_json, patience, status, created_at, updated_at
+            ) VALUES ('future-1', 101, 'reaction', '{"emoji":"👍"}', 0.5, 'queued', 100, 100)
+            """
+        )
+        await store.connection.commit()
+
+
+async def test_m1_schema_migration_preserves_rows_and_is_idempotent(tmp_path: Path) -> None:
+    db_file = tmp_path / "m1_legacy.db"
+    m1_schema = """
+    CREATE TABLE contacts (
+        chat_id                INTEGER PRIMARY KEY,
+        username               TEXT,
+        display_name           TEXT NOT NULL,
+        tags_json              TEXT NOT NULL DEFAULT '[]',
+        external_peer_id       TEXT,
+        ignored                INTEGER NOT NULL DEFAULT 0 CHECK (ignored IN (0, 1)),
+        allow_write            INTEGER NOT NULL DEFAULT 0 CHECK (allow_write IN (0, 1)),
+        autonomy_paused        INTEGER NOT NULL DEFAULT 0 CHECK (autonomy_paused IN (0, 1)),
+        autonomy_paused_reason TEXT,
+        read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+        last_human_activity_at INTEGER,
+        created_at             INTEGER NOT NULL,
+        updated_at             INTEGER NOT NULL
+    );
+    CREATE TABLE outbound_jobs (
+        job_id               TEXT PRIMARY KEY,
+        chat_id              INTEGER NOT NULL,
+        job_type             TEXT NOT NULL CHECK (job_type IN ('send_message', 'mark_as_read')),
+        bubbles_json         TEXT,
+        up_to_msg_id         INTEGER,
+        mark_read            INTEGER NOT NULL DEFAULT 1 CHECK (mark_read IN (0, 1)),
+        abort_on_new_message INTEGER NOT NULL DEFAULT 1 CHECK (abort_on_new_message IN (0, 1)),
+        reply_to_msg_id      INTEGER,
+        status               TEXT NOT NULL CHECK (status IN (
+                                 'queued', 'in_progress', 'sent', 'completed',
+                                 'aborted_new_message', 'aborted_human_takeover',
+                                 'cancelled', 'failed'
+                             )),
+        sent_msg_ids_json    TEXT NOT NULL DEFAULT '[]',
+        error                TEXT,
+        created_at           INTEGER NOT NULL,
+        updated_at           INTEGER NOT NULL
+    );
+    CREATE INDEX idx_outbound_jobs_chat_status ON outbound_jobs (chat_id, status, created_at DESC);
+    """
+    raw_conn = sqlite3.connect(db_file)
+    try:
+        raw_conn.executescript(m1_schema)
+        raw_conn.execute(
+            """
+            INSERT INTO contacts (
+                chat_id, username, display_name, tags_json, allow_write, read_inbox_max_id, last_human_activity_at, created_at, updated_at
+            ) VALUES (101, 'alice', 'Alice', '["vip"]', 1, 7, 50, 10, 20)
+            """
+        )
+        raw_conn.execute(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, bubbles_json, mark_read, abort_on_new_message,
+                status, sent_msg_ids_json, error, created_at, updated_at
+            ) VALUES
+                ('legacy-0', 101, 'send_message', '["hello"]', 1, 0, 'queued', '[]', NULL, 100, 100),
+                ('legacy-1', 101, 'send_message', '["world"]', 0, 1, 'sent', '[55]', 'note', 101, 102)
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    async with SqliteStore(db_file) as store:
+        async with store.connection.execute("PRAGMA table_info(contacts)") as cur:
+            contact_cols = {row["name"] for row in await cur.fetchall()}
+        assert contact_cols == {
+            "chat_id",
+            "username",
+            "display_name",
+            "read_inbox_max_id",
+            "last_human_activity_at",
+            "last_human_message_at",
+            "created_at",
+            "updated_at",
+        }
+
+        contact = await store.get_contact(101)
+        assert contact is not None
+        assert contact.username == "alice"
+        assert contact.display_name == "Alice"
+        assert contact.read_inbox_max_id == 7
+        assert contact.last_human_activity_at == 50
+        assert contact.last_human_message_at is None
+        assert contact.created_at == 10
+        assert contact.updated_at == 20
+
+        j0 = await store.get_outbound_job("legacy-0")
+        j1 = await store.get_outbound_job("legacy-1")
+        assert j0 is not None
+        assert j0.patience == 0.0
+        assert j0.payload is None
+        assert j0.bubbles == ["hello"]
+        assert j1 is not None
+        assert j1.patience is None
+        assert j1.payload is None
+        assert j1.mark_read is False
+        assert j1.sent_msg_ids == [55]
+        assert j1.error == "note"
+
+        async with store.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbound_jobs_chat_status'"
+        ) as cur:
+            assert await cur.fetchone() is not None
+
+        async with store.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'outbound_jobs'"
+        ) as cur:
+            migrated_sql = (await cur.fetchone())["sql"]
+        assert "job_type IN" not in migrated_sql
+        assert "abort_on_new_message" not in migrated_sql
+
+        # Open job_type works post-migration
+        await store.connection.execute(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, status, created_at, updated_at
+            ) VALUES ('future-post-mig', 101, 'sticker', 'queued', 200, 200)
+            """
+        )
+        await store.connection.commit()
+
+    # Re-opening migrated DB is a safe no-op and preserves all migrated rows
+    async with SqliteStore(db_file) as store2:
+        assert (await store2.get_contact(101)) == contact
+        assert (await store2.get_outbound_job("legacy-0")).patience == 0.0  # type: ignore[union-attr]
+        assert (await store2.get_outbound_job("legacy-1")).patience is None  # type: ignore[union-attr]
+
+
+async def test_outbound_job_patience_payload_and_cancel_active_outbound_jobs() -> None:
+    owner_id = 999888777
+    async with SqliteStore(":memory:", owner_user_id=owner_id) as store:
+        j1 = OutboundJobRecord(
+            job_id="j1",
+            chat_id=101,
+            job_type="send_message",
+            bubbles=["one"],
+            payload={"kind": "text", "attempt": 1},
+            patience=0.25,
+            status="queued",
+            created_at=100,
+            updated_at=100,
+        )
+        j2 = OutboundJobRecord(
+            job_id="j2",
+            chat_id=101,
+            job_type="mark_as_read",
+            up_to_msg_id=42,
+            patience=0.0,
+            status="in_progress",
+            created_at=101,
+            updated_at=101,
+        )
+        j3 = OutboundJobRecord(
+            job_id="j3",
+            chat_id=101,
+            job_type="send_message",
+            bubbles=["already sent"],
+            patience=1.0,
+            status="sent",
+            sent_msg_ids=[800],
+            created_at=99,
+            updated_at=99,
+        )
+        j4 = OutboundJobRecord(
+            job_id="j4",
+            chat_id=202,
+            job_type="send_message",
+            bubbles=["other chat"],
+            patience=0.9,
+            status="queued",
+            created_at=102,
+            updated_at=102,
+        )
+        for job in (j1, j2, j3, j4):
+            await store.create_outbound_job(job)
+
+        fetched = await store.get_outbound_job("j1")
+        assert fetched is not None
+        assert fetched.patience == 0.25
+        assert fetched.payload == {"kind": "text", "attempt": 1}
+
+        updated_j1 = await store.update_outbound_job("j1", error="transient", updated_at=105)
+        assert updated_j1 is not None
+        assert updated_j1.patience == 0.25
+        assert updated_j1.payload == {"kind": "text", "attempt": 1}
+
+        # Plant a denylisted job row via SQL to ensure global cancel ignores denylisted rows
+        await store.connection.execute(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, status, created_at, updated_at
+            ) VALUES ('planted-deny', 777000, 'mark_as_read', 'queued', 50, 50)
+            """
+        )
+        await store.connection.commit()
+
+        # Single-chat cancel updates only chat 101 active jobs in FIFO order, preserving j3 and j4
+        cancelled_101 = await store.cancel_active_outbound_jobs(
+            101,
+            status="aborted_human_takeover",
+            error="owner took over",
+            updated_at=200,
+        )
+        assert [j.job_id for j in cancelled_101] == ["j1", "j2"]
+        assert all(j.status == "aborted_human_takeover" for j in cancelled_101)
+        assert all(j.error == "owner took over" for j in cancelled_101)
+        assert all(j.updated_at == 200 for j in cancelled_101)
+        assert cancelled_101[0].payload == {"kind": "text", "attempt": 1}
+        assert cancelled_101[0].patience == 0.25
+
+        assert (await store.get_outbound_job("j3")).status == "sent"  # type: ignore[union-attr]
+        assert (await store.get_outbound_job("j4")).status == "queued"  # type: ignore[union-attr]
+
+        # Global startup orphan cancel clears remaining non-denylisted active jobs without clobbering error=None
+        cancelled_all = await store.cancel_active_outbound_jobs(
+            status="cancelled",
+            error="daemon restart",
+            updated_at=300,
+        )
+        assert [j.job_id for j in cancelled_all] == ["j4"]
+        assert cancelled_all[0].status == "cancelled"
+        assert cancelled_all[0].error == "daemon restart"
+        assert cancelled_all[0].updated_at == 300
+        assert await store.list_active_outbound_jobs() == []
+
+        # Second call returns empty list
+        assert await store.cancel_active_outbound_jobs(updated_at=301) == []
+
+        # Denylisted chat_id and invalid target statuses fail cleanly
+        with pytest.raises(DenylistedChatError):
+            await store.cancel_active_outbound_jobs(777000)
+        with pytest.raises(DenylistedChatError):
+            await store.cancel_active_outbound_jobs(owner_id)
+        for bad_status in ("queued", "in_progress", "sent", "completed"):
+            with pytest.raises(ValueError):
+                await store.cancel_active_outbound_jobs(status=bad_status)  # type: ignore[arg-type]
+
+
+async def test_get_unread_count_and_last_aborted_draft_helpers(tmp_path: Path) -> None:
+    db_path = tmp_path / "helpers.db"
+    async with SqliteStore(db_path, owner_user_id=999_000) as store:
+        await store.upsert_contact(101, display_name="Alice", read_inbox_max_id=10, now=100)
+        await store.upsert_messages(
+            [
+                _msg(101, 10, is_outgoing=False, origin="peer", text="read", timestamp=101),
+                _msg(101, 11, is_outgoing=False, origin="peer", text="unread 1", timestamp=102),
+                _msg(101, 12, is_outgoing=True, origin="daemon", text="out", timestamp=103),
+                _msg(101, 13, is_outgoing=False, origin="peer", text="unread 2", timestamp=104),
+            ]
+        )
+        assert await store.get_unread_count(101) == 2
+        assert await store.get_unread_count(101, read_inbox_max_id=11) == 1
+        assert await store.get_last_aborted_draft(101) is None
+
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="aborted-1",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["Part 1", "Part 2"],
+                status="aborted_new_message",
+                sent_msg_ids=[12],
+                created_at=105,
+                updated_at=105,
+            )
+        )
+        draft = await store.get_last_aborted_draft(101)
+        assert draft is not None
+        assert draft.job_id == "aborted-1"
+        assert draft.sent_bubbles == ["Part 1"]
+        assert draft.unsent_bubbles == ["Part 2"]
+
+        with pytest.raises(DenylistedChatError):
+            await store.get_unread_count(777000)
+        with pytest.raises(DenylistedChatError):
+            await store.get_last_aborted_draft(999_000)
+
+
+async def test_messages_edited_at_migration_get_message_and_count_after(tmp_path: Path) -> None:
+    legacy_db = tmp_path / "legacy_no_edited_at.db"
+    raw_conn = sqlite3.connect(legacy_db)
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE contacts (
+                chat_id                INTEGER PRIMARY KEY,
+                username               TEXT,
+                display_name           TEXT NOT NULL,
+                tags_json              TEXT NOT NULL DEFAULT '[]',
+                external_peer_id       TEXT,
+                ignored                INTEGER NOT NULL DEFAULT 0,
+                allow_write            INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused        INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused_reason TEXT,
+                typing_patience        REAL,
+                read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+                last_human_activity_at INTEGER,
+                created_at             INTEGER NOT NULL,
+                updated_at             INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                rowid_pk         INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id          INTEGER NOT NULL,
+                msg_id           INTEGER NOT NULL,
+                sender_id        INTEGER,
+                is_outgoing      INTEGER NOT NULL,
+                origin           TEXT NOT NULL DEFAULT 'unknown',
+                text             TEXT,
+                media_type       TEXT,
+                media_meta_json  TEXT,
+                reply_to_msg_id  INTEGER,
+                timestamp        INTEGER NOT NULL,
+                ingested_at      INTEGER NOT NULL,
+                UNIQUE (chat_id, msg_id)
+            );
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+                text,
+                chat_id UNINDEXED,
+                msg_id UNINDEXED,
+                content='messages',
+                content_rowid='rowid_pk',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, text, chat_id, msg_id)
+                VALUES (new.rowid_pk, new.text, new.chat_id, new.msg_id);
+            END;
+            CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text, chat_id, msg_id)
+                VALUES ('delete', old.rowid_pk, old.text, old.chat_id, old.msg_id);
+            END;
+            CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text, chat_id, msg_id)
+                VALUES ('delete', old.rowid_pk, old.text, old.chat_id, old.msg_id);
+                INSERT INTO messages_fts(rowid, text, chat_id, msg_id)
+                VALUES (new.rowid_pk, new.text, new.chat_id, new.msg_id);
+            END;
+            INSERT INTO contacts (chat_id, display_name, created_at, updated_at)
+            VALUES (101, 'Alice', 100, 100);
+            INSERT INTO messages (
+                chat_id, msg_id, sender_id, is_outgoing, origin, text, timestamp, ingested_at
+            ) VALUES (101, 10, 101, 0, 'peer', 'legacy msg', 500, 500);
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    async with SqliteStore(legacy_db, owner_user_id=999_000) as store:
+        async with store.connection.execute("PRAGMA table_info(messages)") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+        assert "edited_at" in cols
+
+        legacy_row = await store.get_message(101, 10)
+        assert legacy_row is not None
+        assert legacy_row.text == "legacy msg"
+        assert legacy_row.edited_at is None
+        assert await store.get_message(101, 999) is None
+
+        # Upsert with edited_at persists and surfaces via read_chat and get_message.
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=10,
+                sender_id=101,
+                is_outgoing=False,
+                origin="peer",
+                text="edited legacy msg",
+                timestamp=500,
+                edited_at=650,
+                ingested_at=650,
+            )
+        )
+        # Re-upserting with edited_at=None preserves existing edited_at via COALESCE.
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=10,
+                sender_id=101,
+                is_outgoing=False,
+                origin="unknown",
+                text="edited legacy msg",
+                timestamp=500,
+                edited_at=None,
+                ingested_at=700,
+            )
+        )
+        # Newer messages in chat 101 and unrelated chat 202.
+        await store.upsert_messages(
+            [
+                _msg(101, 11, text="after 1", timestamp=701),
+                _msg(101, 12, text="after 2", timestamp=702),
+                _msg(202, 50, text="other chat", timestamp=703),
+            ]
+        )
+
+        fetched = await store.get_message(101, 10)
+        assert fetched is not None
+        assert fetched.edited_at == 650
+        assert fetched.origin == "peer"
+
+        chat = await store.read_chat(101)
+        assert chat.messages[0].edited_at == 650
+
+        assert await store.count_messages_after(101, 10) == 2
+        assert await store.count_messages_after(101, 11) == 1
+        assert await store.count_messages_after(101, 12) == 0
+
+        for blocked_id in (*sorted(IMMUTABLE_DENYLIST_CHAT_IDS), 999_000):
+            with pytest.raises(DenylistedChatError):
+                await store.get_message(blocked_id, 1)
+            with pytest.raises(DenylistedChatError):
+                await store.count_messages_after(blocked_id, 1)
+
+    # Re-opening migrated DB is idempotent.
+    async with SqliteStore(legacy_db, owner_user_id=999_000) as store2:
+        again = await store2.get_message(101, 10)
+        assert again is not None and again.edited_at == 650
+
+
+async def test_messages_reactions_json_migration_upsert_and_update(tmp_path: Path) -> None:
+    legacy_db = tmp_path / "legacy_no_reactions.db"
+    raw_conn = sqlite3.connect(legacy_db)
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE contacts (
+                chat_id                INTEGER PRIMARY KEY,
+                username               TEXT,
+                display_name           TEXT NOT NULL,
+                tags_json              TEXT NOT NULL DEFAULT '[]',
+                external_peer_id       TEXT,
+                ignored                INTEGER NOT NULL DEFAULT 0,
+                allow_write            INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused        INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused_reason TEXT,
+                typing_patience        REAL,
+                read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+                last_human_activity_at INTEGER,
+                created_at             INTEGER NOT NULL,
+                updated_at             INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                rowid_pk         INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id          INTEGER NOT NULL,
+                msg_id           INTEGER NOT NULL,
+                sender_id        INTEGER,
+                is_outgoing      INTEGER NOT NULL,
+                origin           TEXT NOT NULL DEFAULT 'unknown',
+                text             TEXT,
+                media_type       TEXT,
+                media_meta_json  TEXT,
+                reply_to_msg_id  INTEGER,
+                timestamp        INTEGER NOT NULL,
+                edited_at        INTEGER,
+                ingested_at      INTEGER NOT NULL,
+                UNIQUE (chat_id, msg_id)
+            );
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+                text,
+                chat_id UNINDEXED,
+                msg_id UNINDEXED,
+                content='messages',
+                content_rowid='rowid_pk',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, text, chat_id, msg_id)
+                VALUES (new.rowid_pk, new.text, new.chat_id, new.msg_id);
+            END;
+            CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text, chat_id, msg_id)
+                VALUES ('delete', old.rowid_pk, old.text, old.chat_id, old.msg_id);
+            END;
+            CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text, chat_id, msg_id)
+                VALUES ('delete', old.rowid_pk, old.text, old.chat_id, old.msg_id);
+                INSERT INTO messages_fts(rowid, text, chat_id, msg_id)
+                VALUES (new.rowid_pk, new.text, new.chat_id, new.msg_id);
+            END;
+            INSERT INTO contacts (chat_id, display_name, created_at, updated_at)
+            VALUES (101, 'Alice', 100, 100);
+            INSERT INTO messages (
+                chat_id, msg_id, sender_id, is_outgoing, origin, text, timestamp, edited_at, ingested_at
+            ) VALUES (101, 10, 101, 0, 'peer', 'legacy msg', 500, 550, 550);
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    async with SqliteStore(legacy_db, owner_user_id=999_000) as store:
+        async with store.connection.execute("PRAGMA table_info(messages)") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+        assert "reactions_json" in cols
+
+        legacy_row = await store.get_message(101, 10)
+        assert legacy_row is not None
+        assert legacy_row.reactions == []
+
+        # update_message_reactions updates reactions cleanly without clobbering text/origin/edited_at.
+        updated = await store.update_message_reactions(
+            101,
+            10,
+            [
+                MessageReaction(emoji="👍", count=2, chosen=True),
+                MessageReaction(emoji="🔥", count=1, chosen=False),
+            ],
+        )
+        assert updated is not None
+        assert updated.text == "legacy msg"
+        assert updated.origin == "peer"
+        assert updated.edited_at == 550
+        assert updated.reactions == [
+            MessageReaction(emoji="👍", count=2, chosen=True),
+            MessageReaction(emoji="🔥", count=1, chosen=False),
+        ]
+
+        # Absent message returns None cleanly.
+        assert await store.update_message_reactions(101, 999, [MessageReaction(emoji="👍")]) is None
+
+        # upsert_message persists and clears reactions cleanly, and read_chat surfaces them.
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=11,
+                sender_id=999_000,
+                is_outgoing=True,
+                origin="daemon",
+                text="daemon reply",
+                timestamp=600,
+                reactions=[MessageReaction(emoji="❤️", count=1, chosen=False)],
+                ingested_at=600,
+            )
+        )
+        chat = await store.read_chat(101)
+        assert [m.reactions for m in chat.messages] == [
+            [
+                MessageReaction(emoji="👍", count=2, chosen=True),
+                MessageReaction(emoji="🔥", count=1, chosen=False),
+            ],
+            [MessageReaction(emoji="❤️", count=1, chosen=False)],
+        ]
+
+        # Clearing reactions on existing message works via empty list.
+        cleared = await store.update_message_reactions(101, 10, [])
+        assert cleared is not None and cleared.reactions == []
+
+        # Search remains intact after update_message_reactions triggers messages_au.
+        hits = await store.search_chat_history(101, "legacy msg")
+        assert [m.msg_id for m in hits.matches] == [10]
+
+        for blocked_id in (*sorted(IMMUTABLE_DENYLIST_CHAT_IDS), 999_000):
+            with pytest.raises(DenylistedChatError):
+                await store.update_message_reactions(blocked_id, 10, [MessageReaction(emoji="👍")])
+
+        with pytest.raises(ValueError, match="positive integer"):
+            await store.update_message_reactions(101, 0, [])
+
+    # Re-opening migrated DB is idempotent.
+    async with SqliteStore(legacy_db, owner_user_id=999_000) as store2:
+        m11 = await store2.get_message(101, 11)
+        assert m11 is not None and m11.reactions == [MessageReaction(emoji="❤️", count=1, chosen=False)]
+
+
+async def test_soft_deleted_messages_excluded_from_unread_inbox_and_count_after() -> None:
+    async with SqliteStore(":memory:") as store:
+        await store.upsert_contact(101, display_name="Alice", read_inbox_max_id=10, now=100)
+        await store.upsert_contact(102, display_name="Bob", read_inbox_max_id=10, now=100)
+        await store.upsert_contact(103, display_name="Charlie", read_inbox_max_id=0, now=100)
+        await store.upsert_contact(104, display_name="Empty", read_inbox_max_id=0, now=100)
+
+        # Chat 101: msg 11 (kept unread peer), msg 12 (soft-deleted unread peer),
+        # msg 13 (kept outgoing), msg 14 (latest, soft-deleted peer).
+        await store.upsert_messages(
+            [
+                _msg(101, 10, is_outgoing=False, origin="peer", text="already read", timestamp=1000),
+                _msg(101, 11, is_outgoing=False, origin="peer", text="kept unread", timestamp=2000),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=12,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="deleted unread",
+                    timestamp=2500,
+                    deleted_at=2600,
+                    ingested_at=2500,
+                ),
+                _msg(101, 13, is_outgoing=True, origin="human", text="kept latest", timestamp=3000),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=14,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="deleted latest",
+                    timestamp=4000,
+                    deleted_at=4100,
+                    ingested_at=4000,
+                ),
+            ]
+        )
+
+        # Chat 102: only unread message (msg 20) is soft-deleted; prior read msg 5 remains visible.
+        await store.upsert_messages(
+            [
+                _msg(102, 5, is_outgoing=False, origin="peer", text="old read msg", timestamp=1500),
+                MessageRecord(
+                    chat_id=102,
+                    msg_id=20,
+                    sender_id=102,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="deleted only unread",
+                    timestamp=3500,
+                    deleted_at=3600,
+                    ingested_at=3500,
+                ),
+            ]
+        )
+
+        # Chat 103: all messages are soft-deleted.
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=103,
+                msg_id=30,
+                sender_id=103,
+                is_outgoing=False,
+                origin="peer",
+                text="only deleted msg",
+                timestamp=5000,
+                deleted_at=5100,
+                ingested_at=5000,
+            )
+        )
+
+        # 1. _count_unread_messages via get_unread_count and read_chat.unread_count.
+        assert await store.get_unread_count(101) == 1
+        assert await store.get_unread_count(102) == 0
+        assert await store.get_unread_count(103) == 0
+
+        chat101 = await store.read_chat(101)
+        assert chat101.unread_count == 1
+        # read_chat still surfaces soft-deleted rows with their deleted_at timestamp.
+        assert [(m.msg_id, m.deleted_at) for m in chat101.messages] == [
+            (10, None),
+            (11, None),
+            (12, 2600),
+            (13, None),
+            (14, 4100),
+        ]
+        chat101_fwd = await store.read_chat(101, after_msg_id=9)
+        assert [(m.msg_id, m.deleted_at) for m in chat101_fwd.messages] == [
+            (10, None),
+            (11, None),
+            (12, 2600),
+            (13, None),
+            (14, 4100),
+        ]
+        # search_chat_history still excludes soft-deleted rows.
+        assert [m.msg_id for m in (await store.search_chat_history(101, "deleted")).matches] == []
+        assert [m.msg_id for m in (await store.search_chat_history(101, "kept")).matches] == [13, 11]
+
+        # 2. count_messages_after excludes soft-deleted rows.
+        assert await store.count_messages_after(101, 10) == 2  # msgs 11 and 13 only
+        assert await store.count_messages_after(101, 11) == 1  # msg 13 only
+        assert await store.count_messages_after(101, 13) == 0  # msg 14 is soft-deleted
+
+        # 3. get_inbox_status excludes soft-deleted messages from unread_count and latest preview/ts.
+        inbox = await store.get_inbox_status()
+        assert [d.chat_id for d in inbox.dialogs] == [101, 102, 104, 103]
+        by_id = {d.chat_id: d for d in inbox.dialogs}
+
+        assert by_id[101].unread_count == 1
+        assert by_id[101].last_message_at == 3000
+        assert by_id[101].last_message_outgoing is True
+        assert by_id[101].last_message_origin == "human"
+        assert by_id[101].last_message_preview == "kept latest"
+
+        assert by_id[102].unread_count == 0
+        assert by_id[102].last_message_at == 1500
+        assert by_id[102].last_message_preview == "old read msg"
+
+        # Chat 103 (all messages soft-deleted) behaves identically to empty chat 104.
+        assert by_id[103].unread_count == 0
+        assert by_id[103].last_message_at is None
+        assert by_id[103].last_message_outgoing is None
+        assert by_id[103].last_message_origin is None
+        assert by_id[103].last_message_preview is None
+
+        unread_only = await store.get_inbox_status(unread_only=True)
+        assert [d.chat_id for d in unread_only.dialogs] == [101]
+
+        since_recent = await store.get_inbox_status(since=2000)
+        assert [d.chat_id for d in since_recent.dialogs] == [101]
+
+        # Cursor pagination across all-deleted and normal dialogs stays consistent.
+        p1 = await store.get_inbox_status(limit=2)
+        assert [d.chat_id for d in p1.dialogs] == [101, 102]
+        assert p1.next_cursor is not None
+        p2 = await store.get_inbox_status(limit=2, cursor=p1.next_cursor)
+        assert [d.chat_id for d in p2.dialogs] == [104, 103]
+        assert p2.next_cursor is None
+
+
+def _classify_shape_for_test(owner_bubbles: list[str]) -> str:
+    total_chars = sum(len(b) for b in owner_bubbles)
+    max_bubble = max(len(b) for b in owner_bubbles)
+    if max_bubble > 120 or total_chars > 150:
+        return "long_substantive"
+    if len(owner_bubbles) >= 2:
+        return "multi_bubble"
+    if max_bubble >= 26:
+        return "medium_single"
+    return "short_single"
+
+
+async def test_style_profile_shape_session_gap_prompt_balance_and_max_samples() -> None:
+    now = 1_800_000_000
+    chat_id = 501
+    async with SqliteStore(":memory:", owner_user_id=999) as store:
+        await store.upsert_contact(chat_id, display_name="Stratified Peer")
+
+        long_single_text = (
+            "I reviewed the full rollout plan and verified that every migration runs cleanly "
+            "without locking the main connection pool under load."
+        )
+        assert len(long_single_text) > 120
+
+        medium_text = "Sure, let's aim for Thursday afternoon."
+        assert 26 <= len(medium_text) <= 120
+
+        msgs: list[MessageRecord] = [
+            # Session 0 (10h ago): unprompted long_substantive
+            _msg(chat_id, 1, is_outgoing=True, origin="human", text=long_single_text, timestamp=now - 10 * 3600),
+            # Session 1 (7h ago): prompted multi_bubble (<= 150 total)
+            _msg(chat_id, 2, is_outgoing=False, origin="peer", text="what do you think?", timestamp=now - 7 * 3600 - 10),
+            _msg(chat_id, 3, is_outgoing=True, origin="human", text="looks solid", timestamp=now - 7 * 3600),
+            _msg(chat_id, 4, is_outgoing=True, origin="human", text="ship it", timestamp=now - 7 * 3600 + 10),
+            # Session 2 (4h ago): unprompted medium_single
+            _msg(chat_id, 5, is_outgoing=True, origin="unknown", text=medium_text, timestamp=now - 4 * 3600),
+            # Session 3 (dense recent thread within <1h): 10 short_single turns (duplicates + daemon exclusion)
+            _msg(chat_id, 6, is_outgoing=False, origin="peer", text="ping 1", timestamp=now - 900),
+            _msg(chat_id, 7, is_outgoing=True, origin="human", text="ok", timestamp=now - 890),
+            _msg(chat_id, 8, is_outgoing=True, origin="daemon", text="daemon leak never", timestamp=now - 850),
+            _msg(chat_id, 9, is_outgoing=True, origin="unknown", text="daemon backfill leak", timestamp=now - 800),
+            _msg(chat_id, 10, is_outgoing=False, origin="peer", text="ping 2", timestamp=now - 750),
+            _msg(chat_id, 11, is_outgoing=True, origin="human", text="ok", timestamp=now - 740),
+            _msg(chat_id, 12, is_outgoing=False, origin="peer", text="ping 3", timestamp=now - 680),
+            _msg(chat_id, 13, is_outgoing=True, origin="human", text="on my way", timestamp=now - 670),
+            _msg(chat_id, 14, is_outgoing=True, origin="human", text="be there soon", timestamp=now - 600),
+            _msg(chat_id, 15, is_outgoing=False, origin="peer", text="ping 4", timestamp=now - 520),
+            _msg(chat_id, 16, is_outgoing=True, origin="human", text="sounds good", timestamp=now - 510),
+            _msg(chat_id, 17, is_outgoing=True, origin="human", text="checking now", timestamp=now - 440),
+            _msg(chat_id, 18, is_outgoing=False, origin="peer", text="ping 5", timestamp=now - 360),
+            _msg(chat_id, 19, is_outgoing=True, origin="human", text="ok", timestamp=now - 350),
+            _msg(chat_id, 20, is_outgoing=True, origin="human", text="ready", timestamp=now - 280),
+            _msg(chat_id, 21, is_outgoing=False, origin="peer", text="ping 6", timestamp=now - 200),
+            _msg(chat_id, 22, is_outgoing=True, origin="human", text="see ya", timestamp=now - 190),
+            _msg(chat_id, 23, is_outgoing=True, origin="human", text="heading out", timestamp=now - 100),
+        ]
+        await store.upsert_messages(msgs)
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job-backfill-exclude",
+                chat_id=chat_id,
+                job_type="send_message",
+                bubbles=["daemon backfill leak"],
+                status="sent",
+                sent_msg_ids=[9],
+                created_at=now - 800,
+                updated_at=now - 800,
+            )
+        )
+
+        # Validation of max_samples bounds and non-int rejection
+        for bad_max in (2, 21, True, False, "8"):
+            with pytest.raises(ValueError, match="max_samples"):
+                await store.get_style_profile(chat_id, now=now, max_samples=bad_max)  # type: ignore[arg-type]
+
+        profile = await store.get_style_profile(chat_id, now=now)
+        assert profile is not None
+        assert profile.sample_size_turns == 13
+        assert len(profile.sample_turns) == 8
+
+        sampled_flat = [b for t in profile.sample_turns for b in t.owner_bubbles]
+        assert "daemon leak never" not in sampled_flat
+        assert "daemon backfill leak" not in sampled_flat
+        assert sampled_flat.count("ok") <= 1
+
+        # All 4 shape buckets and all 3 older sessions must survive despite 10 dense recent turns
+        sampled_shapes = {_classify_shape_for_test(t.owner_bubbles) for t in profile.sample_turns}
+        assert sampled_shapes == {"short_single", "medium_single", "multi_bubble", "long_substantive"}
+        assert long_single_text in sampled_flat
+        assert medium_text in sampled_flat
+        assert ["looks solid", "ship it"] in [t.owner_bubbles for t in profile.sample_turns]
+
+        # Chronological order: older sessions come before dense recent turns
+        assert profile.sample_turns[0].owner_bubbles == [long_single_text]
+        assert profile.sample_turns[1].owner_bubbles == ["looks solid", "ship it"]
+        assert profile.sample_turns[2].owner_bubbles == [medium_text]
+
+        # Prompted vs unprompted balance
+        prompted_n = sum(1 for t in profile.sample_turns if t.peer_prompt is not None)
+        unprompted_n = sum(1 for t in profile.sample_turns if t.peer_prompt is None)
+        assert prompted_n >= 3 and unprompted_n >= 3
+
+        # Explicit max_samples overrides (3 and 12)
+        p3 = await store.get_style_profile(chat_id, now=now, max_samples=3)
+        assert p3 is not None and len(p3.sample_turns) == 3
+        p12 = await store.get_style_profile(chat_id, now=now, max_samples=12)
+        assert p12 is not None and len(p12.sample_turns) == 12
+
+    # Separate DB verifying multi-bubble > 150 chars total classifies as long_substantive
+    # and prompted/unprompted balancing when all turns are uniform shape.
+    async with SqliteStore(":memory:", owner_user_id=999) as store2:
+        await store2.upsert_contact(chat_id, display_name="Balanced Peer")
+        batch: list[MessageRecord] = []
+        mid = 1
+        for sess_idx in range(6):
+            base = now - (6 - sess_idx) * 7200
+            # Prompted turn
+            batch.append(_msg(chat_id, mid, is_outgoing=False, origin="peer", text=f"q {sess_idx}", timestamp=base - 10))
+            mid += 1
+            batch.append(_msg(chat_id, mid, is_outgoing=True, origin="human", text=f"reply {sess_idx}", timestamp=base))
+            mid += 1
+            # Unprompted turn (>60s later inside same session)
+            batch.append(_msg(chat_id, mid, is_outgoing=True, origin="human", text=f"opener {sess_idx}", timestamp=base + 120))
+            mid += 1
+        await store2.upsert_messages(batch)
+        balanced = await store2.get_style_profile(chat_id, now=now, max_samples=8)
+        assert balanced is not None
+        assert len(balanced.sample_turns) == 8
+        prompted_cnt = sum(1 for t in balanced.sample_turns if t.peer_prompt is not None)
+        unprompted_cnt = sum(1 for t in balanced.sample_turns if t.peer_prompt is None)
+        assert prompted_cnt == 4 and unprompted_cnt == 4
+
+    async with SqliteStore(":memory:", owner_user_id=999) as store3:
+        await store3.upsert_contact(chat_id, display_name="Long Multi Peer")
+        long_b1 = "a" * 80
+        long_b2 = "b" * 80
+        assert len(long_b1) <= 120 and len(long_b2) <= 120 and len(long_b1) + len(long_b2) > 150
+        batch3: list[MessageRecord] = [
+            _msg(chat_id, 1, is_outgoing=True, origin="human", text=long_b1, timestamp=now - 5 * 3600),
+            _msg(chat_id, 2, is_outgoing=True, origin="human", text=long_b2, timestamp=now - 5 * 3600 + 10),
+            _msg(chat_id, 3, is_outgoing=True, origin="human", text="hi", timestamp=now - 4 * 3600),
+            _msg(chat_id, 4, is_outgoing=True, origin="human", text="there", timestamp=now - 4 * 3600 + 10),
+        ]
+        mid3 = 5
+        for idx in range(8):
+            ts = now - 900 + idx * 90
+            batch3.append(_msg(chat_id, mid3, is_outgoing=True, origin="human", text=f"short {idx}", timestamp=ts))
+            mid3 += 1
+        await store3.upsert_messages(batch3)
+        prof3 = await store3.get_style_profile(chat_id, now=now, max_samples=4)
+        assert prof3 is not None
+        sampled_bubbles3 = [t.owner_bubbles for t in prof3.sample_turns]
+        assert [long_b1, long_b2] in sampled_bubbles3
+        assert ["hi", "there"] in sampled_bubbles3
+
+
+async def test_adr0006_sqlite_static_visibility_fuses_and_precedence(tmp_path: Path) -> None:
+    db_path = tmp_path / "fuses.db"
+    # Seed unconstrained DB first so rows exist for all chats (101, 202, 501).
+    async with SqliteStore(db_path, owner_user_id=999) as seed_store:
+        await seed_store.upsert_contact(101, display_name="Allowed", now=100)
+        await seed_store.upsert_contact(202, display_name="Excluded", now=100)
+        await seed_store.upsert_contact(501, display_name="Denylisted", now=100)
+        await seed_store.record_human_activity(202, 500, now=500)
+        await seed_store.record_human_activity(501, 600, now=600)
+        await seed_store.upsert_messages(
+            [
+                _msg(101, 1, text="hello allowed", timestamp=110),
+                _msg(202, 1, text="hello excluded", timestamp=110),
+                _msg(501, 1, text="hello denylisted", timestamp=110),
+            ]
+        )
+        await seed_store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job-101",
+                chat_id=101,
+                job_type="mark_as_read",
+                up_to_msg_id=1,
+                status="queued",
+                created_at=100,
+                updated_at=100,
+            )
+        )
+        await seed_store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job-202",
+                chat_id=202,
+                job_type="mark_as_read",
+                up_to_msg_id=1,
+                status="queued",
+                created_at=100,
+                updated_at=100,
+            )
+        )
+        await seed_store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job-501",
+                chat_id=501,
+                job_type="mark_as_read",
+                up_to_msg_id=1,
+                status="queued",
+                created_at=100,
+                updated_at=100,
+            )
+        )
+
+    # Configure store via Settings: 501 is in BOTH denylisted_chat_ids and allowed_chat_ids (denylist wins).
+    settings = Settings(
+        _env_file=None,
+        db_path=db_path,
+        owner_user_id=999,
+        denylisted_chat_ids=[501],
+        allowed_chat_ids=[101, 501],
+    )
+    async with SqliteStore.from_settings(settings) as store:
+        assert [c.chat_id for c in await store.list_contacts()] == [101]
+        inbox = await store.get_inbox_status(chat_ids=[101, 202, 501])
+        assert [d.chat_id for d in inbox.dialogs] == [101]
+        # Global last_human_activity_at excludes non-visible chats (202/501).
+        assert inbox.last_human_activity_at is None
+
+        # Allowed chat works
+        assert (await store.read_chat(101)).chat_id == 101
+        assert len((await store.search_chat_history(101, "hello")).matches) == 1
+        assert (await store.get_outbound_job("job-101")) is not None
+
+        # Denylisted chat raises DenylistedChatError even though 501 is in allowed_chat_ids
+        with pytest.raises(DenylistedChatError):
+            await store.get_contact(501)
+        with pytest.raises(DenylistedChatError):
+            await store.upsert_contact(501, display_name="Blocked")
+        with pytest.raises(DenylistedChatError):
+            await store.upsert_message(_msg(501, 2, text="x"))
+        with pytest.raises(DenylistedChatError):
+            await store.read_chat(501)
+        with pytest.raises(DenylistedChatError):
+            await store.search_chat_history(501, "hello")
+        with pytest.raises(DenylistedChatError):
+            await store.get_style_profile(501)
+        with pytest.raises(DenylistedChatError):
+            await store.get_outbound_job("job-501")
+
+        # Excluded chat raises ChatNotAllowedError
+        with pytest.raises(ChatNotAllowedError):
+            await store.get_contact(202)
+        with pytest.raises(ChatNotAllowedError):
+            await store.upsert_contact(202, display_name="Blocked")
+        with pytest.raises(ChatNotAllowedError):
+            await store.upsert_message(_msg(202, 2, text="x"))
+        with pytest.raises(ChatNotAllowedError):
+            await store.read_chat(202)
+        with pytest.raises(ChatNotAllowedError):
+            await store.search_chat_history(202, "hello")
+        with pytest.raises(ChatNotAllowedError):
+            await store.get_style_profile(202)
+        with pytest.raises(ChatNotAllowedError):
+            await store.get_outbound_job("job-202")
+
+
+async def test_adr0006_last_human_message_at_migration_and_monotonic_updates(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy_pre_t1.db"
+    # Build a legacy pre-T1 SQLite DB without contacts.last_human_message_at.
+    raw = sqlite3.connect(db_path)
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE contacts (
+                chat_id                INTEGER PRIMARY KEY,
+                username               TEXT,
+                display_name           TEXT NOT NULL,
+                tags_json              TEXT NOT NULL DEFAULT '[]',
+                external_peer_id       TEXT,
+                ignored                INTEGER NOT NULL DEFAULT 0,
+                allow_write            INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused        INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused_reason TEXT,
+                typing_patience        REAL,
+                read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+                last_human_activity_at INTEGER,
+                created_at             INTEGER NOT NULL,
+                updated_at             INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                rowid_pk         INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id          INTEGER NOT NULL,
+                msg_id           INTEGER NOT NULL,
+                sender_id        INTEGER,
+                is_outgoing      INTEGER NOT NULL,
+                origin           TEXT NOT NULL DEFAULT 'unknown',
+                text             TEXT,
+                media_type       TEXT,
+                media_meta_json  TEXT,
+                reply_to_msg_id  INTEGER,
+                timestamp        INTEGER NOT NULL,
+                edited_at        INTEGER,
+                deleted_at       INTEGER,
+                reactions_json   TEXT,
+                ingested_at      INTEGER NOT NULL,
+                UNIQUE (chat_id, msg_id)
+            );
+            INSERT INTO contacts (chat_id, display_name, created_at, updated_at)
+            VALUES (101, 'Alice', 100, 100), (102, 'Bob', 100, 100);
+            INSERT INTO messages (chat_id, msg_id, sender_id, is_outgoing, origin, text, timestamp, ingested_at)
+            VALUES
+                (101, 1, 999, 1, 'human', 'older human', 1000, 1000),
+                (101, 2, 999, 1, 'human', 'latest human', 1500, 1500),
+                (101, 3, 999, 1, 'daemon', 'daemon reply', 1900, 1900),
+                (102, 1, 102, 0, 'peer', 'peer only', 2000, 2000),
+                (102, 2, 999, 1, 'unknown', 'backfill unknown', 2100, 2100);
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    # Migration rebuilds 14-column pre-v1.2 contacts table to 8 columns and backfills
+    # last_human_message_at strictly from origin='human' messages.
+    async with SqliteStore(db_path) as store:
+        async with store.connection.execute("PRAGMA table_info(contacts)") as cur:
+            contact_cols = {row["name"] for row in await cur.fetchall()}
+        assert contact_cols == {
+            "chat_id",
+            "username",
+            "display_name",
+            "read_inbox_max_id",
+            "last_human_activity_at",
+            "last_human_message_at",
+            "created_at",
+            "updated_at",
+        }
+
+        c101 = await store.get_contact(101)
+        c102 = await store.get_contact(102)
+        assert c101 is not None and c101.last_human_message_at == 1500
+        assert c102 is not None and c102.last_human_message_at is None
+
+        # Read-receipt activity must NOT update last_human_message_at.
+        c101_read = await store.record_human_activity(
+            101, 2200, is_human_message=False, now=2200
+        )
+        assert c101_read is not None
+        assert c101_read.last_human_activity_at == 2200
+        assert c101_read.last_human_message_at == 1500
+
+        # Manual outgoing owner message updates both monotonically.
+        c101_msg = await store.record_human_activity(
+            101, 2500, is_human_message=True, now=2500
+        )
+        assert c101_msg is not None
+        assert c101_msg.last_human_activity_at == 2500
+        assert c101_msg.last_human_message_at == 2500
+
+        c101_older = await store.record_human_activity(
+            101, 1800, is_human_message=True, now=2501
+        )
+        assert c101_older is not None and c101_older.last_human_message_at == 2500
+
+        # Exposed on ReadChatResponse and InboxDialogSummary.
+        rc = await store.read_chat(101)
+        assert rc.last_human_message_at == 2500
+        inbox = await store.get_inbox_status()
+        by_id = {d.chat_id: d for d in inbox.dialogs}
+        assert by_id[101].last_human_message_at == 2500
+        assert by_id[102].last_human_message_at is None
+
+    # Re-opening DB is idempotent and preserves values.
+    async with SqliteStore(db_path) as store_reopened:
+        c101_again = await store_reopened.get_contact(101)
+        assert c101_again is not None and c101_again.last_human_message_at == 2500
+
+
+async def test_adr0006_contacts_rebuild_migration_14_and_15_column_idempotent(
+    tmp_path: Path,
+) -> None:
+    # 1. Legacy 14-column pre-v1.2 contacts DB (with retired policy columns, no last_human_message_at)
+    db_14 = tmp_path / "legacy_14col.db"
+    raw = sqlite3.connect(db_14)
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE contacts (
+                chat_id                INTEGER PRIMARY KEY,
+                username               TEXT,
+                display_name           TEXT NOT NULL,
+                tags_json              TEXT NOT NULL DEFAULT '[]',
+                external_peer_id       TEXT,
+                ignored                INTEGER NOT NULL DEFAULT 0,
+                allow_write            INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused        INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused_reason TEXT,
+                typing_patience        REAL,
+                read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+                last_human_activity_at INTEGER,
+                created_at             INTEGER NOT NULL,
+                updated_at             INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                rowid_pk         INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id          INTEGER NOT NULL,
+                msg_id           INTEGER NOT NULL,
+                sender_id        INTEGER,
+                is_outgoing      INTEGER NOT NULL,
+                origin           TEXT NOT NULL DEFAULT 'unknown',
+                text             TEXT,
+                media_type       TEXT,
+                media_meta_json  TEXT,
+                reply_to_msg_id  INTEGER,
+                timestamp        INTEGER NOT NULL,
+                edited_at        INTEGER,
+                deleted_at       INTEGER,
+                reactions_json   TEXT,
+                ingested_at      INTEGER NOT NULL,
+                UNIQUE (chat_id, msg_id)
+            );
+            INSERT INTO contacts (
+                chat_id, username, display_name, tags_json, external_peer_id,
+                ignored, allow_write, autonomy_paused, autonomy_paused_reason, typing_patience,
+                read_inbox_max_id, last_human_activity_at, created_at, updated_at
+            ) VALUES
+                (101, 'alice', 'Alice', '["vip"]', 'ext_peer_1', 1, 1, 1, 'paused', 0.5, 42, 1600, 100, 200),
+                (102, NULL, 'Bob', '[]', NULL, 0, 0, 0, NULL, NULL, 5, NULL, 110, 210);
+            INSERT INTO messages (
+                chat_id, msg_id, sender_id, is_outgoing, origin, text, timestamp, ingested_at
+            ) VALUES
+                (101, 1, 999, 1, 'human', 'first', 1200, 1200),
+                (101, 2, 999, 1, 'human', 'second', 1550, 1550),
+                (101, 3, 999, 1, 'daemon', 'bot', 1700, 1700),
+                (102, 1, 102, 0, 'peer', 'hi', 1300, 1300);
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    async with SqliteStore(db_14) as store:
+        async with store.connection.execute("PRAGMA table_info(contacts)") as cur:
+            cols = [row["name"] for row in await cur.fetchall()]
+        assert cols == [
+            "chat_id",
+            "username",
+            "display_name",
+            "read_inbox_max_id",
+            "last_human_activity_at",
+            "last_human_message_at",
+            "created_at",
+            "updated_at",
+        ]
+        c101 = await store.get_contact(101)
+        assert c101 is not None
+        assert c101.username == "alice"
+        assert c101.display_name == "Alice"
+        assert c101.read_inbox_max_id == 42
+        assert c101.last_human_activity_at == 1600
+        assert c101.last_human_message_at == 1550
+        assert c101.created_at == 100
+        assert c101.updated_at == 200
+
+        c102 = await store.get_contact(102)
+        assert c102 is not None
+        assert c102.username is None
+        assert c102.display_name == "Bob"
+        assert c102.read_inbox_max_id == 5
+        assert c102.last_human_activity_at is None
+        assert c102.last_human_message_at is None
+
+    # Idempotent re-open
+    async with SqliteStore(db_14) as store_again:
+        assert await store_again.get_contact(101) == c101
+        assert await store_again.get_contact(102) == c102
+
+    # 2. T1 15-column contacts DB (retired columns + existing last_human_message_at) preserves values
+    db_15 = tmp_path / "legacy_15col.db"
+    raw15 = sqlite3.connect(db_15)
+    try:
+        raw15.executescript(
+            """
+            CREATE TABLE contacts (
+                chat_id                INTEGER PRIMARY KEY,
+                username               TEXT,
+                display_name           TEXT NOT NULL,
+                tags_json              TEXT NOT NULL DEFAULT '[]',
+                external_peer_id       TEXT,
+                ignored                INTEGER NOT NULL DEFAULT 0,
+                allow_write            INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused        INTEGER NOT NULL DEFAULT 0,
+                autonomy_paused_reason TEXT,
+                typing_patience        REAL,
+                read_inbox_max_id      INTEGER NOT NULL DEFAULT 0,
+                last_human_activity_at INTEGER,
+                last_human_message_at  INTEGER,
+                created_at             INTEGER NOT NULL,
+                updated_at             INTEGER NOT NULL
+            );
+            INSERT INTO contacts (
+                chat_id, username, display_name, read_inbox_max_id,
+                last_human_activity_at, last_human_message_at, created_at, updated_at
+            ) VALUES (101, 'alice', 'Alice', 9, 1800, 1750, 100, 200);
+            """
+        )
+        raw15.commit()
+    finally:
+        raw15.close()
+
+    async with SqliteStore(db_15) as store15:
+        async with store15.connection.execute("PRAGMA table_info(contacts)") as cur:
+            cols15 = [row["name"] for row in await cur.fetchall()]
+        assert len(cols15) == 8
+        c101_15 = await store15.get_contact(101)
+        assert c101_15 is not None and c101_15.last_human_message_at == 1750

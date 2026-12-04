@@ -1,0 +1,17 @@
+.worktrees/
+
+# Local empirical / live-verification notes (keep private on this machine; outside docs/ so rig check-docs stays green)
+empirical/
+
+# Live runtime data & secrets (never commit)
+data/
+.env
+*.session
+*.session-journal
+
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+

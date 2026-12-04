@@ -1,0 +1,38 @@
+# agent-rig built-in deny policy defaults (governed by docs/adr/0007-thin-ergonomic-bump-stops-over-userland-dlp.md)
+# Evaluated top-to-bottom where the last matching rule wins (.gitignore semantics).
+# Lines starting with `#` are comments.
+
+# --- Host credential stores ---
+~/.ssh/id_*
+~/.gnupg/**
+~/.aws/credentials
+~/.config/sops/age/**
+~/.kube/config
+~/.config/rclone/rclone.conf
+~/.netrc
+~/.npmrc
+~/.pypirc
+~/.docker/config.json
+~/.config/gh/hosts.yml
+
+# --- Repository & local secret files ---
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.agekey
+*.tfstate
+*.tfstate.*
+*vault_pass*
+
+# --- Safe public keys, templates, and encrypted containers ---
+!*.pub
+!*.example
+!*.sample
+!*.template
+!*.dist
+!*.schema
+!*.sops.*
+!*.enc.*
