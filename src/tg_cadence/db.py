@@ -32,6 +32,9 @@ from tg_cadence.models import (
     MessageRecord,
     OutboundJobRecord,
     OutboundJobStatus,
+    PacingHistoryChat,
+    PacingHistoryMessage,
+    PacingHistoryResponse,
     ReadChatResponse,
     SearchChatHistoryResponse,
     SearchMatch,
@@ -84,6 +87,13 @@ _STYLE_MIN_TURNS = 3
 _STYLE_MIN_SAMPLE_TURNS = 3
 _STYLE_MAX_SAMPLE_TURNS = 20
 _STYLE_DEFAULT_SAMPLE_TURNS = 8
+
+_PACING_MAX_CHATS = 100
+_PACING_DEFAULT_MAX_CHATS = 25
+_PACING_MAX_MESSAGES_PER_CHAT = 2000
+_PACING_DEFAULT_MAX_MESSAGES_PER_CHAT = 500
+_PACING_MAX_TOTAL_MESSAGES = 25000
+_PACING_DEFAULT_MAX_TOTAL_MESSAGES = 10000
 
 _EMOJI_UNIT = (
     r"(?:"
@@ -933,6 +943,15 @@ class SqliteStore:
             # ADR 0002 §4: Idempotently add nullable reactions_json on pre-M4.2 SQLite DBs.
             await conn.execute("ALTER TABLE messages ADD COLUMN reactions_json TEXT")
             await conn.commit()
+
+        # Cadence Protocol v1.4 §4.2: covering index for multi-chat pacing-history queries.
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_deleted_ts_msgid
+                ON messages (chat_id, deleted_at, timestamp DESC, msg_id DESC)
+            """
+        )
+        await conn.commit()
 
         async with conn.execute("PRAGMA table_info(outbound_jobs)") as cur:
             job_cols = {row["name"] for row in await cur.fetchall()}
@@ -2437,4 +2456,288 @@ class SqliteStore:
             top_emojis=top_emojis,
             top_reactions=top_reactions,
             sample_turns=sample_turns,
+        )
+
+    async def get_pacing_history(
+        self,
+        *,
+        chat_ids: Sequence[int] | None = None,
+        since: int | None = None,
+        until: int | None = None,
+        max_chats: int = _PACING_DEFAULT_MAX_CHATS,
+        max_messages_per_chat: int = _PACING_DEFAULT_MAX_MESSAGES_PER_CHAT,
+        max_total_messages: int = _PACING_DEFAULT_MAX_TOTAL_MESSAGES,
+        authorized_chat_ids: Collection[int] | None = None,
+    ) -> PacingHistoryResponse:
+        """Return bounded, privacy-safe chronological timing history for pacing calibration (Cadence Protocol v1.4 §4.2, §5)."""
+        conn = self.connection
+
+        validated_since: int | None = None
+        if since is not None:
+            validated_since = _validate_int(since, "since")
+            if validated_since < 0:
+                raise ValueError("since must be >= 0")
+
+        validated_until: int | None = None
+        if until is not None:
+            validated_until = _validate_int(until, "until")
+            if validated_until < 0:
+                raise ValueError("until must be >= 0")
+
+        if (
+            validated_since is not None
+            and validated_until is not None
+            and validated_until < validated_since
+        ):
+            raise ValueError("until must be >= since")
+
+        validated_max_chats = _validate_int(max_chats, "max_chats")
+        if validated_max_chats < 1 or validated_max_chats > _PACING_MAX_CHATS:
+            raise ValueError(f"max_chats must be between 1 and {_PACING_MAX_CHATS}")
+
+        validated_max_per_chat = _validate_int(max_messages_per_chat, "max_messages_per_chat")
+        if validated_max_per_chat < 1 or validated_max_per_chat > _PACING_MAX_MESSAGES_PER_CHAT:
+            raise ValueError(
+                f"max_messages_per_chat must be between 1 and {_PACING_MAX_MESSAGES_PER_CHAT}"
+            )
+
+        validated_max_total = _validate_int(max_total_messages, "max_total_messages")
+        if validated_max_total < 1 or validated_max_total > _PACING_MAX_TOTAL_MESSAGES:
+            raise ValueError(
+                f"max_total_messages must be between 1 and {_PACING_MAX_TOTAL_MESSAGES}"
+            )
+
+        auth_set: frozenset[int] | None = (
+            frozenset(authorized_chat_ids) if authorized_chat_ids is not None else None
+        )
+
+        requested_visible_ids: list[int] | None = None
+        if chat_ids is not None:
+            if len(chat_ids) > _PACING_MAX_CHATS:
+                raise ValueError(f"chat_ids length must be <= {_PACING_MAX_CHATS}")
+            requested_visible_ids = []
+            seen_ids: set[int] = set()
+            for raw_id in chat_ids:
+                cid = _validate_int(raw_id, "chat_ids[]")
+                if cid <= 0:
+                    raise ValueError("chat_ids entries must be positive integers")
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                # Cadence Protocol v1.4 §4.2: enforce visibility fuses without existence oracle.
+                if not is_chat_visible(
+                    cid,
+                    owner_user_id=self.owner_user_id,
+                    denylisted_chat_ids=self.denylisted_chat_ids,
+                    allowed_chat_ids=self.allowed_chat_ids,
+                ):
+                    continue
+                if auth_set is not None and cid not in auth_set:
+                    continue
+                requested_visible_ids.append(cid)
+            if not requested_visible_ids:
+                return PacingHistoryResponse(
+                    since=validated_since,
+                    until=validated_until,
+                    truncated=False,
+                    chats=[],
+                )
+
+        window_clauses: list[str] = ["m.deleted_at IS NULL"]
+        window_params: list[Any] = []
+        if validated_since is not None:
+            window_clauses.append("m.timestamp >= ?")
+            window_params.append(validated_since)
+        if validated_until is not None:
+            window_clauses.append("m.timestamp <= ?")
+            window_params.append(validated_until)
+        window_sql = " AND ".join(window_clauses)
+
+        chats_truncated = False
+        selected_chats: list[tuple[int, str]] = []
+
+        if requested_visible_ids is not None:
+            placeholders = ", ".join("?" for _ in requested_visible_ids)
+            async with conn.execute(
+                f"SELECT chat_id, display_name FROM contacts WHERE chat_id IN ({placeholders})",
+                requested_visible_ids,
+            ) as cur:
+                contact_rows = await cur.fetchall()
+            contact_by_id = {int(r["chat_id"]): str(r["display_name"]) for r in contact_rows}
+            matched_chats = [
+                (cid, contact_by_id[cid])
+                for cid in requested_visible_ids
+                if cid in contact_by_id
+            ]
+            chats_truncated = len(matched_chats) > validated_max_chats
+            selected_chats = matched_chats[:validated_max_chats]
+        else:
+            vis_sql, vis_params = _visibility_sql_clause(
+                "c.chat_id",
+                self.owner_user_id,
+                self.denylisted_chat_ids,
+                self.allowed_chat_ids,
+            )
+            select_clauses = [vis_sql, window_sql]
+            select_params: list[Any] = [*vis_params, *window_params]
+            if auth_set is not None:
+                if not auth_set:
+                    return PacingHistoryResponse(
+                        since=validated_since,
+                        until=validated_until,
+                        truncated=False,
+                        chats=[],
+                    )
+                auth_sorted = sorted(auth_set)
+                auth_placeholders = ", ".join("?" for _ in auth_sorted)
+                select_clauses.append(f"c.chat_id IN ({auth_placeholders})")
+                select_params.extend(auth_sorted)
+
+            async with conn.execute(
+                f"""
+                SELECT c.chat_id, c.display_name, MAX(m.timestamp) AS last_ts
+                FROM contacts c
+                JOIN messages m ON m.chat_id = c.chat_id
+                WHERE {' AND '.join(select_clauses)}
+                GROUP BY c.chat_id, c.display_name
+                ORDER BY last_ts DESC, c.chat_id ASC
+                LIMIT ?
+                """,
+                [*select_params, validated_max_chats + 1],
+            ) as cur:
+                chat_rows = await cur.fetchall()
+            chats_truncated = len(chat_rows) > validated_max_chats
+            selected_chats = [
+                (int(r["chat_id"]), str(r["display_name"]))
+                for r in chat_rows[:validated_max_chats]
+            ]
+
+        if not selected_chats:
+            return PacingHistoryResponse(
+                since=validated_since,
+                until=validated_until,
+                truncated=chats_truncated,
+                chats=[],
+            )
+
+        selected_ids = [cid for cid, _ in selected_chats]
+        daemon_sent_by_chat: dict[int, set[int]] = {}
+        id_placeholders = ", ".join("?" for _ in selected_ids)
+        # Cadence Protocol v1.4 §4.2: normalize legacy outgoing origin='unknown'/blank rows
+        # present in outbound_jobs.sent_msg_ids_json to 'daemon' (matching get_style_profile).
+        async with conn.execute(
+            f"""
+            SELECT chat_id, sent_msg_ids_json
+            FROM outbound_jobs
+            WHERE chat_id IN ({id_placeholders}) AND sent_msg_ids_json != '[]'
+            """,
+            selected_ids,
+        ) as cur:
+            job_rows = await cur.fetchall()
+        for job_row in job_rows:
+            try:
+                parsed_ids = json.loads(job_row["sent_msg_ids_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed_ids, list):
+                cid_bucket = daemon_sent_by_chat.setdefault(int(job_row["chat_id"]), set())
+                for mid in parsed_ids:
+                    if isinstance(mid, int) and not isinstance(mid, bool):
+                        cid_bucket.add(mid)
+
+        # Cadence Protocol v1.4 §4.2: balanced multi-chat budgeting under max_total_messages.
+        effective_per_chat = min(
+            validated_max_per_chat,
+            max(1, validated_max_total // len(selected_chats)),
+        )
+        remaining_total = validated_max_total
+
+        plain_window_clauses: list[str] = ["chat_id = ?", "deleted_at IS NULL"]
+        if validated_since is not None:
+            plain_window_clauses.append("timestamp >= ?")
+        if validated_until is not None:
+            plain_window_clauses.append("timestamp <= ?")
+        plain_window_sql = " AND ".join(plain_window_clauses)
+
+        chat_results: list[PacingHistoryChat] = []
+        for cid, display_name in selected_chats:
+            chat_params: list[Any] = [cid, *window_params]
+            async with conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM messages WHERE {plain_window_sql}",
+                chat_params,
+            ) as cur:
+                cnt_row = await cur.fetchone()
+            total_in_window = int(cnt_row["cnt"]) if cnt_row is not None else 0
+
+            chat_budget = min(effective_per_chat, remaining_total)
+            if total_in_window > 0 and chat_budget > 0:
+                async with conn.execute(
+                    f"""
+                    SELECT msg_id, is_outgoing, origin, text, timestamp
+                    FROM messages
+                    WHERE {plain_window_sql}
+                    ORDER BY timestamp DESC, msg_id DESC
+                    LIMIT ?
+                    """,
+                    [*chat_params, chat_budget],
+                ) as cur:
+                    rows_desc = await cur.fetchall()
+                rows_asc = list(reversed(rows_desc))
+            else:
+                rows_asc = []
+
+            daemon_ids = daemon_sent_by_chat.get(cid, ())
+            messages: list[PacingHistoryMessage] = []
+            for row in rows_asc:
+                msg_id = int(row["msg_id"])
+                is_outgoing = bool(row["is_outgoing"])
+                raw_origin = row["origin"]
+                if (
+                    is_outgoing
+                    and (raw_origin is None or raw_origin == "" or raw_origin == "unknown")
+                    and msg_id in daemon_ids
+                ):
+                    normalized_origin: MessageOrigin = "daemon"
+                elif raw_origin in ("peer", "human", "daemon", "unknown"):
+                    normalized_origin = raw_origin
+                else:
+                    normalized_origin = "unknown"
+
+                text = row["text"]
+                if isinstance(text, str) and text:
+                    char_len = len(text)
+                    ends_with_question = text.rstrip().endswith(("?", "？"))
+                else:
+                    char_len = 0
+                    ends_with_question = False
+
+                messages.append(
+                    PacingHistoryMessage(
+                        msg_id=msg_id,
+                        is_outgoing=is_outgoing,
+                        origin=normalized_origin,
+                        timestamp=int(row["timestamp"]),
+                        char_len=char_len,
+                        ends_with_question=ends_with_question,
+                    )
+                )
+
+            remaining_total -= len(messages)
+            chat_truncated = total_in_window > len(messages)
+            chat_results.append(
+                PacingHistoryChat(
+                    chat_id=cid,
+                    display_name=display_name,
+                    total_messages_in_window=total_in_window,
+                    truncated=chat_truncated,
+                    messages=messages,
+                )
+            )
+
+        any_truncated = chats_truncated or any(c.truncated for c in chat_results)
+        return PacingHistoryResponse(
+            since=validated_since,
+            until=validated_until,
+            truncated=any_truncated,
+            chats=chat_results,
         )

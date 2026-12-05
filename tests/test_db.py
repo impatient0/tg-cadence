@@ -1960,3 +1960,351 @@ async def test_adr0006_contacts_rebuild_migration_14_and_15_column_idempotent(
         assert len(cols15) == 8
         c101_15 = await store15.get_contact(101)
         assert c101_15 is not None and c101_15.last_human_message_at == 1750
+
+
+@pytest.mark.asyncio
+async def test_pacing_history_index_and_query_plan(tmp_path: Path) -> None:
+    """Verify covering index exists and SQLite uses it without temp B-tree sorting."""
+    db_path = tmp_path / "pacing_idx.db"
+    async with SqliteStore(db_path) as store:
+        async with store.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_chat_deleted_ts_msgid'"
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+
+        async with store.connection.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT msg_id, is_outgoing, origin, text, timestamp
+            FROM messages
+            WHERE chat_id = ? AND deleted_at IS NULL AND timestamp >= ? AND timestamp <= ?
+            ORDER BY timestamp DESC, msg_id DESC
+            LIMIT ?
+            """,
+            (101, 1000, 2000, 50),
+        ) as cur:
+            plan_rows = await cur.fetchall()
+        plan_text = " ".join(str(r["detail"]) for r in plan_rows)
+        assert "idx_messages_chat_deleted_ts_msgid" in plan_text
+        assert "USE TEMP B-TREE FOR ORDER BY" not in plan_text
+
+
+@pytest.mark.asyncio
+async def test_pacing_history_privacy_origins_questions_and_bounds(tmp_path: Path) -> None:
+    """Verify zero plaintext, deleted exclusion, full origin retention + outbound_jobs normalization, and char_len/question flags."""
+    db_path = tmp_path / "pacing.db"
+    # Seed chat 202 before opening with denylisted_chat_ids=[202] to test silent omission of pre-existing denylisted chats.
+    async with SqliteStore(db_path, owner_user_id=9999) as seed_store:
+        await seed_store.upsert_contact(202, display_name="Blocked Bob", username="blocked_bob", now=1000)
+        await seed_store.upsert_message(
+            MessageRecord(
+                chat_id=202,
+                msg_id=1,
+                sender_id=202,
+                is_outgoing=False,
+                origin="peer",
+                text="BLOCKED_SECRET?",
+                timestamp=1010,
+                ingested_at=1010,
+            )
+        )
+
+    async with SqliteStore(
+        db_path,
+        owner_user_id=9999,
+        denylisted_chat_ids=[202],
+    ) as store:
+        await store.upsert_contact(101, display_name="Alice", username="secret_alice_handle", now=1000)
+
+        await store.upsert_messages(
+            [
+                # Peer question with trailing whitespace
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=1,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="SECRET_BODY_1 are you free?  \n",
+                    timestamp=1000,
+                    ingested_at=1000,
+                ),
+                # Authentic human reply
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=2,
+                    sender_id=9999,
+                    is_outgoing=True,
+                    origin="human",
+                    text="SECRET_BODY_2 yes!",
+                    timestamp=1015,
+                    ingested_at=1015,
+                ),
+                # Daemon reply
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=3,
+                    sender_id=9999,
+                    is_outgoing=True,
+                    origin="daemon",
+                    text="SECRET_BODY_3 fullwidth？ ",
+                    timestamp=1030,
+                    ingested_at=1030,
+                ),
+                # Legacy outgoing origin='unknown' present in outbound_jobs.sent_msg_ids_json -> normalized to 'daemon'
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=4,
+                    sender_id=9999,
+                    is_outgoing=True,
+                    origin="unknown",
+                    text="SECRET_LEGACY_DAEMON",
+                    timestamp=1045,
+                    ingested_at=1045,
+                ),
+                # Legacy outgoing origin='unknown' NOT in outbound_jobs -> stays 'unknown'
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=5,
+                    sender_id=9999,
+                    is_outgoing=True,
+                    origin="unknown",
+                    text=None,
+                    media_type="voice",
+                    media_meta=MediaMetadata(duration_sec=12.0, file_name="secret_audio.ogg"),
+                    timestamp=1060,
+                    ingested_at=1060,
+                ),
+                # Soft-deleted message INSIDE [since, until] must be excluded from both messages and total_messages_in_window
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=6,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="SECRET_DELETED?",
+                    timestamp=1055,
+                    ingested_at=1055,
+                ),
+                # Out-of-window messages (before since=1000 and after until=1060)
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=0,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="before window?",
+                    timestamp=999,
+                    ingested_at=999,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=7,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="after window?",
+                    timestamp=1061,
+                    ingested_at=1061,
+                ),
+            ]
+        )
+        await store.mark_messages_deleted([6], chat_id=101, deleted_at=1080)
+
+        # Record msg_id=4 as daemon-sent in outbound_jobs
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job_legacy_daemon",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["SECRET_LEGACY_DAEMON"],
+                status="sent",
+                sent_msg_ids=[4],
+                created_at=1040,
+                updated_at=1045,
+            )
+        )
+
+        # Non-outgoing unknown message with msg_id=4 must NOT be reclassified to 'daemon'
+        await store.upsert_contact(103, display_name="Carol", now=1000)
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=103,
+                msg_id=4,
+                sender_id=103,
+                is_outgoing=False,
+                origin="unknown",
+                text="really? ok",
+                timestamp=1050,
+                ingested_at=1050,
+            )
+        )
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job_carol_collision",
+                chat_id=103,
+                job_type="send_message",
+                bubbles=["hi"],
+                status="sent",
+                sent_msg_ids=[4],
+                created_at=1049,
+                updated_at=1050,
+            )
+        )
+
+        res = await store.get_pacing_history(
+            chat_ids=[101, 202, 777000, 9999, 88888, 103],
+            since=1000,
+            until=1060,
+        )
+        assert res.since == 1000
+        assert res.until == 1060
+        assert res.truncated is False
+        assert [c.chat_id for c in res.chats] == [101, 103]
+
+        # Zero plaintext anywhere in serialized JSON
+        dumped_json = res.model_dump_json()
+        for forbidden_substr in (
+            "SECRET_BODY_1",
+            "SECRET_BODY_2",
+            "SECRET_BODY_3",
+            "SECRET_LEGACY_DAEMON",
+            "SECRET_DELETED",
+            "secret_alice_handle",
+            "secret_audio.ogg",
+            "blocked_bob",
+            "BLOCKED_SECRET",
+        ):
+            assert forbidden_substr not in dumped_json
+
+        dumped = res.model_dump()
+        for chat_obj in dumped["chats"]:
+            assert set(chat_obj.keys()) == {
+                "chat_id",
+                "display_name",
+                "total_messages_in_window",
+                "truncated",
+                "messages",
+            }
+            for msg_obj in chat_obj["messages"]:
+                assert set(msg_obj.keys()) == {
+                    "msg_id",
+                    "is_outgoing",
+                    "origin",
+                    "timestamp",
+                    "char_len",
+                    "ends_with_question",
+                }
+
+        c101 = res.chats[0]
+        assert c101.display_name == "Alice"
+        assert c101.total_messages_in_window == 5
+        assert c101.truncated is False
+        assert [m.msg_id for m in c101.messages] == [1, 2, 3, 4, 5]
+        assert [m.origin for m in c101.messages] == ["peer", "human", "daemon", "daemon", "unknown"]
+        assert [m.char_len for m in c101.messages] == [
+            len("SECRET_BODY_1 are you free?  \n"),
+            len("SECRET_BODY_2 yes!"),
+            len("SECRET_BODY_3 fullwidth？ "),
+            len("SECRET_LEGACY_DAEMON"),
+            0,
+        ]
+        assert [m.ends_with_question for m in c101.messages] == [True, False, True, False, False]
+
+        # Non-outgoing unknown message is NOT reclassified to 'daemon' and mid-sentence '?' is False
+        c103 = res.chats[1]
+        assert len(c103.messages) == 1
+        assert c103.messages[0].origin == "unknown"
+        assert c103.messages[0].ends_with_question is False
+
+
+@pytest.mark.asyncio
+async def test_pacing_history_truncation_fairness_and_validation(tmp_path: Path) -> None:
+    """Verify newest-first truncation returned ascending, balanced max_total_messages, auto-selection, and validation errors."""
+    db_path = tmp_path / "pacing_trunc.db"
+    async with SqliteStore(db_path, allowed_chat_ids=[101, 102, 103, 104]) as store:
+        for cid, name, base_ts in (
+            (101, "Chat1", 1000),
+            (102, "Chat2", 2000),
+            (103, "Chat3", 3000),
+            (104, "Chat4", 4000),
+        ):
+            await store.upsert_contact(cid, display_name=name, now=base_ts)
+            await store.upsert_messages(
+                [
+                    MessageRecord(
+                        chat_id=cid,
+                        msg_id=idx,
+                        sender_id=cid,
+                        is_outgoing=(idx % 2 == 0),
+                        origin="human" if idx % 2 == 0 else "peer",
+                        text=f"m{idx}",
+                        # Deliberately create a timestamp tie on idx 9 & 10 to test msg_id tie-breaking
+                        timestamp=base_ts + (9 if idx == 10 else idx) * 10,
+                        ingested_at=base_ts + idx * 10,
+                    )
+                    for idx in range(1, 11)
+                ]
+            )
+
+        # 1. Per-chat newest-first truncation returned chronologically ascending
+        single = await store.get_pacing_history(chat_ids=[101], max_messages_per_chat=4)
+        assert single.truncated is True
+        assert len(single.chats) == 1
+        assert single.chats[0].total_messages_in_window == 10
+        assert single.chats[0].truncated is True
+        assert [m.msg_id for m in single.chats[0].messages] == [7, 8, 9, 10]
+
+        # 2. Balanced multi-chat budgeting under max_total_messages:
+        # 4 chats * max_messages_per_chat=8 = 32 > max_total_messages=12 -> effective_per_chat = 3 each
+        balanced = await store.get_pacing_history(
+            chat_ids=[101, 102, 103, 104],
+            max_messages_per_chat=8,
+            max_total_messages=12,
+        )
+        assert balanced.truncated is True
+        assert len(balanced.chats) == 4
+        for chat in balanced.chats:
+            assert chat.total_messages_in_window == 10
+            assert chat.truncated is True
+            assert [m.msg_id for m in chat.messages] == [8, 9, 10]
+
+        # 3. Extreme max_total_messages < len(selected_chats) still respects hard total cap
+        tiny = await store.get_pacing_history(
+            chat_ids=[101, 102, 103, 104],
+            max_messages_per_chat=10,
+            max_total_messages=2,
+        )
+        assert tiny.truncated is True
+        assert sum(len(c.messages) for c in tiny.chats) == 2
+
+        # 4. Auto-selection when chat_ids=None orders by most recent activity and respects max_chats
+        auto = await store.get_pacing_history(max_chats=2, max_messages_per_chat=2)
+        assert auto.truncated is True
+        assert [c.chat_id for c in auto.chats] == [104, 103]
+        assert [m.msg_id for m in auto.chats[0].messages] == [9, 10]
+
+        # 5. ALLOWED_CHAT_IDS silently omits non-allowed chats without error
+        outside = await store.get_pacing_history(chat_ids=[999])
+        assert outside.chats == []
+        assert outside.truncated is False
+
+        # 6. Validation errors
+        invalid_calls = [
+            {"chat_ids": [0]},
+            {"chat_ids": [-5]},
+            {"chat_ids": list(range(1, 102))},
+            {"since": -1},
+            {"until": -1},
+            {"since": 2000, "until": 1000},
+            {"max_chats": 0},
+            {"max_chats": 101},
+            {"max_messages_per_chat": 0},
+            {"max_messages_per_chat": 2001},
+            {"max_total_messages": 0},
+            {"max_total_messages": 25001},
+        ]
+        for kwargs in invalid_calls:
+            with pytest.raises(ValueError):
+                await store.get_pacing_history(**kwargs)

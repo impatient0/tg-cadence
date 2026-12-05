@@ -383,6 +383,36 @@ class StyleProfile(BaseModel):
     sample_turns: list[StyleSampleTurn] = Field(default_factory=list)
 
 
+class PacingHistoryMessage(BaseModel):
+    """Privacy-safe message timing entry for get_pacing_history (Cadence Protocol v1.4 §5)."""
+
+    msg_id: int
+    is_outgoing: bool
+    origin: MessageOrigin
+    timestamp: int
+    char_len: StrictInt = Field(ge=0)
+    ends_with_question: bool
+
+
+class PacingHistoryChat(BaseModel):
+    """Per-chat timing history block in PacingHistoryResponse (Cadence Protocol v1.4 §5)."""
+
+    chat_id: int
+    display_name: str
+    total_messages_in_window: StrictInt = Field(ge=0)
+    truncated: bool = False
+    messages: list[PacingHistoryMessage] = Field(default_factory=list)
+
+
+class PacingHistoryResponse(BaseModel):
+    """Response payload for /mcp/ro get_pacing_history (Cadence Protocol v1.4 §4.2, §5)."""
+
+    since: int | None = None
+    until: int | None = None
+    truncated: bool = False
+    chats: list[PacingHistoryChat] = Field(default_factory=list)
+
+
 def _reject_bool_non_neg_float(value: Any) -> Any:
     if isinstance(value, bool):
         raise ValueError("value must be a finite non-negative number, not a boolean")
