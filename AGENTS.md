@@ -50,6 +50,18 @@ Work is structured into two explicit, user-selected operational gears while pres
    it grounds candidate items only until the `Open Decisions = 0` boundary, partitions tasks into **Bucket 1 (Dispatch Now)** and **Bucket 2 (Ask User First)**, dispatches isolated **Worker** subagents governed by [`agents/worker.md`](agents/worker.md) in linked worktrees, and audits each completed Worker branch with a fresh **Verifier** subagent.
    The Tech Lead must stop investigating as soon as high-level ambiguity is cleared rather than pre-solving local implementation details or writing code in Task Briefs, must verify a clean `main` working tree before spawning subagents, must dispatch independent slices concurrently while sequencing slices that have functional dependencies or anticipated structural/code-motion conflicts, and updates the backlog (`docs/`) directly on `main` after a wave is merged rather than delegating backlog edits to Workers.
 
+### Verification Hygiene & Delta Scoping
+
+1. **Skip redundant re-verification on byte-for-byte identical stamped trees:**
+   Never re-run test suites on a tree that is byte-for-byte identical to a commit already stamped by a Cold Verifier (for example, a zero-delta [`skills/merge-to-main/SKILL.md`](skills/merge-to-main/SKILL.md) merge where `main` is already an ancestor of the stamped branch tip).
+   This never exempts the Cold Verifier from running live verification on unstamped Executor changes (`Executor != Verifier`).
+2. **Verify only the delta since the last verified commit & proactively maintain scoped gates:**
+   Scope Cold Verifier audits and test runs to `<verify-base>..HEAD`, where `<verify-base>` is the most recent Cold-Verifier-stamped ancestor (at worst `main` / the last verified merge, at best the previous stamped commit on the branch).
+   When initializing a multi-stack repository or introducing a new independent subsystem (such as adding a `frontend/` alongside a backend or a separate workspace package), proactively define and maintain path-scoped verification gates alongside the full gate in `AGENTS.md` (mapping each subsystem path to its targeted test/build command and stating which shared contracts, build roots, or cross-cutting config files require the full gate) so Workers and Verifiers run only the gates covering touched subsystems.
+3. **Never ingest raw test output into the main `architect` session:**
+   When the main `architect` session needs to run a test suite (such as Gear 1 local checks or a true 3-way `merge-to-main`), either delegate the run to a subagent (`verifier` / `utility`) or redirect stdout/stderr to a scratch log file and read only the exit status plus a bounded failure tail on non-zero exit.
+   This restriction applies strictly to the main `architect` session and does **not** apply to isolated `worker` or `verifier` subagents, which must run verification commands directly in their worktree and inspect failure output directly on non-zero exit.
+
 ### Human-Gated Boundaries (UI & Domain Contracts)
 
 Autonomous subagents may not mutate visual layouts or system contracts without prior human authorization:
