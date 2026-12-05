@@ -55,6 +55,7 @@ from tg_cadence.models import (
     NonNegativeFiniteFloat,
     OutboundJobQueuedResponse,
     OutboundJobRecord,
+    PacingHistoryResponse,
     PatienceFloat,
     ReadChatResponse,
     SearchChatHistoryResponse,
@@ -414,6 +415,48 @@ class _McpServiceContext:
             raise ToolError(str(exc)) from exc
 
         return _enrich_inbox_response(response, self.adapter)
+
+    async def get_pacing_history(
+        self,
+        *,
+        chat_ids: list[int] | None = None,
+        since: int | None = None,
+        until: int | None = None,
+        max_chats: int = 25,
+        max_messages_per_chat: int = 500,
+        max_total_messages: int = 10000,
+    ) -> PacingHistoryResponse:
+        # Cadence Protocol v1.4 §4.2: strictly local SQLite read, zero MTProto calls or read receipts.
+        claims = get_current_claims()
+        owner_id = self._owner_id()
+
+        authorized_chat_ids: list[int] | None
+        if claims.chats != "*":
+            authorized_chat_ids = [
+                cid
+                for cid in claims.chats
+                if is_chat_visible(
+                    cid,
+                    owner_user_id=owner_id,
+                    denylisted_chat_ids=self.settings.denylisted_chat_ids,
+                    allowed_chat_ids=self.settings.allowed_chat_ids,
+                )
+            ]
+        else:
+            authorized_chat_ids = None
+
+        try:
+            return await self.store.get_pacing_history(
+                chat_ids=chat_ids,
+                since=since,
+                until=until,
+                max_chats=max_chats,
+                max_messages_per_chat=max_messages_per_chat,
+                max_total_messages=max_total_messages,
+                authorized_chat_ids=authorized_chat_ids,
+            )
+        except (ValueError, DenylistedChatError, ChatNotAllowedError, TokenAuthError) as exc:
+            raise ToolError(str(exc)) from exc
 
     async def read_chat(
         self,
@@ -1153,6 +1196,28 @@ def _register_multi_chat_read_tools(server: MCPServer, service: _McpServiceConte
         )
 
 
+def _register_ro_only_tools(server: MCPServer, service: _McpServiceContext) -> None:
+    # Cadence Protocol v1.4 §4.2: get_pacing_history is strictly registered on /mcp/ro only.
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True))
+    async def get_pacing_history(
+        chat_ids: list[StrictInt] | None = None,
+        since: StrictInt | None = None,
+        until: StrictInt | None = None,
+        max_chats: StrictInt = 25,
+        max_messages_per_chat: StrictInt = 500,
+        max_total_messages: StrictInt = 10000,
+    ) -> PacingHistoryResponse:
+        """Return bounded, privacy-safe chronological timing history for pacing curve calibration."""
+        return await service.get_pacing_history(
+            chat_ids=list(chat_ids) if chat_ids is not None else None,
+            since=since,
+            until=until,
+            max_chats=max_chats,
+            max_messages_per_chat=max_messages_per_chat,
+            max_total_messages=max_total_messages,
+        )
+
+
 def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceContext) -> None:
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
     async def send_message(
@@ -1474,6 +1539,7 @@ def create_asgi_app(
 
     ro_server = MCPServer("tg-cadence-ro")
     _register_multi_chat_read_tools(ro_server, service)
+    _register_ro_only_tools(ro_server, service)
 
     dialog_server = MCPServer("tg-cadence-dialog")
     _register_dialog_tools(dialog_server, service)

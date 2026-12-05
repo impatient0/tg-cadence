@@ -541,6 +541,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                     }
                     assert "pause_autonomy" not in by_name
                     assert "update_contact" not in by_name
+                    assert "get_pacing_history" not in by_name
                     inbox_props = by_name["get_inbox_status"].input_schema["properties"]
                     assert "tags" not in inbox_props
                     assert "include_ignored" not in inbox_props
@@ -593,6 +594,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                     "get_job_status",
                     "get_style_profile",
                     "get_message_media",
+                    "get_pacing_history",
                 }
                 for forbidden_ro in (
                     "send_message",
@@ -629,6 +631,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                 }
                 assert "get_inbox_status" not in by_name_dlg
                 assert "get_style_profile" not in by_name_dlg
+                assert "get_pacing_history" not in by_name_dlg
                 assert "update_contact" not in by_name_dlg
                 assert "pause_autonomy" not in by_name_dlg
                 assert "mint_dialog_token" not in by_name_dlg
@@ -3531,3 +3534,142 @@ async def test_adr0006_mcp_mint_mode_cancel_outbound_jobs_and_last_human_message
         finally:
             await humanizer.close()
             await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_ro_get_pacing_history_end_to_end(tmp_path: Path) -> None:
+    """Verify /mcp/ro get_pacing_history: surface isolation, zero MTProto/read receipts, privacy, bounds, and token scope."""
+    settings = _make_settings(
+        tmp_path,
+        denylisted_chat_ids=[202],
+        allowed_chat_ids=[101, 102, 202],
+    )
+    class _SpyNoIoAdapter:
+        owner_user_id = OWNER_ID
+
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"get_pacing_history must not touch adapter.{name}")
+
+    spy_adapter = _SpyNoIoAdapter()
+
+    # Seed denylisted contact 202 before opening with denylisted_chat_ids=[202]
+    async with SqliteStore(settings.db_path, owner_user_id=OWNER_ID) as seed_store:
+        await seed_store.upsert_contact(202, display_name="Denied", username="denied_secret", now=1000)
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", username="alice_secret", now=1000)
+        await store.upsert_contact(102, display_name="Bob", username="bob_secret", now=1000)
+
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=idx,
+                    sender_id=OWNER_ID if is_out else 101,
+                    is_outgoing=is_out,
+                    origin=origin,
+                    text=text,
+                    timestamp=ts,
+                    ingested_at=ts,
+                )
+                for idx, (is_out, origin, text, ts) in enumerate(
+                    [
+                        (False, "peer", "PRIVATE_TEXT_1?", 1000),
+                        (True, "human", "PRIVATE_TEXT_2", 1020),
+                        (True, "daemon", "PRIVATE_TEXT_3？ ", 1040),
+                        (True, "unknown", "PRIVATE_TEXT_4", 1060),
+                    ],
+                    start=1,
+                )
+            ]
+        )
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="job_norm_4",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["PRIVATE_TEXT_4"],
+                status="sent",
+                sent_msg_ids=[4],
+                created_at=1055,
+                updated_at=1060,
+            )
+        )
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=102,
+                msg_id=1,
+                sender_id=102,
+                is_outgoing=False,
+                origin="peer",
+                text="BOB_SECRET_MSG",
+                timestamp=2000,
+                ingested_at=2000,
+            )
+        )
+
+        app = create_asgi_app(settings, store, adapter=spy_adapter)  # type: ignore[arg-type]
+        wild_ro = mint_token(MCP_SECRET, "*", "ro")
+        scoped_ro = mint_token(MCP_SECRET, [101], "ro")
+
+        async with app.router.lifespan_context(app):
+            # 1. Wildcard /mcp/ro call with explicit chat_ids including denylisted, out-of-allowlist, and unknown
+            async with _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro:
+                res = await sess_ro.call_tool(
+                    "get_pacing_history",
+                    {
+                        "chat_ids": [101, 202, 303, 777000, 999999],
+                        "since": 1000,
+                        "until": 1060,
+                        "max_messages_per_chat": 3,
+                    },
+                )
+                assert not res.is_error
+                raw_text = res.content[0].text
+                for secret_val in (
+                    "PRIVATE_TEXT_1",
+                    "PRIVATE_TEXT_2",
+                    "PRIVATE_TEXT_3",
+                    "PRIVATE_TEXT_4",
+                    "alice_secret",
+                    "bob_secret",
+                    "denied_secret",
+                    "BOB_SECRET_MSG",
+                ):
+                    assert secret_val not in raw_text
+
+                payload = res.structured_content
+                assert payload["since"] == 1000
+                assert payload["until"] == 1060
+                assert payload["truncated"] is True
+                assert len(payload["chats"]) == 1
+                chat = payload["chats"][0]
+                assert chat["chat_id"] == 101
+                assert chat["display_name"] == "Alice"
+                assert chat["total_messages_in_window"] == 4
+                assert chat["truncated"] is True
+                assert [m["msg_id"] for m in chat["messages"]] == [2, 3, 4]
+                assert [m["origin"] for m in chat["messages"]] == ["human", "daemon", "daemon"]
+                assert [m["ends_with_question"] for m in chat["messages"]] == [False, True, False]
+
+                # 2. Validation error returns MCP tool error
+                for bad_args in (
+                    {"chat_ids": [0]},
+                    {"chat_ids": list(range(1, 102))},
+                    {"since": -1},
+                    {"since": 2000, "until": 1000},
+                    {"max_chats": 0},
+                    {"max_chats": 101},
+                    {"max_messages_per_chat": 2001},
+                    {"max_total_messages": 25001},
+                ):
+                    err = await sess_ro.call_tool("get_pacing_history", bad_args)
+                    assert err.is_error
+
+            # 3. Scoped /mcp/ro token sees only its authorized chat
+            async with _open_mcp_session(app, "/mcp/ro", scoped_ro) as sess_scoped:
+                scoped_res = await sess_scoped.call_tool("get_pacing_history", {})
+                assert not scoped_res.is_error
+                assert [c["chat_id"] for c in scoped_res.structured_content["chats"]] == [101]
+
+    # 4. Zero MTProto calls / zero backfill / zero read receipts (enforced by _SpyNoIoAdapter)

@@ -9,9 +9,9 @@ description: Canonical Cadence Protocol v1 wire specification between Envoy and 
 > messenger transport servers (with `tg-cadence` as the `v1` reference implementation) implement it.
 > Copies vendored into connector repositories should mirror Envoy's copy verbatim and track the source commit via the header comment below.
 
-<!-- cadence-protocol-version: 1.3 -->
+<!-- cadence-protocol-version: 1.4 -->
 <!-- canonical-source: envoy -->
-<!-- synced-from: envoy@9a7c61c -->
+<!-- synced-from: envoy@18b6905 -->
 
 ## 1. Overview & Roles
 
@@ -23,18 +23,18 @@ The **Cadence Protocol** defines the wire contract between **Envoy** (the LLM ru
   own all mutable per-chat settings (`tags`, `mode_override`, `external_peer_id`, `typing_patience`) and `autonomy_paused` circuit-breaker state, receive signed raw webhooks (short-circuiting `ignore`, `observe_only`, and paused chats at ingress), mint scoped `"ro"` / `"rw"` single-chat tokens via `/mcp` `mint_dialog_token`, own typing-aware burst settling and continuous probabilistic `focus` attention/presence scheduling, resolve 3-tier behavioral policies (including policy-gated `early_read_before_llm` after pre-LLM media checks), run per-dialog LLM turns over isolated single-chat MCP sessions, process media metadata-first, synchronize long-term memory, and orchestrate owner escalations and missions.
 - **Zero shared signing secret:**
   Envoy never holds the connector's token-signing secret;
-  it uses static scoped Bearer tokens for `/mcp` (`mode: "control"` for token minting and cross-chat job cancellation) and `/mcp/ro` (`mode: "ro"` for inbox polling, passive history sync, and cold-start `StyleProfile` lookup), plus short-lived single-chat Bearer tokens minted via `mint_dialog_token`.
+  it uses static scoped Bearer tokens for `/mcp` (`mode: "control"` for token minting and cross-chat job cancellation) and `/mcp/ro` (`mode: "ro"` for inbox polling, passive history sync, cold-start `StyleProfile` lookup, and privacy-safe pacing-history sampling), plus short-lived single-chat Bearer tokens minted via `mint_dialog_token`.
 
 ---
 
 ## 2. Transport Surfaces & Authentication
 
-A `v1.2` connector exposes four HTTP surfaces on its private internal base URL (for example, `http://127.0.0.1:8765`), all authenticated with `Authorization: Bearer <token>`:
+A `v1` connector exposes four HTTP surfaces on its private internal base URL (for example, `http://127.0.0.1:8765`), all authenticated with `Authorization: Bearer <token>`:
 
 | Surface | Transport | Required Token Scope | Purpose |
 | :--- | :--- | :--- | :--- |
 | `POST /mcp` | MCP Streamable HTTP | `mode: "control"` (multi-chat) | Orchestrator control surface; Envoy calls `mint_dialog_token` and `cancel_outbound_jobs` only. |
-| `POST /mcp/ro` | MCP Streamable HTTP | `mode: "ro"` (multi-chat) | Read-only inbox polling, passive history sync, and cold-start `StyleProfile` lookup. |
+| `POST /mcp/ro` | MCP Streamable HTTP | `mode: "ro"` (multi-chat) | Read-only inbox polling, passive history sync, cold-start `StyleProfile` lookup, and privacy-safe pacing-history sampling. |
 | `POST /mcp/dialog` | MCP Streamable HTTP | Single-chat token (`chats: [<chat_id>]`, `mode` in `{"ro", "rw"}`) | Isolated per-dialog runtime; **zero** tools accept a `chat_id` parameter. |
 | `GET /media/dialog/{msg_id}` | HTTP GET (binary stream) | Single-chat token (`chats: [<chat_id>]`) | On-demand attachment or thumbnail download (`?thumb_only=true`). |
 
@@ -48,7 +48,7 @@ A `v1.2` connector exposes four HTTP surfaces on its private internal base URL (
    every outbound write tool (`send_message`, `send_reaction`, `edit_message`, `delete_message`, `mark_as_read`) MUST require **all** of:
    token `mode in {"rw", "control"}`, `!READ_ONLY_MODE`, chat visibility (non-denylisted and within `ALLOWED_CHAT_IDS` when configured), contact row present in mirror, and `!human_active_in_chat_recently`.
 4. **Zero implicit read receipts:**
-   reading messages (`get_inbox_status`, `read_chat`, `search_chat_history`) MUST NOT send read acknowledgements to the remote messenger;
+   reading messages (`get_inbox_status`, `read_chat`, `search_chat_history`, `get_pacing_history`) MUST NOT send read acknowledgements to the remote messenger;
    only explicit `mark_as_read`, write tools with `mark_read: true`, or reactive live-viewport acks while `in_chat` is open under an active Envoy hold may mark messages read.
 5. **Daemon-only mutation firewall:**
    `edit_message` and `delete_message` MUST reject messages with `origin != "daemon"` or older than the connector's mutation recency window.
@@ -170,13 +170,33 @@ Envoy calls only two tools on `/mcp` using its `mode: "control"` Bearer token:
 
 ### 4.2 Multi-Chat Read-Only Surface (`/mcp/ro`)
 
-Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact discovery, and cold-start style grounding:
+Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact discovery, cold-start style grounding, and privacy-safe pacing calibration:
 
 | Tool | Arguments | Returns | Notes |
 | :--- | :--- | :--- | :--- |
 | `get_inbox_status` | `limit` (int, default `20`), `cursor` (str, opt), `unread_only` (bool, default `false`), `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `include_preview` (bool, default `true`), `preview_chars` (int, default `120`) | `InboxStatusResponse` | Cursor-paginated summary of visible private dialogs plus global owner presence. |
 | `read_chat` | `chat_id` (int, req), `limit` (int, default `30`), `before_msg_id` (int, opt), `around_msg_id` (int, opt), `after_msg_id` (int, opt) | `ReadChatResponse` | Reads ordered messages without sending read receipts. |
 | `get_style_profile` | `chat_id` (int, req), `max_samples` (int, opt) | `StyleProfile \| null` | Returns per-dialog authentic owner style profile with shape- and session-stratified `sample_turns` (bounded by `max_samples` when provided, else connector default) or `null` on cold start; omitted from `/mcp/dialog` and `read_chat`. |
+| `get_pacing_history` | `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `until` (int epoch sec, opt), `max_chats` (int, default `25`, max `100`), `max_messages_per_chat` (int, default `500`, max `2000`), `max_total_messages` (int, default `10000`, max `25000`) | `PacingHistoryResponse` | (`v1.4`) Returns bounded, privacy-safe chronological timing history (`msg_id`, `is_outgoing`, `origin`, `timestamp`, `char_len`, `ends_with_question`, zero plaintext bodies) for Envoy's pacing curve workbench; omitted from `/mcp/dialog` and `/mcp`. |
+
+#### `get_pacing_history` Invariants (`v1.4`)
+
+- **Strict privacy & zero MTProto I/O:**
+  reads strictly from the local SQLite mirror (`contacts`, `messages`, and `outbound_jobs` for legacy daemon-origin hygiene) without triggering Telegram network calls or read receipts, and MUST NOT emit plaintext `text`, `snippet`, `last_message_preview`, `reactions`, `media_meta`, or `username`.
+- **Visibility fuses without existence oracle:**
+  enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`;
+  matching `get_inbox_status(chat_ids=...)`, denylisted, out-of-allowlist, or unknown `chat_id`s are silently omitted from `chats` rather than failing the batch or distinguishing denylisted from unmirrored IDs.
+  When `chat_ids` is omitted (`null`), selects up to `max_chats` visible private chats with the most recent non-deleted activity in `[since, until]`.
+- **Validation bounds:**
+  rejects non-positive `chat_id` entries, `len(chat_ids) > 100`, negative `since` or `until`, `until < since`, or out-of-range limits (`max_chats` outside `[1, 100]`, `max_messages_per_chat` outside `[1, 2000]`, `max_total_messages` outside `[1, 25000]`) with an MCP tool error.
+- **Deleted exclusion & full origin retention:**
+  excludes rows where `deleted_at IS NOT NULL`, retains ALL non-deleted origins (`"peer"`, `"human"`, `"daemon"`, `"unknown"`) so Envoy can terminate pending peer turns on daemon replies without corrupting authentic human reply latencies, and normalizes legacy outgoing `origin = "unknown"` (or blank) rows present in `outbound_jobs.sent_msg_ids_json` to `"daemon"`.
+- **Newest-first truncation returned chronologically ascending:**
+  when a chat exceeds its per-chat message budget in `[since, until]`, selects the **most recent** `N` messages (`ORDER BY timestamp DESC, msg_id DESC LIMIT N`) and returns them in **ascending chronological order** (`timestamp ASC, msg_id ASC`) with `truncated: true` and `total_messages_in_window` reporting the pre-truncation count.
+- **Balanced multi-chat budgeting under `max_total_messages`:**
+  when `len(selected_chats) * max_messages_per_chat > max_total_messages`, caps each chat fairly (`effective_per_chat = min(max_messages_per_chat, max(1, max_total_messages // len(selected_chats)))`) rather than starving later chats, and marks affected chats plus the top-level response `truncated: true`.
+- **Structural fields without plaintext:**
+  `char_len` is `len(text)` (`0` when `text` is `NULL`/empty), and `ends_with_question` is `true` iff `text` is non-empty and ends with `"?"` or `"？"` after stripping trailing whitespace.
 
 ### 4.3 Isolated Single-Dialog Surface (`/mcp/dialog`)
 
@@ -302,6 +322,50 @@ Messages are returned in chronological order;
   "has_more": true,
   "next_before_msg_id": 400,
   "next_after_msg_id": 401
+}
+```
+
+### `PacingHistoryResponse` (`get_pacing_history`, `v1.4`)
+
+```json
+{
+  "since": 1788199200,
+  "until": null,
+  "truncated": false,
+  "chats": [
+    {
+      "chat_id": 1001,
+      "display_name": "Alex",
+      "total_messages_in_window": 42,
+      "truncated": false,
+      "messages": [
+        {
+          "msg_id": 400,
+          "is_outgoing": false,
+          "origin": "peer",
+          "timestamp": 1795974000,
+          "char_len": 25,
+          "ends_with_question": true
+        },
+        {
+          "msg_id": 401,
+          "is_outgoing": true,
+          "origin": "human",
+          "timestamp": 1795974018,
+          "char_len": 14,
+          "ends_with_question": false
+        },
+        {
+          "msg_id": 402,
+          "is_outgoing": true,
+          "origin": "daemon",
+          "timestamp": 1795975100,
+          "char_len": 19,
+          "ends_with_question": false
+        }
+      ]
+    }
+  ]
 }
 ```
 
