@@ -1040,6 +1040,30 @@ function pruneRigSymlinks(dir, { rigRoot = RIG_ROOT, pruned = [] } = {}) {
   return pruned;
 }
 
+// Explicit allowlist of historically retired agent-rig skill names that are safe to prune
+// from shared repository skill directories without ever touching project-owned skills.
+export const RETIRED_RIG_SKILLS = new Set(['backlog-audit']);
+
+function findPrunableRepoSkills(installedDir, validNames, { retiredNames = RETIRED_RIG_SKILLS } = {}) {
+  const prunable = [];
+  if (!existsSync(installedDir)) return prunable;
+  for (const entry of readdirSync(installedDir)) {
+    if (isIgnoredFsEntry(entry)) continue;
+    if (validNames.includes(entry)) continue;
+    if (!retiredNames.has(entry)) continue;
+    prunable.push(path.join(installedDir, entry));
+  }
+  return prunable;
+}
+
+function pruneOwnedRigSkills(installedDir, validNames, { pruned = [], retiredNames = RETIRED_RIG_SKILLS } = {}) {
+  for (const full of findPrunableRepoSkills(installedDir, validNames, { retiredNames })) {
+    rmSync(full, { recursive: true, force: true });
+    pruned.push(full);
+  }
+  return pruned;
+}
+
 function pruneMissingRigEntries(installedDir, validNames, { pruned = [] } = {}) {
   if (!existsSync(installedDir)) return pruned;
   for (const entry of readdirSync(installedDir)) {
@@ -1706,16 +1730,23 @@ export const VENDORED_RIG_FILES = [
   { src: '.rig/hooks/pre-merge-commit', dest: '.rig/hooks/pre-merge-commit' },
 ];
 
-export function isSelfContainedRepo(targetDir) {
+function hasRigVendoredSkills(skillsDir, rigRoot = RIG_ROOT) {
+  if (!existsSync(skillsDir)) return false;
+  const rigSkills = listSkills(path.join(rigRoot, 'skills'));
+  if (rigSkills.length === 0) return false;
+  return rigSkills.some((skill) => existsSync(path.join(skillsDir, skill, 'SKILL.md')));
+}
+
+export function isSelfContainedRepo(targetDir, { rigRoot = RIG_ROOT } = {}) {
   if (!targetDir) return false;
   const dir = path.resolve(targetDir);
   return (
     existsSync(path.join(dir, '.rig/bin/rig.mjs')) ||
-    existsSync(path.join(dir, 'skills')) ||
-    existsSync(path.join(dir, '.gemini/skills')) ||
-    existsSync(path.join(dir, '.claude/skills')) ||
-    existsSync(path.join(dir, '.codex/skills')) ||
-    existsSync(path.join(dir, '.cursor/skills'))
+    hasRigVendoredSkills(path.join(dir, 'skills'), rigRoot) ||
+    hasRigVendoredSkills(path.join(dir, '.gemini/skills'), rigRoot) ||
+    hasRigVendoredSkills(path.join(dir, '.claude/skills'), rigRoot) ||
+    hasRigVendoredSkills(path.join(dir, '.codex/skills'), rigRoot) ||
+    hasRigVendoredSkills(path.join(dir, '.cursor/skills'), rigRoot)
   );
 }
 
@@ -1878,7 +1909,7 @@ export function checkRepoPendingUpdates(targetDir, { harness = null, rigRoot = R
       if (isRigRoot || isRiggedRepo(dir) || hasBlock) {
         const tHarness = harness || detectRepoHarness(dir) || 'antigravity';
         const resolvedProfile = resolveProfile(tHarness, profileOpts);
-        const isSelf = isRigRoot || isSelfContainedRepo(dir);
+        const isSelf = isRigRoot || isSelfContainedRepo(dir, { rigRoot });
         const expectedBlock = buildManagedAgentsBlock(resolvedProfile, { rigRoot, isSelfContained: isSelf });
         const docsBlock = buildDocsIndexBlock(dir);
         const updated = mergeManagedAgentsFile(content, expectedBlock, '', docsBlock);
@@ -1915,7 +1946,7 @@ export function checkRepoPendingUpdates(targetDir, { harness = null, rigRoot = R
     }
   }
 
-  const isSelfContained = !isRigRoot && isSelfContainedRepo(dir);
+  const isSelfContained = !isRigRoot && isSelfContainedRepo(dir, { rigRoot });
 
   if (!isRigRoot && (existsSync(path.join(dir, '.rig')) || isRiggedRepo(dir))) {
     const denyPath = path.join(dir, '.rig', 'deny');
@@ -1953,7 +1984,10 @@ export function checkRepoPendingUpdates(targetDir, { harness = null, rigRoot = R
       targetHarnesses.push(harness);
     } else {
       for (const [dotDir, hId] of Object.entries(dotHarnessMap)) {
-        if (existsSync(path.join(dir, dotDir))) {
+        if (
+          hasRigVendoredSkills(path.join(dir, dotDir, 'skills'), rigRoot) ||
+          existsSync(path.join(dir, dotDir, 'agents/verifier.md'))
+        ) {
           targetHarnesses.push(hId);
         }
       }
@@ -1977,12 +2011,8 @@ export function checkRepoPendingUpdates(targetDir, { harness = null, rigRoot = R
             );
           }
           const destSkillsDir = path.join(dotDir, 'skills');
-          if (existsSync(destSkillsDir)) {
-            for (const existingSkill of listSkills(destSkillsDir)) {
-              if (!validSkills.includes(existingSkill)) {
-                pendingFiles.push(path.join(destSkillsDir, existingSkill));
-              }
-            }
+          for (const obsoleteSkillPath of findPrunableRepoSkills(destSkillsDir, validSkills)) {
+            pendingFiles.push(obsoleteSkillPath);
           }
         }
         const agentsDir = path.join(rigRoot, 'agents');
@@ -2021,7 +2051,7 @@ export function checkRepoPendingUpdates(targetDir, { harness = null, rigRoot = R
           }
         }
       }
-    } else if (existsSync(path.join(dir, 'skills'))) {
+    } else if (hasRigVendoredSkills(path.join(dir, 'skills'), rigRoot)) {
       const tHarness = harness || detectRepoHarness(dir) || 'claude';
       const resolvedProfile = resolveProfile(tHarness, profileOpts);
       const skillsDir = path.join(rigRoot, 'skills');
@@ -2037,12 +2067,8 @@ export function checkRepoPendingUpdates(targetDir, { harness = null, rigRoot = R
           );
         }
         const destSkillsDir = path.join(dir, 'skills');
-        if (existsSync(destSkillsDir)) {
-          for (const existingSkill of listSkills(destSkillsDir)) {
-            if (!validSkills.includes(existingSkill)) {
-              pendingFiles.push(path.join(destSkillsDir, existingSkill));
-            }
-          }
+        for (const obsoleteSkillPath of findPrunableRepoSkills(destSkillsDir, validSkills)) {
+          pendingFiles.push(obsoleteSkillPath);
         }
       }
       const agentsDir = path.join(rigRoot, 'agents');
@@ -2234,7 +2260,7 @@ export function updateRepo(targetDir, { harness = null, rigRoot = RIG_ROOT, auto
       if (isRigRoot || isRiggedRepo(dir) || hasBlock) {
         const tHarness = harness || detectRepoHarness(dir) || 'antigravity';
         const resolvedProfile = resolveProfile(tHarness, profileOpts);
-        const isSelf = isRigRoot || isSelfContainedRepo(dir);
+        const isSelf = isRigRoot || isSelfContainedRepo(dir, { rigRoot });
         const expectedBlock = buildManagedAgentsBlock(resolvedProfile, { rigRoot, isSelfContained: isSelf });
         const docsBlock = buildDocsIndexBlock(dir);
         const updated = mergeManagedAgentsFile(existing, expectedBlock, '', docsBlock);
@@ -2274,7 +2300,7 @@ export function updateRepo(targetDir, { harness = null, rigRoot = RIG_ROOT, auto
   }
 
   // If the repo was initialized with --self-contained, refresh static rig assets without touching AGENTS.md or docs/
-  const isSelfContained = !isRigRoot && isSelfContainedRepo(dir);
+  const isSelfContained = !isRigRoot && isSelfContainedRepo(dir, { rigRoot });
 
   if (isSelfContained) {
     if (existsSync(path.join(dir, '.rig/bin/rig.mjs')) || existsSync(path.join(dir, '.rig'))) {
@@ -2386,7 +2412,10 @@ export function updateRepo(targetDir, { harness = null, rigRoot = RIG_ROOT, auto
       targetHarnesses.push(harness);
     } else {
       for (const [dotDir, hId] of Object.entries(dotHarnessMap)) {
-        if (existsSync(path.join(dir, dotDir))) {
+        if (
+          hasRigVendoredSkills(path.join(dir, dotDir, 'skills'), rigRoot) ||
+          existsSync(path.join(dir, dotDir, 'agents/verifier.md'))
+        ) {
           targetHarnesses.push(hId);
         }
       }
@@ -2407,7 +2436,7 @@ export function updateRepo(targetDir, { harness = null, rigRoot = RIG_ROOT, auto
             isDotHarness: true,
           });
         }
-        pruneMissingRigEntries(path.join(dotDir, 'skills'), validSkills, { pruned: removed });
+        pruneOwnedRigSkills(path.join(dotDir, 'skills'), validSkills, { pruned: removed });
         if (existsSync(path.join(rigRoot, 'agents'))) {
           for (const agent of readdirSync(path.join(rigRoot, 'agents'))) {
             if (isIgnoredFsEntry(agent)) continue;
@@ -2473,7 +2502,7 @@ export function updateRepo(targetDir, { harness = null, rigRoot = RIG_ROOT, auto
           }
         }
       }
-    } else if (existsSync(path.join(dir, 'skills'))) {
+    } else if (hasRigVendoredSkills(path.join(dir, 'skills'), rigRoot)) {
       const tHarness = harness || detectRepoHarness(dir) || 'claude';
       const resolvedProfile = resolveProfile(tHarness, profileOpts);
       const skillsDir = path.join(rigRoot, 'skills');
@@ -2485,7 +2514,7 @@ export function updateRepo(targetDir, { harness = null, rigRoot = RIG_ROOT, auto
           harness: tHarness,
         });
       }
-      pruneMissingRigEntries(path.join(dir, 'skills'), validSkills, { pruned: removed });
+      pruneOwnedRigSkills(path.join(dir, 'skills'), validSkills, { pruned: removed });
       if (existsSync(path.join(rigRoot, 'agents'))) {
         for (const agent of readdirSync(path.join(rigRoot, 'agents'))) {
           if (isIgnoredFsEntry(agent)) continue;
