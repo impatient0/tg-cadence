@@ -20,11 +20,7 @@ description: Actionability-tiered engineering backlog for tg-cadence.
 ## Gated on an in-flight milestone
 <!-- Clear scope, but blocked until a named feature or refactor lands; must state the exact unblocking condition. -->
 
-- **Lightweight `/mcp/ro` pacing-history helper (`get_pacing_history`)** ([ADR 0002](adr/0002-domain-boundary-and-contact-model.md), [ADR 0005](adr/0005-cross-repo-delay-boundary-and-style-stratification.md), [`docs/cadence-protocol.md`](cadence-protocol.md)):
-  - **Unblocking condition:**
-    unblocked once Envoy begins the 3-Tier GUI Pacing Curve Fitting Workbench and adds `get_pacing_history` to the canonical Cadence Protocol specification.
-  - **Scope:**
-    expose a read-only `/mcp/ro` (and `/mcp`) helper returning strictly privacy-safe timing metadata (`msg_id`, `is_outgoing`, `origin`, `timestamp`, `char_len`, omitting plaintext message bodies) filtered by `chat_ids` and a recency window so Envoy can run global (recent-chat sample), per-profile, and per-chat pacing fits without mounting `messages.db` directly.
+- _None currently._
 
 ## Needs a decision
 <!-- Blocked on an explicit product, UX, or architectural question; must state the concrete question to ask the user. -->
