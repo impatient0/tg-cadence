@@ -4,7 +4,7 @@ description: Actionability-tiered engineering backlog for tg-cadence.
 
 # Backlog
 
-<!-- last-doc-audit: 2026-12-02 commit=c1d71a2 -->
+<!-- last-doc-audit: 2026-12-07 commit=05b795d -->
 <!-- Authoring rule: Check docs/adr/ for prior rejections and verify against live code (using a read-only utility research subagent if outside current session context) before inserting any item directly into its actionability tier below. -->
 
 ## Do next
