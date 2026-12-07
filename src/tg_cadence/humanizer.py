@@ -1769,27 +1769,22 @@ class Humanizer:
     ) -> None:
         """Advance peer_msg_seq and deterministically abort stale queued send_message jobs (ADR 0004)."""
         state.record_peer_message()
-        stale_send_jobs: list[OutboundJobRecord] = []
-        if state.queue:
-            remaining: deque[OutboundJobRecord] = deque()
-            for queued_job in state.queue:
-                if queued_job.job_type == "send_message":
-                    enqueued_seq = self._job_enqueued_peer_seq.get(queued_job.job_id)
-                    if enqueued_seq is not None and state.peer_msg_seq > enqueued_seq:
-                        self._job_enqueued_peer_seq.pop(queued_job.job_id, None)
-                        self._job_presence_opts.pop(queued_job.job_id, None)
-                        stale_send_jobs.append(queued_job)
-                        continue
-                remaining.append(queued_job)
-            if stale_send_jobs:
-                state.queue = remaining
-
-        if not stale_send_jobs:
+        if not state.queue:
             return
 
         now_ts = self._now_ts()
-        for stale_job in stale_send_jobs:
-            if self._closing or state.hard_interrupt_status is not None:
+        while not self._closing and state.hard_interrupt_status is None:
+            stale_job: OutboundJobRecord | None = None
+            for idx, queued_job in enumerate(state.queue):
+                if queued_job.job_type == "send_message":
+                    enqueued_seq = self._job_enqueued_peer_seq.get(queued_job.job_id)
+                    if enqueued_seq is not None and state.peer_msg_seq > enqueued_seq:
+                        del state.queue[idx]
+                        self._job_enqueued_peer_seq.pop(queued_job.job_id, None)
+                        self._job_presence_opts.pop(queued_job.job_id, None)
+                        stale_job = queued_job
+                        break
+            if stale_job is None:
                 break
             await self.store.update_outbound_job(
                 stale_job.job_id,
@@ -1929,12 +1924,19 @@ class Humanizer:
             for waiter_chat_id, waiter_fut in self._focus_waiters
         )
 
-    async def _acquire_focus(self, state: _ChatWorkerState) -> None:
+    async def _acquire_focus(
+        self,
+        state: _ChatWorkerState,
+        *,
+        abort_on_peer_seq: int | None = None,
+    ) -> None:
         """Acquire global single-focus viewport lock fairly, racing hard interrupts (ADR 0004 §3)."""
         if self._closing:
             raise _JobAborted("cancelled", "Cancelled during humanizer shutdown")
         if state.hard_interrupt_status is not None:
             raise _JobAborted(state.hard_interrupt_status, state.hard_interrupt_error)
+        if abort_on_peer_seq is not None and state.peer_msg_seq > abort_on_peer_seq:
+            raise _JobAborted("aborted_new_message")
 
         while self._focus_waiters and self._focus_waiters[0][1].done():
             self._focus_waiters.popleft()
@@ -1947,9 +1949,16 @@ class Humanizer:
             entry = (state.chat_id, waiter_fut)
             self._focus_waiters.append(entry)
             hard_task = asyncio.create_task(state.hard_interrupt_event.wait())
+            wait_tasks: list[asyncio.Task[Any] | asyncio.Future[None]] = [waiter_fut, hard_task]
+            peer_task: asyncio.Task[Any] | None = None
+            if abort_on_peer_seq is not None:
+                if state.peer_msg_seq <= abort_on_peer_seq:
+                    state.peer_msg_event.clear()
+                peer_task = asyncio.create_task(state.peer_msg_event.wait())
+                wait_tasks.append(peer_task)
             try:
                 await asyncio.wait(
-                    [waiter_fut, hard_task],
+                    wait_tasks,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             except BaseException:
@@ -1968,9 +1977,12 @@ class Humanizer:
                         pass
                 raise
             finally:
-                if not hard_task.done():
-                    hard_task.cancel()
-                await asyncio.gather(hard_task, return_exceptions=True)
+                for task in (hard_task, peer_task):
+                    if task is not None and not task.done():
+                        task.cancel()
+                to_gather = [t for t in (hard_task, peer_task) if t is not None]
+                if to_gather:
+                    await asyncio.gather(*to_gather, return_exceptions=True)
 
             acquired = (
                 waiter_fut.done()
@@ -1991,6 +2003,11 @@ class Humanizer:
                 if state.hard_interrupt_status is not None:
                     raise _JobAborted(state.hard_interrupt_status, state.hard_interrupt_error)
                 raise _JobAborted("cancelled", "Cancelled during humanizer shutdown")
+
+            if abort_on_peer_seq is not None and state.peer_msg_seq > abort_on_peer_seq:
+                if acquired:
+                    self._release_focus(state.chat_id)
+                raise _JobAborted("aborted_new_message")
 
             if not acquired:
                 raise _JobAborted("cancelled", "Failed to acquire global viewport focus")
@@ -2059,16 +2076,27 @@ class Humanizer:
                 # Cancel any prior idle post-job hold timer for this chat so it cannot close in_chat mid-job.
                 await self._cancel_hold_task(state)
                 # ADR 0004 §3: Serialize cross-chat viewport focus before transitioning to in_progress.
-                await self._acquire_focus(state)
+                abort_on_peer_seq = (
+                    enqueued_peer_seq
+                    if job.job_type == "send_message" and enqueued_peer_seq is not None
+                    else None
+                )
+                await self._acquire_focus(state, abort_on_peer_seq=abort_on_peer_seq)
                 focus_acquired = True
                 await self._cancel_offline_teardown()
 
-                # Re-verify write firewall after acquiring global focus in case policy/takeover changed while queued.
+                # Re-verify write firewall and queued peer_msg_seq after acquiring global focus.
                 contact = await self.check_write_policy(job.chat_id)
                 if self._closing:
                     raise _JobAborted("cancelled", "Cancelled during humanizer shutdown")
                 if state.hard_interrupt_status is not None:
                     raise _JobAborted(state.hard_interrupt_status, state.hard_interrupt_error)
+                if (
+                    job.job_type == "send_message"
+                    and enqueued_peer_seq is not None
+                    and state.peer_msg_seq > enqueued_peer_seq
+                ):
+                    raise _JobAborted("aborted_new_message")
                 policy_passed = True
             except _JobAborted as aborted:
                 final_status = aborted.status

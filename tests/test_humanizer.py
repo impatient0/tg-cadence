@@ -2699,3 +2699,132 @@ async def test_queued_send_message_dequeue_guard_and_in_progress_patience_regres
         await humanizer2.close()
         await adapter2.close()
         await store2.close()
+
+
+async def test_send_message_suspended_in_acquire_focus_or_write_policy_aborts_on_peer_message() -> None:
+    # 1. Peer message arriving while PEER_ID_2's send_message job is popped from queue and suspended
+    #    in _acquire_focus behind PEER_ID's active job must abort immediately with aborted_new_message.
+    clock, client, store, adapter, humanizer = await _build_stack(default_typing_patience=0.0)
+    try:
+        await _seed_contact(store, clock, PEER_ID)
+        await _seed_contact(store, clock, PEER_ID_2)
+        await humanizer.start()
+
+        # Chat 1 acquires global viewport focus and starts typing.
+        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=False, patience=0.0)
+        await clock.advance(0.5)
+        assert humanizer.open_chats == {PEER_ID}
+
+        # Chat 2 enqueues send_message; worker pops it and suspends in _acquire_focus (still 'queued').
+        r2 = await humanizer.enqueue_send_message(
+            PEER_ID_2, ["waiting behind chat 1"], mark_read=False, patience=0.0
+        )
+        await clock.flush()
+        assert any(cid == PEER_ID_2 for cid, _ in humanizer._focus_waiters)
+        j2_pre = await store.get_outbound_job(r2.job_id)
+        assert j2_pre is not None and j2_pre.status == "queued"
+
+        # Peer 2 sends a message while Chat 2 is suspended in _acquire_focus and Chat 1 is still active.
+        await _emit_peer_message(adapter, clock, PEER_ID_2, 300, "Never mind")
+        await clock.flush()
+
+        # Chat 2 immediately aborted without waiting for Chat 1 to finish, never entered typing/sending.
+        j2 = await store.get_outbound_job(r2.job_id)
+        assert j2 is not None
+        assert j2.status == "aborted_new_message"
+        assert j2.sent_msg_ids == []
+        assert not any(cid == PEER_ID_2 for cid, _ in humanizer._focus_waiters)
+        assert all(cid != PEER_ID_2 for _, cid, _ in client.typing_events)
+
+        draft2 = await store.get_last_aborted_draft(PEER_ID_2)
+        assert draft2 is not None
+        assert draft2.job_id == r2.job_id
+        assert draft2.sent_bubbles == []
+        assert draft2.unsent_bubbles == ["waiting behind chat 1"]
+
+        # Chat 1 completes normally; Chat 2 never sends anything.
+        await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
+        assert [m["chat_id"] for m in client.sent_messages] == [PEER_ID]
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+    # 2. Peer message arriving during post-focus check_write_policy (before status='in_progress')
+    #    must still abort cleanly with aborted_new_message and release global focus.
+    clock2, client2, store2, adapter2, humanizer2 = await _build_stack(default_typing_patience=0.0)
+    try:
+        await _seed_contact(store2, clock2, PEER_ID)
+        await _seed_contact(store2, clock2, PEER_ID_2)
+        await humanizer2.start()
+
+        orig_check_write_policy = humanizer2.check_write_policy
+        injected = False
+
+        async def _check_with_mid_peer_msg(chat_id: int):
+            nonlocal injected
+            contact = await orig_check_write_policy(chat_id)
+            state_ref = humanizer2._chats.get(PEER_ID)
+            if not injected and chat_id == PEER_ID and state_ref is not None and state_ref.active_job is not None:
+                injected = True
+                await _emit_peer_message(adapter2, clock2, PEER_ID, 301, "Interjected during policy check")
+            return contact
+
+        humanizer2.check_write_policy = _check_with_mid_peer_msg  # type: ignore[method-assign]
+        r_policy = await humanizer2.enqueue_send_message(
+            PEER_ID, ["stale after policy check"], mark_read=False, patience=0.0
+        )
+        await clock2.flush()
+
+        job_policy = await store2.get_outbound_job(r_policy.job_id)
+        assert job_policy is not None
+        assert job_policy.status == "aborted_new_message"
+        assert job_policy.sent_msg_ids == []
+        assert client2.sent_messages == []
+        assert client2.typing_events == []
+        assert humanizer2._focus_owner_chat_id is None
+    finally:
+        await humanizer2.close()
+        await adapter2.close()
+        await store2.close()
+
+
+async def test_stale_queued_abort_loop_leaves_no_orphaned_queued_jobs_on_takeover() -> None:
+    clock, _client, store, adapter, humanizer = await _build_stack(default_typing_patience=0.0)
+    try:
+        await _seed_contact(store, clock, PEER_ID)
+        await humanizer.start()
+
+        # Job 1 holds active execution; Job 2 and Job 3 are queued behind it.
+        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=False, patience=0.0)
+        await clock.advance(0.5)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, "queued 2", mark_read=False, patience=0.0)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, "queued 3", mark_read=False, patience=0.0)
+
+        orig_update = store.update_outbound_job
+        takeover_fired = False
+
+        async def _update_with_mid_takeover(job_id: str, **kwargs: Any) -> OutboundJobRecord | None:
+            nonlocal takeover_fired
+            res = await orig_update(job_id, **kwargs)
+            if not takeover_fired and job_id == r2.job_id and kwargs.get("status") == "aborted_new_message":
+                takeover_fired = True
+                asyncio.create_task(humanizer.on_human_takeover(PEER_ID, "outgoing_message"))
+                await asyncio.sleep(0)
+            return res
+
+        store.update_outbound_job = _update_with_mid_takeover  # type: ignore[method-assign]
+        await _emit_peer_message(adapter, clock, PEER_ID, 400, "Peer message triggers stale drain")
+        await clock.flush()
+
+        j1 = await store.get_outbound_job(r1.job_id)
+        j2 = await store.get_outbound_job(r2.job_id)
+        j3 = await store.get_outbound_job(r3.job_id)
+        assert j1 is not None and j1.status == "aborted_human_takeover"
+        assert j2 is not None and j2.status == "aborted_new_message"
+        assert j3 is not None and j3.status == "aborted_human_takeover"
+        assert await store.list_active_outbound_jobs(PEER_ID) == []
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
