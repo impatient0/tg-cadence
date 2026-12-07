@@ -456,6 +456,17 @@ class CancelOutboundJobsResponse(BaseModel):
     closed_viewport: bool
 
 
+class SendHumanMessageResponse(BaseModel):
+    """Response returned by control-surface send_human_message (Cadence Protocol v1.5 §4.1, §5)."""
+
+    status: Literal["sent"] = "sent"
+    chat_id: StrictInt = Field(gt=0)
+    msg_id: StrictInt = Field(gt=0)
+    timestamp: StrictInt = Field(ge=0)
+    origin: Literal["human"] = "human"
+    cancelled_jobs: StrictInt = Field(ge=0)
+
+
 class WebhookPeerMessage(BaseModel):
     """Single incoming peer message entry in a peer_message webhook (ADR 0005 §1)."""
 

@@ -1022,6 +1022,15 @@ class Humanizer:
         """Register a sync or async callback invoked on daemon motor/viewport/job transitions."""
         self._daemon_activity_callbacks.append(callback)
 
+    def notify_daemon_activity(
+        self,
+        chat_id: int,
+        *,
+        latest_msg_id: int | None = None,
+    ) -> None:
+        """Emit a best-effort daemon_activity notification for chat_id (e.g. after control-surface send)."""
+        self._notify_activity_for_chat(chat_id, latest_msg_id=latest_msg_id)
+
     def _now_ts(self) -> int:
         return int(self._wall_time())
 

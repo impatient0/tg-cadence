@@ -2208,3 +2208,186 @@ async def test_adr0006_adapter_static_visibility_fuses_and_last_human_message_at
             assert c101_after_msg is not None
             assert c101_after_msg.last_human_activity_at == msg_ts
             assert c101_after_msg.last_human_message_at == msg_ts
+
+
+async def test_v15_send_human_message_echo_suppression_and_mark_read(tmp_path: Path) -> None:
+    """Verify TelegramAdapter.send_human_message echo suppression, mark_read, and cooldown modes."""
+    clock = FakeClock(mono=2000.0, wall=1_795_975_000.0)
+    me = _make_user(999_000, first_name="Owner", is_self=True)
+    alice = _make_user(101, first_name="Alice", username="alice_human")
+    bob = _make_user(102, first_name="Bob", username="bob_human")
+
+    class _SendHumanFakeClient(FakeTelethonClient):
+        def __init__(self) -> None:
+            super().__init__(me=me, entities={101: alice, 102: bob})
+            self.sent_calls: list[dict[str, Any]] = []
+            self.read_acks: list[tuple[int, int]] = []
+            self.next_msg_id = 400
+            self.echo_during_send_chat_ids: set[int] = set()
+
+        async def send_read_acknowledge(self, chat_id: int, max_id: int = 0) -> None:
+            self.read_acks.append((chat_id, max_id))
+
+        async def send_message(
+            self,
+            chat_id: int,
+            text: str,
+            *,
+            reply_to: int | None = None,
+        ) -> types.Message:
+            self.next_msg_id += 1
+            msg_id = self.next_msg_id
+            self.sent_calls.append({"chat_id": chat_id, "text": text, "reply_to": reply_to, "msg_id": msg_id})
+            msg = _make_msg(
+                chat_id,
+                msg_id,
+                out=True,
+                text=text,
+                ts=int(clock.wall_time()),
+                reply_to_msg_id=reply_to,
+            )
+            if chat_id in self.echo_during_send_chat_ids:
+                await self.emit(
+                    events.NewMessage,
+                    SimpleNamespace(is_private=True, chat_id=chat_id, message=msg),
+                )
+            return msg
+
+    client = _SendHumanFakeClient()
+    takeover_events: list[tuple[int, str]] = []
+    settings = _settings(tmp_path, owner_user_id=999_000)
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", read_inbox_max_id=10, now=int(clock.wall_time()))
+        await store.upsert_contact(102, display_name="Bob", read_inbox_max_id=0, now=int(clock.wall_time()))
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=15,
+                sender_id=101,
+                is_outgoing=False,
+                origin="peer",
+                text="unread msg",
+                timestamp=int(clock.wall_time()) - 5,
+                ingested_at=int(clock.wall_time()) - 5,
+            )
+        )
+
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            adapter.on_human_takeover(lambda cid, reason: takeover_events.append((cid, reason)))
+
+            # 1. suppress_takeover_cooldown=True with mark_read=True sends ack & msg without takeover.
+            sent1 = await adapter.send_human_message(
+                101,
+                "manual dashboard msg",
+                reply_to_msg_id=15,
+                mark_read=True,
+                suppress_takeover_cooldown=True,
+            )
+            assert sent1.msg_id == 401
+            assert sent1.origin == "human"
+            assert sent1.is_outgoing is True
+            assert client.read_acks == [(101, 15)]
+            assert takeover_events == []
+            assert adapter.human_active_in_chat_recently(101) is False
+            assert adapter.owner_active_recently is False
+
+            # Simulate MTProto read-receipt and outgoing-message echoes (plus link-preview edit echo).
+            await client.emit(
+                events.Raw,
+                types.UpdateReadHistoryInbox(
+                    peer=types.PeerUser(101),
+                    max_id=15,
+                    still_unread_count=0,
+                    pts=1,
+                    pts_count=1,
+                ),
+            )
+            echo_msg = _make_msg(
+                101,
+                401,
+                out=True,
+                text="manual dashboard msg",
+                ts=sent1.timestamp,
+                reply_to_msg_id=15,
+            )
+            await client.emit(
+                events.NewMessage,
+                SimpleNamespace(is_private=True, chat_id=101, message=echo_msg),
+            )
+            await client.emit(
+                events.MessageEdited,
+                SimpleNamespace(
+                    is_private=True,
+                    chat_id=101,
+                    message=_make_msg(
+                        101,
+                        401,
+                        out=True,
+                        text="manual dashboard msg",
+                        ts=sent1.timestamp,
+                        media=types.MessageMediaWebPage(webpage=types.WebPageEmpty(id=1)),
+                    ),
+                ),
+            )
+            assert takeover_events == []
+            assert adapter.human_active_in_chat_recently(101) is False
+            c101 = await store.get_contact(101)
+            assert c101 is not None
+            assert c101.read_inbox_max_id == 15
+            assert c101.last_human_activity_at is None
+            assert c101.last_human_message_at == sent1.timestamp
+
+            # 2. Race guard: echo arriving DURING client.send_message RPC is also suppressed.
+            clock.advance(5.0)
+            client.echo_during_send_chat_ids.add(101)
+            sent_race = await adapter.send_human_message(
+                101,
+                "in-flight echo msg",
+                mark_read=False,
+                suppress_takeover_cooldown=True,
+            )
+            assert sent_race.msg_id == 402
+            assert takeover_events == []
+            assert adapter.human_active_in_chat_recently(101) is False
+            c101_race = await store.get_contact(101)
+            assert c101_race is not None
+            assert c101_race.last_human_activity_at is None
+            assert c101_race.last_human_message_at == sent_race.timestamp
+
+            # 3. Genuine non-Dashboard manual outgoing message in same chat DOES trigger takeover.
+            clock.advance(5.0)
+            manual_phone_ts = int(clock.wall_time())
+            await client.emit(
+                events.NewMessage,
+                SimpleNamespace(
+                    is_private=True,
+                    chat_id=101,
+                    message=_make_msg(101, 499, out=True, text="from phone", ts=manual_phone_ts),
+                ),
+            )
+            assert takeover_events == [(101, "outgoing_message")]
+            assert adapter.human_active_in_chat_recently(101) is True
+
+            # 4. suppress_takeover_cooldown=False DOES apply normal cooldown and invoke takeover callback.
+            clock.advance(5.0)
+            sent2 = await adapter.send_human_message(
+                102,
+                "explicit cooldown send",
+                mark_read=False,
+                suppress_takeover_cooldown=False,
+            )
+            assert sent2.msg_id == 403
+            assert takeover_events == [(101, "outgoing_message"), (102, "outgoing_message")]
+            assert adapter.human_active_in_chat_recently(102) is True
+            c102 = await store.get_contact(102)
+            assert c102 is not None
+            assert c102.last_human_activity_at == sent2.timestamp
+            assert c102.last_human_message_at == sent2.timestamp

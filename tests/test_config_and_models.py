@@ -26,6 +26,7 @@ from tg_cadence.models import (
     PeerMessageWebhookPayload,
     PeerTypingWebhookPayload,
     ReadChatResponse,
+    SendHumanMessageResponse,
     StyleProfile,
     StyleSampleTurn,
     TokenClaims,
@@ -869,3 +870,39 @@ def test_v15_motor_telemetry_and_daemon_activity_webhook_models() -> None:
                 viewport_hold_remaining_sec=bad_hold,  # type: ignore[arg-type]
                 timestamp=1,
             )
+
+
+def test_v15_send_human_message_response_model() -> None:
+    resp = SendHumanMessageResponse(
+        chat_id=1001,
+        msg_id=405,
+        timestamp=1_795_975_950,
+        cancelled_jobs=1,
+    )
+    assert resp.model_dump(mode="json") == {
+        "status": "sent",
+        "chat_id": 1001,
+        "msg_id": 405,
+        "timestamp": 1_795_975_950,
+        "origin": "human",
+        "cancelled_jobs": 1,
+    }
+    for bad_chat in (0, -1, True):
+        with pytest.raises(ValidationError):
+            SendHumanMessageResponse(
+                chat_id=bad_chat, msg_id=1, timestamp=1, cancelled_jobs=0  # type: ignore[arg-type]
+            )
+    for bad_msg in (0, -1, True):
+        with pytest.raises(ValidationError):
+            SendHumanMessageResponse(
+                chat_id=1001, msg_id=bad_msg, timestamp=1, cancelled_jobs=0  # type: ignore[arg-type]
+            )
+    for bad_cancelled in (-1, True):
+        with pytest.raises(ValidationError):
+            SendHumanMessageResponse(
+                chat_id=1001, msg_id=1, timestamp=1, cancelled_jobs=bad_cancelled  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValidationError):
+        SendHumanMessageResponse(
+            chat_id=1001, msg_id=1, timestamp=1, origin="daemon", cancelled_jobs=0  # type: ignore[arg-type]
+        )
