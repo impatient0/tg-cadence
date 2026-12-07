@@ -1699,12 +1699,18 @@ class SqliteStore:
 
         unread_count = await self._count_unread_messages(conn, target_chat_id, read_inbox_max_id)
 
+        # ADR 0002 & ADR 0004: Surface active send_message ahead of auxiliary jobs
+        # (such as mark_as_read), prefer in_progress over queued, and break ties FIFO.
         async with conn.execute(
             """
             SELECT *
             FROM outbound_jobs
             WHERE chat_id = ? AND status IN ('queued', 'in_progress')
-            ORDER BY created_at DESC, rowid DESC
+            ORDER BY
+                CASE WHEN job_type = 'send_message' THEN 0 ELSE 1 END ASC,
+                CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END ASC,
+                created_at ASC,
+                rowid ASC
             LIMIT 1
             """,
             (target_chat_id,),
