@@ -99,6 +99,9 @@ HOLD_TYPING_POLL_SEC = 2.0
 MAX_TYPING_CREDIT_SEC = 30.0
 TYPING_OVERLAP_MIN_FLOOR_SEC = 0.3
 PRE_SEND_TYPING_BEAT_SEC = 0.5
+_LEAVE_PROTECTED_JOB_TYPES: frozenset[OutboundJobType] = frozenset(
+    {"send_message", "send_reaction"}
+)
 
 READING_CHARS_PER_SEC_MIN = 15.0
 READING_CHARS_PER_SEC_MAX = 25.0
@@ -1624,6 +1627,12 @@ class Humanizer:
             )
 
         state = self._chats.get(target_chat_id)
+        if state is not None and self._has_leave_protected_job(state):
+            # ADR 0004 & ADR 0005 §2: Never let a stale leave_chat clobber active/queued send or reaction holds.
+            return LeaveChatResponse(
+                status="scheduled", chat_id=target_chat_id, in_chat=state.in_chat
+            )
+
         if state is None or (not state.in_chat and state.active_job is None):
             if (
                 validated_offline is not None
@@ -1635,7 +1644,8 @@ class Humanizer:
             return LeaveChatResponse(status="closed", chat_id=target_chat_id, in_chat=False)
 
         if state.active_job is not None:
-            state.pending_leave_override = (clamped_after, validated_offline)
+            if state.active_job.job_type == "mark_as_read":
+                state.pending_leave_override = (clamped_after, validated_offline)
             return LeaveChatResponse(
                 status="scheduled", chat_id=target_chat_id, in_chat=state.in_chat
             )
@@ -1650,12 +1660,25 @@ class Humanizer:
                 self._schedule_offline_teardown(delay_sec=validated_offline)
             return LeaveChatResponse(status="closed", chat_id=target_chat_id, in_chat=False)
 
+        await self._cancel_pre_send_typing(state, send_cancel_action=True)
+        if self._closing or not state.in_chat:
+            return LeaveChatResponse(status="closed", chat_id=target_chat_id, in_chat=False)
+        if self._has_leave_protected_job(state) or state.active_job is not None:
+            return LeaveChatResponse(
+                status="scheduled", chat_id=target_chat_id, in_chat=state.in_chat
+            )
         self._start_viewport_hold(
             state,
             hold_sec=clamped_after,
             offline_delay_sec=validated_offline,
         )
         return LeaveChatResponse(status="scheduled", chat_id=target_chat_id, in_chat=True)
+
+    @staticmethod
+    def _has_leave_protected_job(state: _ChatWorkerState) -> bool:
+        if state.active_job is not None and state.active_job.job_type in _LEAVE_PROTECTED_JOB_TYPES:
+            return True
+        return any(job.job_type in _LEAVE_PROTECTED_JOB_TYPES for job in state.queue)
 
     async def cancel_outbound_jobs(
         self,

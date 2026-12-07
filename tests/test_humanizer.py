@@ -2188,18 +2188,29 @@ async def test_leave_chat_immediate_delayed_and_noop() -> None:
         await clock.advance(1.5)
         assert any(offline is True for offline, _ in client.status_calls)
 
-        # 4. Calling leave_chat(after_sec=0.0, offline_delay_sec=2.0) while send_message is active
+        # 4. Calling leave_chat(after_sec=0.0, offline_delay_sec=2.0) while mark_as_read is active
         #    must preserve offline_delay_sec=2.0 after the active job finishes and closes in_chat!
         client.status_calls.clear()
-        await humanizer.enqueue_send_message(
-            PEER_ID, "x" * 25, mark_read=False, hold_in_chat_sec=60.0, offline_delay_sec=30.0
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(20, "new")], read_inbox_max_id=10)
+        read_entered = asyncio.Event()
+        read_release = asyncio.Event()
+
+        async def _hold_ack(_cid: int, _max_id: int) -> None:
+            read_entered.set()
+            await read_release.wait()
+
+        client.echo_read_ack_callback = _hold_ack
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 20, hold_in_chat_sec=60.0, offline_delay_sec=30.0
         )
-        await clock.advance(0.5)  # mid-typing
+        await clock.advance_until(read_entered.is_set, max_time=2.0)
         active_leave = await humanizer.leave_chat(PEER_ID, after_sec=0.0, offline_delay_sec=2.0)
         assert active_leave.status == "scheduled"
         assert active_leave.in_chat is True
-        await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=10.0)
-        done_t = client.sent_messages[-1]["mono"]
+        done_t = clock.now_mono
+        read_release.set()
+        client.echo_read_ack_callback = None
+        await clock.flush()
         assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
         assert humanizer.open_chats == set()
         await clock.advance(2.5)
@@ -2558,6 +2569,230 @@ async def test_mark_as_read_viewport_close_paths_cancel_pending_typing_delay() -
         await clock.advance(3.0)
         assert all(cid != PEER_ID for _, cid, _ in client.typing_events)
         assert client.typing_events == []
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_leave_chat_does_not_clobber_active_send_message_or_send_reaction_hold() -> None:
+    """leave_chat(after_sec=0.0) during active send_message/send_reaction must not overwrite hold_in_chat_sec."""
+    clock, client, store, adapter, humanizer = await _build_stack()
+    try:
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi")])
+        await humanizer.start()
+
+        # 1. Active send_message protects its hold_in_chat_sec=20.0 from leave_chat(after_sec=0.0).
+        await humanizer.enqueue_send_message(
+            PEER_ID,
+            "x" * 25,
+            mark_read=False,
+            hold_in_chat_sec=20.0,
+            offline_delay_sec=5.0,
+        )
+        await clock.advance(0.5)
+        resp_msg = await humanizer.leave_chat(PEER_ID, after_sec=0.0, offline_delay_sec=1.0)
+        assert resp_msg.status == "scheduled"
+        assert resp_msg.in_chat is True
+        assert humanizer._chats[PEER_ID].pending_leave_override is None
+
+        await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        assert PEER_ID in humanizer.open_chats
+        await clock.advance(19.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(1.5)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
+
+        # 2. Active send_reaction protects its hold_in_chat_sec=15.0 from leave_chat(after_sec=0.0).
+        react_entered = asyncio.Event()
+        react_release = asyncio.Event()
+
+        async def _hold_react_ack(_cid: int, _max_id: int) -> None:
+            react_entered.set()
+            await react_release.wait()
+
+        client.echo_read_ack_callback = _hold_react_ack
+        await humanizer.enqueue_send_reaction(
+            PEER_ID,
+            10,
+            "👍",
+            mark_read=True,
+            hold_in_chat_sec=15.0,
+            offline_delay_sec=2.0,
+        )
+        await clock.advance_until(react_entered.is_set, max_time=2.0)
+        resp_react = await humanizer.leave_chat(PEER_ID, after_sec=0.0, offline_delay_sec=0.5)
+        assert resp_react.status == "scheduled"
+        assert resp_react.in_chat is True
+        assert humanizer._chats[PEER_ID].pending_leave_override is None
+
+        react_release.set()
+        client.echo_read_ack_callback = None
+        await clock.advance_until(lambda: len(client.reaction_calls) == 1, max_time=2.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        assert PEER_ID in humanizer.open_chats
+        await clock.advance(14.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(1.5)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_leave_chat_does_not_clobber_queued_send_when_mark_as_read_active_or_idle() -> None:
+    """leave_chat(after_sec=0.0) must not override mark_as_read or close viewport when send is queued."""
+    clock, client, store, adapter, humanizer = await _build_stack()
+    try:
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi"), (11, "yo")])
+        await humanizer.start()
+
+        # 1. mark_as_read is active_job and send_message is queued in state.queue.
+        ack_entered = asyncio.Event()
+        ack_release = asyncio.Event()
+
+        async def _hold_ack(_cid: int, _max_id: int) -> None:
+            ack_entered.set()
+            await ack_release.wait()
+
+        client.echo_read_ack_callback = _hold_ack
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 10, hold_in_chat_sec=30.0, start_typing=True
+        )
+        await clock.advance_until(ack_entered.is_set, max_time=2.0)
+        await humanizer.enqueue_send_message(
+            PEER_ID, "on my way", mark_read=False, hold_in_chat_sec=12.0
+        )
+
+        leave_resp = await humanizer.leave_chat(PEER_ID, after_sec=0.0, offline_delay_sec=1.0)
+        assert leave_resp.status == "scheduled"
+        assert leave_resp.in_chat is True
+        assert humanizer._chats[PEER_ID].pending_leave_override is None
+
+        ack_release.set()
+        client.echo_read_ack_callback = None
+        await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(11.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(1.5)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
+
+        # 2. Idle held viewport with a send_reaction queued before worker pops it stays open.
+        await humanizer.enqueue_mark_as_read(PEER_ID, 11, hold_in_chat_sec=30.0)
+        await clock.advance(0.1)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        assert humanizer._chats[PEER_ID].active_job is None
+
+        await humanizer.enqueue_send_reaction(
+            PEER_ID, 11, "❤️", mark_read=False, hold_in_chat_sec=10.0
+        )
+        # Before worker wakes up to pop send_reaction, leave_chat must not close the viewport.
+        queued_leave = await humanizer.leave_chat(PEER_ID, after_sec=0.0, offline_delay_sec=1.0)
+        assert queued_leave.status == "scheduled"
+        assert queued_leave.in_chat is True
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+
+        await clock.advance_until(lambda: len(client.reaction_calls) == 1, max_time=2.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(9.0)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(1.5)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_leave_chat_still_overrides_active_mark_as_read_without_queued_send() -> None:
+    """leave_chat(after_sec=0.0) still overrides active mark_as_read hold when no send/reaction is queued."""
+    clock, client, store, adapter, humanizer = await _build_stack()
+    try:
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi")])
+        await humanizer.start()
+
+        ack_entered = asyncio.Event()
+        ack_release = asyncio.Event()
+
+        async def _hold_ack(_cid: int, _max_id: int) -> None:
+            ack_entered.set()
+            await ack_release.wait()
+
+        client.echo_read_ack_callback = _hold_ack
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 10, hold_in_chat_sec=45.0, offline_delay_sec=30.0
+        )
+        await clock.advance_until(ack_entered.is_set, max_time=2.0)
+
+        resp = await humanizer.leave_chat(PEER_ID, after_sec=0.0, offline_delay_sec=1.5)
+        assert resp.status == "scheduled"
+        assert resp.in_chat is True
+        assert humanizer._chats[PEER_ID].pending_leave_override == (0.0, 1.5)
+
+        ack_release.set()
+        client.echo_read_ack_callback = None
+        await clock.flush()
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
+        assert humanizer.open_chats == set()
+        await clock.advance(1.6)
+        assert any(offline is True for offline, _ in client.status_calls)
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_leave_chat_positive_after_sec_cancels_pre_send_typing_and_restarts_hold() -> None:
+    """leave_chat(after_sec > 0.0) on an idle hold cancels pre_send_typing_task and restarts trimmed hold."""
+    clock, client, store, adapter, humanizer = await _build_stack()
+    try:
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi")])
+        await humanizer.start()
+
+        # 1. Active pre-send typing (past typing_delay_sec) emits SendMessageCancelAction and trims hold.
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 10, hold_in_chat_sec=30.0, start_typing=True, typing_delay_sec=0.5
+        )
+        await clock.advance(0.6)
+        assert [kind for kind, _, _ in client.typing_events] == ["typing"]
+        assert humanizer._chats[PEER_ID].pre_send_typing_task is not None
+
+        resp = await humanizer.leave_chat(PEER_ID, after_sec=3.0, offline_delay_sec=1.0)
+        assert resp.status == "scheduled"
+        assert resp.in_chat is True
+        assert humanizer._chats[PEER_ID].pre_send_typing_task is None
+        assert [kind for kind, _, _ in client.typing_events] == ["typing", "cancel"]
+
+        await clock.advance(2.5)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(0.6)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
+        await clock.advance(1.1)
+        assert any(offline is True for offline, _ in client.status_calls)
+
+        # 2. Pending pre-send typing (inside typing_delay_sec) cancels cleanly with zero cancel flicker.
+        client.typing_events.clear()
+        client.status_calls.clear()
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 10, hold_in_chat_sec=30.0, start_typing=True, typing_delay_sec=2.0
+        )
+        await clock.advance(0.5)
+        assert client.typing_events == []
+        assert humanizer._chats[PEER_ID].pre_send_typing_task is not None
+
+        resp_pending = await humanizer.leave_chat(PEER_ID, after_sec=4.0, offline_delay_sec=1.0)
+        assert resp_pending.status == "scheduled"
+        assert resp_pending.in_chat is True
+        assert humanizer._chats[PEER_ID].pre_send_typing_task is None
+
+        await clock.advance(2.5)  # past original 2.0s typing_delay_sec
+        assert client.typing_events == []
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
+        await clock.advance(1.7)
+        assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
     finally:
         await humanizer.close()
         await adapter.close()
