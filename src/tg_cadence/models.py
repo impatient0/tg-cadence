@@ -21,6 +21,16 @@ IMMUTABLE_DENYLIST_CHAT_IDS: frozenset[int] = frozenset({777000, 42777})
 
 TokenMode = Literal["ro", "rw", "control"]
 MessageOrigin = Literal["human", "daemon", "peer", "unknown"]
+MotorPhase = Literal[
+    "idle",
+    "reading_pause",
+    "pre_typing_delay",
+    "typing",
+    "inter_bubble_pause",
+    "yielding_to_peer_typing",
+    "viewport_hold",
+    "offline_teardown",
+]
 OutboundJobType = Literal[
     "send_message",
     "mark_as_read",
@@ -317,8 +327,21 @@ class InboxStatusResponse(BaseModel):
     next_cursor: str | None = None
 
 
+def _reject_bool_non_neg_float(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("value must be a finite non-negative number, not a boolean")
+    return value
+
+
+NonNegativeFiniteFloat = Annotated[
+    float,
+    Field(ge=0.0, allow_inf_nan=False),
+    BeforeValidator(_reject_bool_non_neg_float),
+]
+
+
 class ReadChatResponse(BaseModel):
-    """Response payload for read_chat across /mcp, /mcp/ro, and /mcp/dialog (ADR 0003 §2, ADR 0006 §4)."""
+    """Response payload for read_chat across /mcp, /mcp/ro, and /mcp/dialog (ADR 0003 §2, ADR 0006 §4, Cadence Protocol v1.5)."""
 
     chat_id: int
     display_name: str
@@ -331,6 +354,9 @@ class ReadChatResponse(BaseModel):
     last_human_message_at: int | None = None
     daemon_in_chat: bool = False
     last_daemon_in_chat_at: int | None = None
+    daemon_typing: bool = False
+    motor_phase: MotorPhase = "idle"
+    viewport_hold_remaining_sec: NonNegativeFiniteFloat | None = None
     active_outbound_job: OutboundJobRecord | None = None
     last_aborted_draft: AbortedDraftSummary | None = None
     messages: list[MessageRecord] = Field(default_factory=list)
@@ -415,19 +441,6 @@ class PacingHistoryResponse(BaseModel):
     chats: list[PacingHistoryChat] = Field(default_factory=list)
 
 
-def _reject_bool_non_neg_float(value: Any) -> Any:
-    if isinstance(value, bool):
-        raise ValueError("value must be a finite non-negative number, not a boolean")
-    return value
-
-
-NonNegativeFiniteFloat = Annotated[
-    float,
-    Field(ge=0.0, allow_inf_nan=False),
-    BeforeValidator(_reject_bool_non_neg_float),
-]
-
-
 class LeaveChatResponse(BaseModel):
     """Response returned by runner-internal leave_chat viewport-hold control (ADR 0005 §2)."""
 
@@ -443,6 +456,17 @@ class CancelOutboundJobsResponse(BaseModel):
     chat_id: int
     cancelled_jobs: StrictInt = Field(ge=0)
     closed_viewport: bool
+
+
+class SendHumanMessageResponse(BaseModel):
+    """Response returned by control-surface send_human_message (Cadence Protocol v1.5 §4.1, §5)."""
+
+    status: Literal["sent"] = "sent"
+    chat_id: StrictInt = Field(gt=0)
+    msg_id: StrictInt = Field(gt=0)
+    timestamp: StrictInt = Field(ge=0)
+    origin: Literal["human"] = "human"
+    cancelled_jobs: StrictInt = Field(ge=0)
 
 
 class WebhookPeerMessage(BaseModel):
@@ -488,3 +512,18 @@ class HumanTakeoverWebhookPayload(BaseModel):
     chat_id: int
     trigger_reason: str
     last_human_activity_at: int
+
+
+class DaemonActivityWebhookPayload(BaseModel):
+    """Signed daemon_activity webhook payload emitted on motor/viewport/job transitions (Cadence Protocol v1.5 §3.4)."""
+
+    event: Literal["daemon_activity"] = "daemon_activity"
+    chat_id: StrictInt = Field(gt=0)
+    daemon_in_chat: bool = False
+    daemon_typing: bool = False
+    motor_phase: MotorPhase = "idle"
+    viewport_hold_remaining_sec: NonNegativeFiniteFloat | None = None
+    last_daemon_in_chat_at: int | None = None
+    active_outbound_job: OutboundJobRecord | None = None
+    latest_msg_id: StrictInt | None = Field(default=None, gt=0)
+    timestamp: StrictInt = Field(ge=0)

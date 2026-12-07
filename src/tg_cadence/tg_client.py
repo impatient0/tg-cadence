@@ -392,6 +392,10 @@ class EphemeralState:
 
         self.typing_until: dict[int, float] = {}
         self.daemon_sent_msg_ids: OrderedDict[tuple[int, int], None] = OrderedDict()
+        # Cadence Protocol v1.5 §4.1: bounded LRU and in-flight markers for suppressed-cooldown Dashboard sends.
+        self.suppressed_human_sent_msg_ids: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._inflight_suppressed_human_sends: dict[int, list[tuple[int, str]]] = {}
+        self._inflight_suppressed_seq: int = 0
         # Maps chat_id -> list of (max_id, monotonic_deadline) for short-lived daemon read-ack suppression.
         self._daemon_read_acks: dict[int, list[tuple[int, float]]] = {}
         self.last_chat_human_activity_at: dict[int, float] = {}
@@ -417,23 +421,75 @@ class EphemeralState:
         self._prune_expired_typing(now_mono)
         return chat_id in self.typing_until
 
+    def _record_lru_msg_id(
+        self,
+        cache: OrderedDict[tuple[int, int], None],
+        chat_id: int,
+        msg_id: int,
+    ) -> None:
+        key = (chat_id, msg_id)
+        if key in cache:
+            cache.move_to_end(key)
+        else:
+            cache[key] = None
+            while len(cache) > self._daemon_sent_capacity:
+                cache.popitem(last=False)
+
+    @staticmethod
+    def _has_lru_msg_id(
+        cache: OrderedDict[tuple[int, int], None],
+        chat_id: int,
+        msg_id: int,
+    ) -> bool:
+        key = (chat_id, msg_id)
+        if key in cache:
+            cache.move_to_end(key)
+            return True
+        return False
+
     def record_daemon_sent(self, chat_id: int, msg_id: int) -> None:
         """Record a daemon-sent (chat_id, msg_id) pair in the bounded 2048-entry LRU."""
-        key = (chat_id, msg_id)
-        if key in self.daemon_sent_msg_ids:
-            self.daemon_sent_msg_ids.move_to_end(key)
-        else:
-            self.daemon_sent_msg_ids[key] = None
-            while len(self.daemon_sent_msg_ids) > self._daemon_sent_capacity:
-                self.daemon_sent_msg_ids.popitem(last=False)
+        self._record_lru_msg_id(self.daemon_sent_msg_ids, chat_id, msg_id)
 
     def is_daemon_sent(self, chat_id: int, msg_id: int) -> bool:
         """Return True if (chat_id, msg_id) was recorded as daemon-sent."""
-        key = (chat_id, msg_id)
-        if key in self.daemon_sent_msg_ids:
-            self.daemon_sent_msg_ids.move_to_end(key)
-            return True
-        return False
+        return self._has_lru_msg_id(self.daemon_sent_msg_ids, chat_id, msg_id)
+
+    def record_suppressed_human_sent(self, chat_id: int, msg_id: int) -> None:
+        """Record a suppressed-cooldown Dashboard human send (chat_id, msg_id) in the bounded LRU."""
+        self._record_lru_msg_id(self.suppressed_human_sent_msg_ids, chat_id, msg_id)
+
+    def is_suppressed_human_sent(self, chat_id: int, msg_id: int) -> bool:
+        """Return True if (chat_id, msg_id) was sent with suppress_takeover_cooldown=True."""
+        return self._has_lru_msg_id(self.suppressed_human_sent_msg_ids, chat_id, msg_id)
+
+    def begin_suppressed_human_send(self, chat_id: int, text: str) -> tuple[int, int]:
+        """Register an in-flight suppressed-cooldown send so immediate MTProto echoes do not trigger takeover."""
+        self._inflight_suppressed_seq += 1
+        seq = self._inflight_suppressed_seq
+        self._inflight_suppressed_human_sends.setdefault(chat_id, []).append((seq, text))
+        return (chat_id, seq)
+
+    def end_suppressed_human_send(self, token: tuple[int, int]) -> None:
+        """Release an in-flight suppressed-cooldown send registration."""
+        chat_id, seq = token
+        entries = self._inflight_suppressed_human_sends.get(chat_id)
+        if not entries:
+            return
+        remaining = [(entry_seq, entry_text) for entry_seq, entry_text in entries if entry_seq != seq]
+        if remaining:
+            self._inflight_suppressed_human_sends[chat_id] = remaining
+        else:
+            self._inflight_suppressed_human_sends.pop(chat_id, None)
+
+    def match_inflight_suppressed_human_send(self, chat_id: int, text: str | None) -> bool:
+        """Return True if an active in-flight suppressed-cooldown send for chat_id matches text."""
+        if text is None:
+            return False
+        entries = self._inflight_suppressed_human_sends.get(chat_id)
+        if not entries:
+            return False
+        return any(entry_text == text for _, entry_text in entries)
 
     def _prune_expired_read_acks(self, now_mono: float) -> None:
         empty_chats: list[int] = []
@@ -832,9 +888,149 @@ class TelegramAdapter:
         """Record a daemon-sent message ID in EphemeralState before NewMessage arrives."""
         self.ephemeral.record_daemon_sent(chat_id, msg_id)
 
+    def record_suppressed_human_sent(self, chat_id: int, msg_id: int) -> None:
+        """Record a suppressed-cooldown human send ID in EphemeralState before NewMessage arrives."""
+        self.ephemeral.record_suppressed_human_sent(chat_id, msg_id)
+
     def record_daemon_read_ack(self, chat_id: int, max_id: int) -> None:
         """Record a daemon-initiated send_read_acknowledge marker in EphemeralState."""
         self.ephemeral.record_daemon_read_ack(chat_id, max_id)
+
+    async def _latest_unread_incoming_msg_id(
+        self,
+        chat_id: int,
+        read_inbox_max_id: int,
+    ) -> int | None:
+        conn = self.store.connection
+        async with conn.execute(
+            """
+            SELECT MAX(msg_id) AS max_unread_msg_id
+            FROM messages
+            WHERE chat_id = ?
+              AND is_outgoing = 0
+              AND msg_id > ?
+              AND deleted_at IS NULL
+            """,
+            (chat_id, read_inbox_max_id),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None or row["max_unread_msg_id"] is None:
+            return None
+        return int(row["max_unread_msg_id"])
+
+    async def send_human_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_to_msg_id: int | None = None,
+        mark_read: bool = True,
+        suppress_takeover_cooldown: bool = True,
+    ) -> MessageRecord:
+        """Send a single synchronous owner message via MTProto, mirror origin='human', and manage takeover cooldown (Cadence Protocol v1.5 §4.1)."""
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int):
+            raise ValueError("chat_id must be an integer")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must be a non-empty string")
+        if reply_to_msg_id is not None and (
+            isinstance(reply_to_msg_id, bool)
+            or not isinstance(reply_to_msg_id, int)
+            or reply_to_msg_id <= 0
+        ):
+            raise ValueError("reply_to_msg_id must be a positive integer")
+        if not isinstance(mark_read, bool):
+            raise ValueError("mark_read must be a boolean")
+        if not isinstance(suppress_takeover_cooldown, bool):
+            raise ValueError("suppress_takeover_cooldown must be a boolean")
+
+        self._raise_if_disallowed_chat(chat_id)
+        client = self._require_client()
+        if await self._is_blocked_peer_id(chat_id):
+            raise DenylistedChatError(f"chat_id={chat_id} is denylisted or non-private")
+
+        if mark_read:
+            contact = await self.store.get_contact(chat_id)
+            read_inbox_max_id = contact.read_inbox_max_id if contact is not None else 0
+            max_unread_id = await self._latest_unread_incoming_msg_id(chat_id, read_inbox_max_id)
+            if max_unread_id is not None and max_unread_id > read_inbox_max_id:
+                # Suppress read-receipt takeover side-effect so mark_read never emits a spurious read_receipt lockout.
+                self.ephemeral.record_daemon_read_ack(chat_id, max_unread_id)
+                await self._call_rpc(
+                    client.send_read_acknowledge,
+                    chat_id,
+                    max_id=max_unread_id,
+                )
+                await self.store.advance_read_inbox_max_id(
+                    chat_id,
+                    max_unread_id,
+                    now=self._now_ts(),
+                )
+
+        inflight_token = (
+            self.ephemeral.begin_suppressed_human_send(chat_id, text)
+            if suppress_takeover_cooldown
+            else None
+        )
+        try:
+            sent_msg = await self._call_rpc(
+                client.send_message,
+                chat_id,
+                text,
+                reply_to=reply_to_msg_id,
+            )
+            msg_id = getattr(sent_msg, "id", None)
+            if isinstance(msg_id, bool) or not isinstance(msg_id, int) or msg_id <= 0:
+                raise RuntimeError(
+                    f"client.send_message returned invalid message id {msg_id!r} for chat_id={chat_id}"
+                )
+            if suppress_takeover_cooldown:
+                # Register synchronously before any await so MTProto outgoing echo cannot flip human takeover.
+                self.ephemeral.record_suppressed_human_sent(chat_id, msg_id)
+        finally:
+            if inflight_token is not None:
+                self.ephemeral.end_suppressed_human_send(inflight_token)
+
+        now_ts = self._now_ts()
+        msg_ts = _datetime_to_unix(getattr(sent_msg, "date", None))
+        if msg_ts is None:
+            msg_ts = now_ts
+        sender_id = getattr(sent_msg, "sender_id", None)
+        if isinstance(sender_id, bool) or not isinstance(sender_id, int):
+            sender_id = self.owner_user_id
+
+        record = MessageRecord(
+            chat_id=chat_id,
+            msg_id=msg_id,
+            sender_id=sender_id,
+            is_outgoing=True,
+            origin="human",
+            text=text,
+            reply_to_msg_id=reply_to_msg_id,
+            timestamp=msg_ts,
+            ingested_at=now_ts,
+        )
+        await self.store.upsert_message(record)
+
+        if suppress_takeover_cooldown:
+            await self.store.record_human_activity(
+                chat_id,
+                msg_ts,
+                is_human_message=True,
+                update_takeover_cooldown=False,
+                now=now_ts,
+            )
+        else:
+            self.ephemeral.record_human_activity(chat_id, wall_ts=msg_ts)
+            await self.store.record_human_activity(
+                chat_id,
+                msg_ts,
+                is_human_message=True,
+                update_takeover_cooldown=True,
+                now=now_ts,
+            )
+            await self._invoke_callbacks(self._human_takeover_callbacks, chat_id, "outgoing_message")
+
+        return record
 
     def on_peer_message(self, callback: Callable[[int, MessageRecord], Any]) -> None:
         """Register a sync or async callback invoked as callback(chat_id, message_record)."""
@@ -1974,6 +2170,16 @@ class TelegramAdapter:
         if record is None:
             return
 
+        is_suppressed_human = False
+        if record.is_outgoing and record.origin == "human":
+            if self.ephemeral.is_suppressed_human_sent(chat_id, record.msg_id):
+                is_suppressed_human = True
+            elif not is_edit and self.ephemeral.match_inflight_suppressed_human_send(
+                chat_id, record.text
+            ):
+                self.ephemeral.record_suppressed_human_sent(chat_id, record.msg_id)
+                is_suppressed_human = True
+
         self._cache_entity_presence(chat_id, entity)
         existing_contact = await self.store.get_contact(chat_id)
         if existing_contact is None:
@@ -2046,6 +2252,23 @@ class TelegramAdapter:
 
         if record.origin == "daemon":
             await self.store.upsert_message(record)
+            return
+
+        if (
+            record.origin == "human"
+            and (is_suppressed_human or self.ephemeral.is_suppressed_human_sent(chat_id, record.msg_id))
+            and (not is_edit or existing_msg is None or existing_msg.text == record.text)
+        ):
+            # Cadence Protocol v1.5 §4.1: MTProto echo of a suppressed-cooldown Dashboard send
+            # preserves origin='human' and last_human_message_at without triggering takeover.
+            await self.store.upsert_message(record)
+            await self.store.record_human_activity(
+                chat_id,
+                record.timestamp,
+                is_human_message=True,
+                update_takeover_cooldown=False,
+                now=self._now_ts(),
+            )
             return
 
         # ADR 0004 §1–2 & ADR 0006 §1: Manual outgoing owner message updates

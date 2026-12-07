@@ -6,6 +6,7 @@ import base64
 import contextlib
 import contextvars
 import json
+import logging
 import time
 import urllib.parse
 from collections.abc import AsyncIterator
@@ -59,6 +60,7 @@ from tg_cadence.models import (
     PatienceFloat,
     ReadChatResponse,
     SearchChatHistoryResponse,
+    SendHumanMessageResponse,
     StyleProfile,
     TokenClaims,
     TokenMode,
@@ -66,13 +68,14 @@ from tg_cadence.models import (
     is_denylisted_chat_id,
 )
 from tg_cadence.tg_client import TelegramAdapter
-from tg_cadence.webhook import build_dialog_mcp_url
+from tg_cadence.webhook import WebhookDispatcher, build_dialog_mcp_url
 
 __all__ = [
     "create_asgi_app",
     "get_current_claims",
 ]
 
+logger = logging.getLogger(__name__)
 _UNIFORM_JOB_ERROR = "Outbound job not found or not authorized"
 _MAX_DIALOG_TOKEN_TTL_SEC = 86400
 _CURRENT_TOKEN_CLAIMS: contextvars.ContextVar[TokenClaims | None] = contextvars.ContextVar(
@@ -178,11 +181,14 @@ def _enrich_read_chat_response(
             }
         )
     if humanizer is not None:
-        daemon_in_chat, last_daemon_in_chat_at = humanizer.get_daemon_chat_focus(response.chat_id)
+        telemetry = humanizer.get_daemon_chat_telemetry(response.chat_id)
         updates.update(
             {
-                "daemon_in_chat": daemon_in_chat,
-                "last_daemon_in_chat_at": last_daemon_in_chat_at,
+                "daemon_in_chat": telemetry.daemon_in_chat,
+                "last_daemon_in_chat_at": telemetry.last_daemon_in_chat_at,
+                "daemon_typing": telemetry.daemon_typing,
+                "motor_phase": telemetry.motor_phase,
+                "viewport_hold_remaining_sec": telemetry.viewport_hold_remaining_sec,
             }
         )
     if not updates:
@@ -350,6 +356,7 @@ class _McpServiceContext:
         store: SqliteStore,
         adapter: TelegramAdapter | None,
         humanizer: Humanizer | None = None,
+        webhook_dispatcher: WebhookDispatcher | None = None,
         host: str | None = None,
         port: int | None = None,
     ) -> None:
@@ -357,6 +364,7 @@ class _McpServiceContext:
         self.store = store
         self.adapter = adapter
         self.humanizer = humanizer
+        self.webhook_dispatcher = webhook_dispatcher
         self._host = host
         self._port = port
 
@@ -904,6 +912,139 @@ class _McpServiceContext:
         ) as exc:
             raise _to_write_tool_error(exc) from exc
 
+    def _emit_daemon_activity_best_effort(
+        self,
+        chat_id: int,
+        *,
+        latest_msg_id: int,
+    ) -> None:
+        try:
+            if self.webhook_dispatcher is not None:
+                self.webhook_dispatcher.schedule_daemon_activity(
+                    chat_id,
+                    latest_msg_id=latest_msg_id,
+                )
+            elif self.humanizer is not None:
+                self.humanizer.notify_daemon_activity(
+                    chat_id,
+                    latest_msg_id=latest_msg_id,
+                )
+        except Exception:
+            logger.warning(
+                "Best-effort daemon_activity webhook failed for chat_id=%s latest_msg_id=%s",
+                chat_id,
+                latest_msg_id,
+                exc_info=True,
+            )
+
+    async def send_human_message(
+        self,
+        chat_id: int,
+        *,
+        text: str,
+        reply_to_msg_id: int | None = None,
+        mark_read: bool = True,
+        suppress_takeover_cooldown: bool = True,
+    ) -> SendHumanMessageResponse:
+        """Execute control-surface synchronous owner send (Cadence Protocol v1.5 §4.1)."""
+        claims = get_current_claims()
+        owner_id = self._owner_id()
+        try:
+            authorize_mode(claims, "control")
+            if isinstance(chat_id, bool) or not isinstance(chat_id, int):
+                raise ValueError(f"chat_id must be an integer, got {chat_id!r}")
+            if claims.chats != "*" and chat_id not in claims.chats:
+                raise TokenAuthError(f"Token is not authorized for chat_id={chat_id}")
+            if chat_id <= 0 or is_denylisted_chat_id(
+                chat_id,
+                owner_user_id=owner_id,
+                denylisted_chat_ids=self.settings.denylisted_chat_ids,
+            ):
+                raise DenylistedChatError(
+                    f"chat_id={chat_id} is on the denylist or not a private chat"
+                )
+            if (
+                self.settings.allowed_chat_ids is not None
+                and chat_id not in self.settings.allowed_chat_ids
+            ):
+                raise ChatNotAllowedError(
+                    f"chat_id={chat_id} is not in ALLOWED_CHAT_IDS"
+                )
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("text must be a non-empty string")
+            if reply_to_msg_id is not None and (
+                isinstance(reply_to_msg_id, bool)
+                or not isinstance(reply_to_msg_id, int)
+                or reply_to_msg_id <= 0
+            ):
+                raise ValueError("reply_to_msg_id must be a positive integer")
+            if not isinstance(mark_read, bool):
+                raise ValueError("mark_read must be a boolean")
+            if not isinstance(suppress_takeover_cooldown, bool):
+                raise ValueError("suppress_takeover_cooldown must be a boolean")
+
+            if self.settings.read_only_mode:
+                raise WritePolicyError(
+                    chat_id,
+                    "read_only_mode",
+                    "Global READ_ONLY_MODE is enabled; outbound writes are disabled",
+                )
+
+            contact = await self.store.get_contact(chat_id)
+            if contact is None:
+                raise WritePolicyError(
+                    chat_id,
+                    "contact_not_found",
+                    f"Contact chat_id={chat_id} does not exist; writes fail closed",
+                )
+
+            if self.adapter is None:
+                raise ToolError("Telegram adapter is not available for send_human_message")
+            _ = self.adapter.client
+
+            if self.humanizer is not None:
+                cancel_result = await self.humanizer.cancel_outbound_jobs(
+                    chat_id,
+                    reason="Manual human send via send_human_message",
+                )
+                cancelled_jobs = cancel_result.cancelled_jobs
+            else:
+                cancelled = await self.store.cancel_active_outbound_jobs(
+                    chat_id=chat_id,
+                    status="cancelled",
+                    error="Cancelled via send_human_message",
+                )
+                cancelled_jobs = len(cancelled)
+
+            record = await self.adapter.send_human_message(
+                chat_id,
+                text,
+                reply_to_msg_id=reply_to_msg_id,
+                mark_read=mark_read,
+                suppress_takeover_cooldown=suppress_takeover_cooldown,
+            )
+        except (
+            TokenAuthError,
+            WritePolicyError,
+            HumanizerLifecycleError,
+            DenylistedChatError,
+            ChatNotAllowedError,
+            ValueError,
+            RPCError,
+            RuntimeError,
+        ) as exc:
+            raise _to_write_tool_error(exc) from exc
+
+        self._emit_daemon_activity_best_effort(chat_id, latest_msg_id=record.msg_id)
+        return SendHumanMessageResponse(
+            status="sent",
+            chat_id=chat_id,
+            msg_id=record.msg_id,
+            timestamp=record.timestamp,
+            origin="human",
+            cancelled_jobs=cancelled_jobs,
+        )
+
     def authorize_multi_chat(self, chat_id: int) -> int:
         claims = get_current_claims()
         owner_id = self._owner_id()
@@ -1356,6 +1497,23 @@ def _register_multi_chat_control_tools(server: MCPServer, service: _McpServiceCo
             required_mode="control",
         )
 
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False))
+    async def send_human_message(
+        chat_id: StrictInt,
+        text: str,
+        reply_to_msg_id: StrictInt | None = None,
+        mark_read: bool = True,
+        suppress_takeover_cooldown: bool = True,
+    ) -> SendHumanMessageResponse:
+        """Send an immediate synchronous origin='human' message on the control surface without motor delays (requires control mode)."""
+        return await service.send_human_message(
+            chat_id,
+            text=text,
+            reply_to_msg_id=reply_to_msg_id,
+            mark_read=mark_read,
+            suppress_takeover_cooldown=suppress_takeover_cooldown,
+        )
+
 
 def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> None:
     # ADR 0003 §2B: zero tools on /mcp/dialog expose a chat_id parameter; chat_id comes from token.
@@ -1522,6 +1680,7 @@ def create_asgi_app(
     store: SqliteStore,
     adapter: TelegramAdapter | None = None,
     humanizer: Humanizer | None = None,
+    webhook_dispatcher: WebhookDispatcher | None = None,
     host: str | None = None,
     port: int | None = None,
 ) -> Starlette:
@@ -1532,6 +1691,7 @@ def create_asgi_app(
         store,
         adapter,
         humanizer=humanizer,
+        webhook_dispatcher=webhook_dispatcher,
         host=host,
         port=port,
     )

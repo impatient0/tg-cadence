@@ -22,8 +22,11 @@ from tg_cadence.db import ChatNotAllowedError, DenylistedChatError, SqliteStore
 from tg_cadence.humanizer import Humanizer
 from tg_cadence.models import (
     ContactRecord,
+    DaemonActivityWebhookPayload,
     HumanTakeoverWebhookPayload,
     MessageRecord,
+    MotorPhase,
+    OutboundJobRecord,
     PeerMessageWebhookPayload,
     PeerTypingWebhookPayload,
     WebhookPeerMessage,
@@ -59,6 +62,7 @@ DEFAULT_WEBHOOK_TIMEOUT_SEC = 10.0
 WEBHOOK_SIGNATURE_HEADER = "X-Tg-Cadence-Signature"
 WEBHOOK_TIMESTAMP_HEADER = "X-Webhook-Timestamp"
 WEBHOOK_SIGNATURE_V2_HEADER = "X-Webhook-Signature-V2"
+_UNSET = object()
 
 
 def normalize_dialog_mcp_host(host: str) -> str:
@@ -220,6 +224,7 @@ class WebhookDispatcher:
         self._peer_typing_state: dict[int, _PeerTypingEmitState] = {}
         self._last_takeover_sent_mono: dict[int, float] = {}
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._daemon_activity_locks: dict[int, asyncio.Lock] = {}
         self._started = False
         self._closing = False
         self._callbacks_registered = False
@@ -270,6 +275,8 @@ class WebhookDispatcher:
             self.adapter.on_peer_message_edited(self.on_peer_message_edited)
             self.adapter.on_peer_typing(self.on_peer_typing)
             self.adapter.on_human_takeover(self.on_human_takeover)
+            if self.humanizer is not None:
+                self.humanizer.on_daemon_activity(self.on_daemon_activity)
             self._callbacks_registered = True
         self._started = True
 
@@ -288,6 +295,7 @@ class WebhookDispatcher:
         self._delivery_tasks.clear()
         self._peer_typing_state.clear()
         self._last_takeover_sent_mono.clear()
+        self._daemon_activity_locks.clear()
 
         if self._owns_http_client and self._http_client is not None:
             client = self._http_client
@@ -544,11 +552,125 @@ class WebhookDispatcher:
             raw_body = payload.model_dump_json().encode("utf-8")
             self._spawn_delivery_task(chat_id, "human_takeover", raw_body)
 
+    def on_daemon_activity(self, payload: DaemonActivityWebhookPayload) -> None:
+        """Humanizer callback scheduling a non-blocking V2-signed daemon_activity webhook."""
+        self.schedule_daemon_activity(payload.chat_id, payload=payload)
+
+    def schedule_daemon_activity(
+        self,
+        chat_id: int,
+        *,
+        daemon_in_chat: bool | object = _UNSET,
+        daemon_typing: bool | object = _UNSET,
+        motor_phase: MotorPhase | object = _UNSET,
+        viewport_hold_remaining_sec: float | None | object = _UNSET,
+        last_daemon_in_chat_at: int | None | object = _UNSET,
+        active_outbound_job: OutboundJobRecord | None | object = _UNSET,
+        latest_msg_id: int | None = None,
+        timestamp: int | None = None,
+        payload: DaemonActivityWebhookPayload | None = None,
+    ) -> bool:
+        """Validate visibility fuses and schedule a non-blocking V2-signed daemon_activity webhook (Cadence Protocol v1.5 §3.4)."""
+        if self._closing or not self.is_enabled:
+            return False
+        target_chat_id = payload.chat_id if payload is not None else chat_id
+        if not self._is_valid_peer_chat_id(target_chat_id):
+            return False
+
+        owner_user_id = self._resolve_owner_user_id()
+        # Cadence Protocol v1.5 §3: Suppress daemon_activity only for denylisted chats or chats outside
+        # ALLOWED_CHAT_IDS; never suppress on human_active_in_chat_recently.
+        if not is_chat_visible(
+            target_chat_id,
+            owner_user_id=owner_user_id,
+            denylisted_chat_ids=self.settings.denylisted_chat_ids,
+            allowed_chat_ids=self.settings.allowed_chat_ids,
+        ):
+            return False
+
+        if payload is None:
+            telemetry = (
+                self.humanizer.get_daemon_chat_telemetry(target_chat_id)
+                if self.humanizer is not None
+                else None
+            )
+            resolved_in_chat = (
+                telemetry.daemon_in_chat if telemetry is not None else False
+            ) if daemon_in_chat is _UNSET else daemon_in_chat
+            resolved_typing = (
+                telemetry.daemon_typing if telemetry is not None else False
+            ) if daemon_typing is _UNSET else daemon_typing
+            resolved_phase = (
+                telemetry.motor_phase if telemetry is not None else "idle"
+            ) if motor_phase is _UNSET else motor_phase
+            resolved_hold = (
+                telemetry.viewport_hold_remaining_sec if telemetry is not None else None
+            ) if viewport_hold_remaining_sec is _UNSET else viewport_hold_remaining_sec
+            resolved_last_in_chat = (
+                telemetry.last_daemon_in_chat_at if telemetry is not None else None
+            ) if last_daemon_in_chat_at is _UNSET else last_daemon_in_chat_at
+            resolved_job = (
+                telemetry.active_outbound_job if telemetry is not None else None
+            ) if active_outbound_job is _UNSET else active_outbound_job
+            resolved_ts = int(self._wall_time()) if timestamp is None else timestamp
+            payload = DaemonActivityWebhookPayload(
+                event="daemon_activity",
+                chat_id=target_chat_id,
+                daemon_in_chat=resolved_in_chat,  # type: ignore[arg-type]
+                daemon_typing=resolved_typing,  # type: ignore[arg-type]
+                motor_phase=resolved_phase,  # type: ignore[arg-type]
+                viewport_hold_remaining_sec=resolved_hold,  # type: ignore[arg-type]
+                last_daemon_in_chat_at=resolved_last_in_chat,  # type: ignore[arg-type]
+                active_outbound_job=resolved_job,  # type: ignore[arg-type]
+                latest_msg_id=latest_msg_id,
+                timestamp=resolved_ts,
+            )
+
+        raw_body = payload.model_dump_json().encode("utf-8")
+        lock = self._daemon_activity_locks.setdefault(target_chat_id, asyncio.Lock())
+        self._spawn_delivery_task(
+            target_chat_id,
+            "daemon_activity",
+            raw_body,
+            chat_lock=lock,
+        )
+        return True
+
+    async def emit_daemon_activity(
+        self,
+        chat_id: int,
+        *,
+        daemon_in_chat: bool | object = _UNSET,
+        daemon_typing: bool | object = _UNSET,
+        motor_phase: MotorPhase | object = _UNSET,
+        viewport_hold_remaining_sec: float | None | object = _UNSET,
+        last_daemon_in_chat_at: int | None | object = _UNSET,
+        active_outbound_job: OutboundJobRecord | None | object = _UNSET,
+        latest_msg_id: int | None = None,
+        timestamp: int | None = None,
+        payload: DaemonActivityWebhookPayload | None = None,
+    ) -> bool:
+        """Schedule a non-blocking V2-signed daemon_activity webhook (async alias for callers)."""
+        return self.schedule_daemon_activity(
+            chat_id,
+            daemon_in_chat=daemon_in_chat,
+            daemon_typing=daemon_typing,
+            motor_phase=motor_phase,
+            viewport_hold_remaining_sec=viewport_hold_remaining_sec,
+            last_daemon_in_chat_at=last_daemon_in_chat_at,
+            active_outbound_job=active_outbound_job,
+            latest_msg_id=latest_msg_id,
+            timestamp=timestamp,
+            payload=payload,
+        )
+
     def _spawn_delivery_task(
         self,
         chat_id: int,
         event_name: str,
         raw_body: bytes,
+        *,
+        chat_lock: asyncio.Lock | None = None,
     ) -> None:
         if self._closing:
             return
@@ -561,7 +683,13 @@ class WebhookDispatcher:
 
         async def _deliver() -> None:
             try:
-                await self._post_with_retries(chat_id, raw_body, signature, webhook_secret)
+                if chat_lock is not None:
+                    async with chat_lock:
+                        if self._closing:
+                            return
+                        await self._post_with_retries(chat_id, raw_body, signature, webhook_secret)
+                else:
+                    await self._post_with_retries(chat_id, raw_body, signature, webhook_secret)
             except asyncio.CancelledError:
                 raise
             except Exception:

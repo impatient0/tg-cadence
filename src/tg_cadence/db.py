@@ -1234,6 +1234,7 @@ class SqliteStore:
         timestamp: int,
         *,
         is_human_message: bool = False,
+        update_takeover_cooldown: bool = True,
         now: int | None = None,
     ) -> ContactRecord | None:
         """Persist per-chat manual owner activity timestamp and optional human message timestamp (ADR 0006 §1)."""
@@ -1242,17 +1243,22 @@ class SqliteStore:
         activity_ts = _validate_int(timestamp, "timestamp")
         if not isinstance(is_human_message, bool):
             raise ValueError("is_human_message must be a boolean")
+        if not isinstance(update_takeover_cooldown, bool):
+            raise ValueError("update_takeover_cooldown must be a boolean")
         ts = _resolve_now(now)
 
         async with self._write_lock:
             existing = await self._fetch_contact_row(conn, target_chat_id)
             if existing is None:
                 return None
-            new_activity_ts = (
-                activity_ts
-                if existing.last_human_activity_at is None
-                else max(existing.last_human_activity_at, activity_ts)
-            )
+            if update_takeover_cooldown:
+                new_activity_ts: int | None = (
+                    activity_ts
+                    if existing.last_human_activity_at is None
+                    else max(existing.last_human_activity_at, activity_ts)
+                )
+            else:
+                new_activity_ts = existing.last_human_activity_at
             # ADR 0006 §1: Update last_human_message_at strictly for manual outgoing messages, never read receipts.
             if is_human_message:
                 new_human_message_ts: int | None = (
