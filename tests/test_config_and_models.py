@@ -15,6 +15,7 @@ from tg_cadence.models import (
     AbortedDraftSummary,
     CancelOutboundJobsResponse,
     ContactRecord,
+    DaemonActivityWebhookPayload,
     HumanTakeoverWebhookPayload,
     InboxDialogSummary,
     MediaMetadata,
@@ -25,6 +26,7 @@ from tg_cadence.models import (
     PeerMessageWebhookPayload,
     PeerTypingWebhookPayload,
     ReadChatResponse,
+    SendHumanMessageResponse,
     StyleProfile,
     StyleSampleTurn,
     TokenClaims,
@@ -785,3 +787,122 @@ def test_adr0006_models_last_human_message_at_and_cancel_response() -> None:
         last_human_message_at=1_700_000_123,
     )
     assert read_resp.last_human_message_at == 1_700_000_123
+    assert read_resp.daemon_typing is False
+    assert read_resp.motor_phase == "idle"
+    assert read_resp.viewport_hold_remaining_sec is None
+
+
+def test_v15_motor_telemetry_and_daemon_activity_webhook_models() -> None:
+    phases = (
+        "idle",
+        "reading_pause",
+        "pre_typing_delay",
+        "typing",
+        "inter_bubble_pause",
+        "yielding_to_peer_typing",
+        "viewport_hold",
+        "offline_teardown",
+    )
+    for phase in phases:
+        resp = ReadChatResponse(
+            chat_id=101,
+            display_name="Alice",
+            daemon_in_chat=(phase == "viewport_hold"),
+            daemon_typing=(phase == "typing"),
+            motor_phase=phase,  # type: ignore[arg-type]
+            viewport_hold_remaining_sec=4.5 if phase == "viewport_hold" else None,
+        )
+        assert resp.motor_phase == phase
+
+    with pytest.raises(ValidationError):
+        ReadChatResponse(chat_id=101, display_name="Alice", motor_phase="unknown")  # type: ignore[arg-type]
+    for bad_hold in (-0.1, True, False, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationError):
+            ReadChatResponse(
+                chat_id=101,
+                display_name="Alice",
+                viewport_hold_remaining_sec=bad_hold,  # type: ignore[arg-type]
+            )
+
+    job = OutboundJobRecord(
+        job_id="job-1",
+        chat_id=101,
+        job_type="send_message",
+        bubbles=["hello"],
+        status="in_progress",
+        sent_msg_ids=[],
+        created_at=1_795_975_910,
+        updated_at=1_795_975_912,
+    )
+    payload = DaemonActivityWebhookPayload(
+        chat_id=101,
+        daemon_in_chat=True,
+        daemon_typing=True,
+        motor_phase="typing",
+        viewport_hold_remaining_sec=None,
+        last_daemon_in_chat_at=1_795_975_900,
+        active_outbound_job=job,
+        latest_msg_id=403,
+        timestamp=1_795_975_912,
+    )
+    dumped = payload.model_dump(mode="json")
+    assert dumped["event"] == "daemon_activity"
+    assert dumped["chat_id"] == 101
+    assert dumped["daemon_in_chat"] is True
+    assert dumped["daemon_typing"] is True
+    assert dumped["motor_phase"] == "typing"
+    assert dumped["viewport_hold_remaining_sec"] is None
+    assert dumped["last_daemon_in_chat_at"] == 1_795_975_900
+    assert dumped["active_outbound_job"]["job_id"] == "job-1"
+    assert dumped["latest_msg_id"] == 403
+    assert dumped["timestamp"] == 1_795_975_912
+
+    for bad_chat in (0, -1, True, False):
+        with pytest.raises(ValidationError):
+            DaemonActivityWebhookPayload(chat_id=bad_chat, timestamp=1)  # type: ignore[arg-type]
+    for bad_msg_id in (0, -5, True, False):
+        with pytest.raises(ValidationError):
+            DaemonActivityWebhookPayload(chat_id=101, latest_msg_id=bad_msg_id, timestamp=1)  # type: ignore[arg-type]
+    for bad_hold in (-1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            DaemonActivityWebhookPayload(
+                chat_id=101,
+                viewport_hold_remaining_sec=bad_hold,  # type: ignore[arg-type]
+                timestamp=1,
+            )
+
+
+def test_v15_send_human_message_response_model() -> None:
+    resp = SendHumanMessageResponse(
+        chat_id=1001,
+        msg_id=405,
+        timestamp=1_795_975_950,
+        cancelled_jobs=1,
+    )
+    assert resp.model_dump(mode="json") == {
+        "status": "sent",
+        "chat_id": 1001,
+        "msg_id": 405,
+        "timestamp": 1_795_975_950,
+        "origin": "human",
+        "cancelled_jobs": 1,
+    }
+    for bad_chat in (0, -1, True):
+        with pytest.raises(ValidationError):
+            SendHumanMessageResponse(
+                chat_id=bad_chat, msg_id=1, timestamp=1, cancelled_jobs=0  # type: ignore[arg-type]
+            )
+    for bad_msg in (0, -1, True):
+        with pytest.raises(ValidationError):
+            SendHumanMessageResponse(
+                chat_id=1001, msg_id=bad_msg, timestamp=1, cancelled_jobs=0  # type: ignore[arg-type]
+            )
+    for bad_cancelled in (-1, True):
+        with pytest.raises(ValidationError):
+            SendHumanMessageResponse(
+                chat_id=1001, msg_id=1, timestamp=1, cancelled_jobs=bad_cancelled  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValidationError):
+        SendHumanMessageResponse(
+            chat_id=1001, msg_id=1, timestamp=1, origin="daemon", cancelled_jobs=0  # type: ignore[arg-type]
+        )

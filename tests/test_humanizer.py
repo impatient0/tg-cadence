@@ -3063,3 +3063,178 @@ async def test_stale_queued_abort_loop_leaves_no_orphaned_queued_jobs_on_takeove
         await humanizer.close()
         await adapter.close()
         await store.close()
+
+
+async def test_v15_live_motor_telemetry_all_phases_and_daemon_activity_callbacks() -> None:
+    from tg_cadence.models import DaemonActivityWebhookPayload
+
+    clock, client, store, adapter, humanizer = await _build_stack(default_typing_patience=1.0)
+    events: list[DaemonActivityWebhookPayload] = []
+    humanizer.on_daemon_activity(lambda p: events.append(p))
+    try:
+        await _seed_contact(
+            store,
+            clock,
+            PEER_ID,
+            read_inbox_max_id=0,
+            unread_texts=[(10, "x" * 120)],
+        )
+        await humanizer.start()
+
+        # Unknown chat_id telemetry does not allocate internal worker state.
+        t_unknown = humanizer.get_daemon_chat_telemetry(999_888)
+        assert t_unknown.daemon_in_chat is False
+        assert t_unknown.daemon_typing is False
+        assert t_unknown.motor_phase == "idle"
+        assert t_unknown.viewport_hold_remaining_sec is None
+        assert 999_888 not in humanizer._chats
+
+        # Part A: mark_as_read(start_typing=True, typing_delay_sec=1.0, hold_in_chat_sec=6.0)
+        # -> pre_typing_delay -> typing -> leave_chat trim (viewport_hold) -> peer typing extend -> close -> offline_teardown -> idle
+        r_mark = await humanizer.enqueue_mark_as_read(
+            PEER_ID,
+            10,
+            hold_in_chat_sec=6.0,
+            offline_delay_sec=3.0,
+            start_typing=True,
+            typing_delay_sec=1.0,
+        )
+        await clock.advance_until(lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "pre_typing_delay")
+        t_pre = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_pre.daemon_in_chat is True
+        assert t_pre.daemon_typing is False
+        assert t_pre.motor_phase == "pre_typing_delay"
+        assert t_pre.viewport_hold_remaining_sec is not None
+        assert t_pre.viewport_hold_remaining_sec > 5.0
+
+        await clock.advance(1.1)
+        t_pre_typing = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_pre_typing.daemon_in_chat is True
+        assert t_pre_typing.daemon_typing is True
+        assert t_pre_typing.motor_phase == "typing"
+        assert t_pre_typing.viewport_hold_remaining_sec is not None
+
+        # Trim active hold via leave_chat(after_sec=2.0) -> cancels pre-send typing, enters viewport_hold.
+        await humanizer.leave_chat(PEER_ID, after_sec=2.0, offline_delay_sec=3.0)
+        t_hold = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_hold.daemon_in_chat is True
+        assert t_hold.daemon_typing is False
+        assert t_hold.motor_phase == "viewport_hold"
+        assert t_hold.viewport_hold_remaining_sec is not None
+        assert 1.5 <= t_hold.viewport_hold_remaining_sec <= 2.1
+
+        # Advance 1.0s -> remaining decreases; set peer typing so hold extends when 2.0s expires.
+        await clock.advance(1.0)
+        t_hold_mid = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_hold_mid.viewport_hold_remaining_sec is not None
+        assert 0.8 <= t_hold_mid.viewport_hold_remaining_sec <= 1.1
+
+        adapter.ephemeral.mark_typing(PEER_ID)
+        await clock.advance(1.2)
+        t_extended = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_extended.daemon_in_chat is True
+        assert t_extended.motor_phase == "viewport_hold"
+        assert t_extended.viewport_hold_remaining_sec is not None
+
+        # Clear peer typing and let hold expire -> offline_teardown -> idle.
+        adapter.ephemeral.clear_typing(PEER_ID)
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "offline_teardown"
+        )
+        t_teardown = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_teardown.daemon_in_chat is False
+        assert t_teardown.daemon_typing is False
+        assert t_teardown.viewport_hold_remaining_sec is None
+        assert t_teardown.motor_phase == "offline_teardown"
+
+        await clock.advance(3.5)
+        t_idle = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_idle.motor_phase == "idle"
+        assert t_idle.daemon_in_chat is False
+        assert t_idle.daemon_typing is False
+
+        # Part B: Multi-bubble send_message with unread_chars > 0 and peer typing
+        # -> reading_pause -> yielding_to_peer_typing -> typing -> latest_msg_id -> inter_bubble_pause -> typing -> latest_msg_id -> idle
+        await _seed_contact(
+            store,
+            clock,
+            PEER_ID,
+            read_inbox_max_id=10,
+            unread_texts=[(11, "y" * 160)],
+        )
+        events.clear()
+        r_send = await humanizer.enqueue_send_message(
+            PEER_ID,
+            ["first bubble reply", "second bubble reply"],
+            mark_read=True,
+            patience=1.0,
+            hold_in_chat_sec=0.0,
+            offline_delay_sec=2.0,
+        )
+        assert any(
+            e.active_outbound_job is not None
+            and e.active_outbound_job.job_id == r_send.job_id
+            and e.active_outbound_job.status == "queued"
+            for e in events
+        )
+
+        # Wait until reading_pause starts, then trigger peer typing so yield runs after reading_pause.
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "reading_pause"
+        )
+        t_read = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_read.daemon_in_chat is True
+        assert t_read.daemon_typing is False
+        assert t_read.viewport_hold_remaining_sec is None
+
+        while humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "reading_pause":
+            adapter.ephemeral.mark_typing(PEER_ID)
+            await clock.advance(1.0)
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "yielding_to_peer_typing"
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).daemon_typing is False
+
+        # Stop peer typing -> typing starts for bubble 0.
+        adapter.ephemeral.clear_typing(PEER_ID)
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "typing"
+        )
+        t_typing = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_typing.daemon_typing is True
+        assert t_typing.daemon_in_chat is True
+        assert t_typing.viewport_hold_remaining_sec is None
+
+        # Advance until inter_bubble_pause between bubble 0 and bubble 1.
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "inter_bubble_pause"
+        )
+        t_inter = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_inter.daemon_typing is False
+        assert len(client.sent_messages) == 1
+
+        # Finish second bubble and offline teardown.
+        await clock.advance_until(lambda: len(client.sent_messages) == 2)
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "offline_teardown"
+        )
+        await clock.advance(2.5)
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "idle"
+
+        phases_seen = {e.motor_phase for e in events}
+        assert {
+            "idle",
+            "reading_pause",
+            "yielding_to_peer_typing",
+            "typing",
+            "inter_bubble_pause",
+            "offline_teardown",
+        }.issubset(phases_seen)
+        msg_id_events = [e for e in events if e.latest_msg_id is not None]
+        assert len(msg_id_events) == 2
+        assert all(e.daemon_typing is False for e in msg_id_events)
+        assert events[-1].active_outbound_job is None
+        assert events[-1].motor_phase == "idle"
+        assert r_mark.job_id != r_send.job_id
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()

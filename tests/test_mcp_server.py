@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import heapq
+import json
 import random
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ from tg_cadence.models import (
     OutboundJobRecord,
 )
 from tg_cadence.tg_client import TelegramAdapter
+from tg_cadence.webhook import WebhookDispatcher
 
 MCP_SECRET = "m" * 32
 ALT_SECRET = "x" * 32
@@ -538,6 +540,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                         "leave_chat",
                         "cancel_outbound_jobs",
                         "mint_dialog_token",
+                        "send_human_message",
                     }
                     assert "pause_autonomy" not in by_name
                     assert "update_contact" not in by_name
@@ -565,6 +568,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                         "leave_chat",
                         "cancel_outbound_jobs",
                         "mint_dialog_token",
+                        "send_human_message",
                     ):
                         assert by_name[rw_name].annotations is not None
                         assert by_name[rw_name].annotations.read_only_hint is False
@@ -581,6 +585,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                         "leave_chat",
                         "cancel_outbound_jobs",
                         "mint_dialog_token",
+                        "send_human_message",
                     ):
                         assert "chat_id" in by_name[chat_scoped_name].input_schema["properties"]
 
@@ -607,6 +612,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                     "cancel_outbound_jobs",
                     "update_contact",
                     "mint_dialog_token",
+                    "send_human_message",
                 ):
                     assert forbidden_ro not in by_name_ro
                 for tool in listed_ro.tools:
@@ -635,6 +641,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                 assert "update_contact" not in by_name_dlg
                 assert "pause_autonomy" not in by_name_dlg
                 assert "mint_dialog_token" not in by_name_dlg
+                assert "send_human_message" not in by_name_dlg
                 for ro_dlg_name in (
                     "read_chat",
                     "search_chat_history",
@@ -2909,6 +2916,191 @@ async def test_mcp_read_chat_exposes_daemon_chat_focus_on_multi_and_dialog(
                         assert r3.structured_content["last_daemon_in_chat_at"] == expected_exit_ts
 
 
+async def test_mcp_v15_read_chat_exposes_live_motor_telemetry_on_ro_and_dialog(
+    tmp_path: Path,
+) -> None:
+    clock = VirtualClock(start_mono=8000.0, start_wall=1_700_070_000.0)
+    rng = DeterministicRandom(random_value=0.0)
+    settings = _make_settings(tmp_path)
+    alice = _make_user(101, first_name="Alice", username="alice_telemetry")
+    fake_client = FakeTelethonClient(
+        me=_make_user(OWNER_ID, first_name="Owner", is_self=True),
+        entities={101: alice},
+    )
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(
+            101,
+            display_name="Alice",
+            read_inbox_max_id=0,
+            now=int(clock.wall_time()),
+        )
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=1,
+                sender_id=101,
+                is_outgoing=False,
+                origin="peer",
+                text="x" * 120,
+                timestamp=int(clock.wall_time()),
+                ingested_at=int(clock.wall_time()),
+            )
+        )
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            async with Humanizer(
+                settings,
+                store,
+                adapter,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+                rng=rng,
+            ) as humanizer:
+                app = create_asgi_app(settings, store, adapter=adapter, humanizer=humanizer)
+                wild_ro = mint_token(MCP_SECRET, "*", "ro")
+                dlg_101_rw = mint_dialog_token(MCP_SECRET, 101, mode="rw")
+
+                async with app.router.lifespan_context(app):
+                    async with (
+                        _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro,
+                        _open_mcp_session(app, "/mcp/dialog", dlg_101_rw) as sess_dlg,
+                    ):
+                        # 1. Idle defaults on both /mcp/ro and /mcp/dialog
+                        r_idle_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_idle_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_idle_ro, r_idle_dlg):
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "idle"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        # 2. mark_as_read(start_typing=True, typing_delay_sec=1.0, hold_in_chat_sec=10.0)
+                        mark_res = await sess_dlg.call_tool(
+                            "mark_as_read",
+                            {
+                                "up_to_msg_id": 1,
+                                "hold_in_chat_sec": 10.0,
+                                "offline_delay_sec": 2.0,
+                                "start_typing": True,
+                                "typing_delay_sec": 1.0,
+                            },
+                        )
+                        assert not mark_res.is_error
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "pre_typing_delay"
+                        )
+                        r_pre_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_pre_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_pre_ro, r_pre_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "pre_typing_delay"
+                            assert res.structured_content["viewport_hold_remaining_sec"] > 8.0
+
+                        await clock.advance(1.1)
+                        r_pt_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_pt_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_pt_ro, r_pt_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is True
+                            assert res.structured_content["motor_phase"] == "typing"
+                            assert res.structured_content["viewport_hold_remaining_sec"] > 7.0
+
+                        # 3. send_message with hold_in_chat_sec=5.0 -> typing -> viewport_hold -> offline_teardown -> idle
+                        send_res = await sess_dlg.call_tool(
+                            "send_message",
+                            {
+                                "text": "Here is a longer reply so typing runs cleanly",
+                                "mark_read": True,
+                                "hold_in_chat_sec": 5.0,
+                                "offline_delay_sec": 2.0,
+                            },
+                        )
+                        assert not send_res.is_error
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "typing"
+                        )
+                        r_type_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_type_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_type_ro, r_type_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is True
+                            assert res.structured_content["motor_phase"] == "typing"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "viewport_hold"
+                        )
+                        r_hold_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_hold_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_hold_ro, r_hold_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "viewport_hold"
+                            assert 4.0 <= res.structured_content["viewport_hold_remaining_sec"] <= 5.0
+
+                        await clock.advance(5.2)
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "offline_teardown"
+                        )
+                        r_td_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_td_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_td_ro, r_td_dlg):
+                            assert res.structured_content["daemon_in_chat"] is False
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "offline_teardown"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        await clock.advance(2.5)
+                        r_end_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_end_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_end_ro, r_end_dlg):
+                            assert res.structured_content["motor_phase"] == "idle"
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        # 4. send_message with unread_chars > 0 exposes reading_pause on read_chat
+                        await store.upsert_message(
+                            MessageRecord(
+                                chat_id=101,
+                                msg_id=2,
+                                sender_id=101,
+                                is_outgoing=False,
+                                origin="peer",
+                                text="y" * 160,
+                                timestamp=int(clock.wall_time()),
+                                ingested_at=int(clock.wall_time()),
+                            )
+                        )
+                        send2_res = await sess_dlg.call_tool(
+                            "send_message",
+                            {
+                                "text": "reading pause check",
+                                "mark_read": True,
+                                "hold_in_chat_sec": 0.0,
+                                "offline_delay_sec": 1.0,
+                            },
+                        )
+                        assert not send2_res.is_error
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "reading_pause"
+                        )
+                        r_rp_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_rp_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_rp_ro, r_rp_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "reading_pause"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+
 async def test_style_sample_turns_settings_and_mcp_get_style_profile_max_samples(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3673,3 +3865,451 @@ async def test_mcp_ro_get_pacing_history_end_to_end(tmp_path: Path) -> None:
                 assert [c["chat_id"] for c in scoped_res.structured_content["chats"]] == [101]
 
     # 4. Zero MTProto calls / zero backfill / zero read receipts (enforced by _SpyNoIoAdapter)
+
+
+@pytest.mark.asyncio
+async def test_v15_send_human_message_surface_isolation_fuses_and_validation(tmp_path: Path) -> None:
+    """Verify send_human_message isolation, token mode checks, safety fuses, and arg validation."""
+    clock = VirtualClock(start_mono=3000.0, start_wall=1_795_975_000.0)
+    rng = DeterministicRandom(random_value=0.0)
+    DENIED_IN_ALLOW = 501501
+
+    alice = _make_user(101, first_name="Alice", username="alice_v15")
+    bob = _make_user(202, first_name="Bob", username="bob_v15")
+    denied_user = _make_user(DENIED_IN_ALLOW, first_name="Denied")
+    fake_client = FakeTelethonClient(
+        entities={101: alice, 202: bob, DENIED_IN_ALLOW: denied_user},
+    )
+
+    ro_settings = _make_settings(
+        tmp_path,
+        denylisted_chat_ids=[DENIED_IN_ALLOW],
+        allowed_chat_ids=[101, DENIED_IN_ALLOW],
+        read_only_mode=True,
+    )
+    async with SqliteStore(ro_settings.db_path, owner_user_id=OWNER_ID) as seed_store:
+        await seed_store.upsert_contact(101, display_name="Alice", now=int(clock.wall_time()))
+        await seed_store.upsert_contact(DENIED_IN_ALLOW, display_name="Denied", now=int(clock.wall_time()))
+
+    async with SqliteStore.from_settings(ro_settings) as store:
+        adapter = TelegramAdapter(
+            ro_settings,
+            store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        )
+        await adapter.connect()
+        humanizer = Humanizer(
+            ro_settings,
+            store,
+            adapter,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+            rng=rng,
+        )
+        await humanizer.start()
+        try:
+            app = create_asgi_app(ro_settings, store, adapter=adapter, humanizer=humanizer)
+            wild_control = mint_token(MCP_SECRET, "*", "control")
+            wild_rw = mint_token(MCP_SECRET, "*", "rw")
+            wild_ro = mint_token(MCP_SECRET, "*", "ro")
+            dlg_101_rw = mint_token(MCP_SECRET, [101], "rw")
+            dlg_101_control = mint_token(MCP_SECRET, [101], "control")
+
+            async with app.router.lifespan_context(app):
+                # 1. Surface isolation: exposed ONLY on /mcp, NEVER on /mcp/ro or /mcp/dialog.
+                async with _open_mcp_session(app, "/mcp", wild_control) as sess_ctrl:
+                    ctrl_tools = {t.name for t in (await sess_ctrl.list_tools()).tools}
+                    assert "send_human_message" in ctrl_tools
+                async with _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro:
+                    ro_tools = {t.name for t in (await sess_ro.list_tools()).tools}
+                    assert "send_human_message" not in ro_tools
+                async with _open_mcp_session(app, "/mcp/dialog", dlg_101_rw) as sess_dlg:
+                    dlg_tools = {t.name for t in (await sess_dlg.list_tools()).tools}
+                    assert "send_human_message" not in dlg_tools
+                async with _open_mcp_session(app, "/mcp/dialog", dlg_101_control) as sess_dlg_ctrl:
+                    dlg_ctrl_tools = {t.name for t in (await sess_dlg_ctrl.list_tools()).tools}
+                    assert "send_human_message" not in dlg_ctrl_tools
+
+                # 2. Mode enforcement on /mcp: reject 'ro' and 'rw' tokens.
+                for non_ctrl_tok in (wild_ro, wild_rw):
+                    async with _open_mcp_session(app, "/mcp", non_ctrl_tok) as sess_non_ctrl:
+                        err = await sess_non_ctrl.call_tool(
+                            "send_human_message", {"chat_id": 101, "text": "nope"}
+                        )
+                        assert err.is_error
+                        assert "control" in err.content[0].text
+
+                # 3. Safety fuses & invalid arguments on /mcp.
+                async with _open_mcp_session(app, "/mcp", wild_control) as sess_ctrl:
+                    for args, prefix in (
+                        ({"chat_id": 0, "text": "x"}, "[denylisted_chat]"),
+                        ({"chat_id": -5, "text": "x"}, "[denylisted_chat]"),
+                        ({"chat_id": 777000, "text": "x"}, "[denylisted_chat]"),
+                        ({"chat_id": 42777, "text": "x"}, "[denylisted_chat]"),
+                        ({"chat_id": OWNER_ID, "text": "x"}, "[denylisted_chat]"),
+                        ({"chat_id": DENIED_IN_ALLOW, "text": "x"}, "[denylisted_chat]"),
+                        ({"chat_id": 202, "text": "x"}, "[chat_not_allowed]"),
+                        ({"chat_id": 101, "text": "x"}, "[read_only_mode]"),
+                    ):
+                        err = await sess_ctrl.call_tool("send_human_message", args)
+                        assert err.is_error, f"Expected error for {args}"
+                        assert prefix in err.content[0].text
+
+                    for bad_args in (
+                        {"chat_id": 101, "text": ""},
+                        {"chat_id": 101, "text": "   \n "},
+                        {"chat_id": 101, "text": "hi", "reply_to_msg_id": 0},
+                        {"chat_id": 101, "text": "hi", "reply_to_msg_id": -3},
+                        {"chat_id": 101, "text": "hi", "reply_to_msg_id": True},
+                        {"chat_id": True, "text": "hi"},
+                    ):
+                        err_arg = await sess_ctrl.call_tool("send_human_message", bad_args)
+                        assert err_arg.is_error, f"Expected validation error for {bad_args}"
+                    assert fake_client.send_message_calls == []
+        finally:
+            await humanizer.close()
+            await adapter.close()
+
+    # 4. Missing contact fails closed with [contact_not_found] when READ_ONLY_MODE=False.
+    rw_settings = _make_settings(tmp_path / "rw", read_only_mode=False)
+    async with SqliteStore.from_settings(rw_settings) as rw_store:
+        rw_adapter = TelegramAdapter(
+            rw_settings,
+            rw_store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        )
+        await rw_adapter.connect()
+        try:
+            app_rw = create_asgi_app(rw_settings, rw_store, adapter=rw_adapter)
+            wild_control = mint_token(MCP_SECRET, "*", "control")
+            async with app_rw.router.lifespan_context(app_rw):
+                async with _open_mcp_session(app_rw, "/mcp", wild_control) as sess_ctrl:
+                    err_missing = await sess_ctrl.call_tool(
+                        "send_human_message", {"chat_id": 101, "text": "hi"}
+                    )
+                    assert err_missing.is_error
+                    assert "[contact_not_found]" in err_missing.content[0].text
+                    assert fake_client.send_message_calls == []
+        finally:
+            await rw_adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_v15_send_human_message_preempts_jobs_echo_suppression_and_webhooks(
+    tmp_path: Path,
+) -> None:
+    """Verify send_human_message end-to-end execution: preemption, takeover bypass, echo suppression, and webhooks."""
+    clock = VirtualClock(start_mono=4000.0, start_wall=1_700_005_000.0)
+    rng = DeterministicRandom(random_value=0.0)
+    webhook_secret = "whsec-v15-send-human-message-secret"
+    webhook_url = "https://envoy.example.com/webhooks/tg-cadence"
+
+    captured_webhooks: list[dict[str, Any]] = []
+    fail_webhooks = False
+
+    async def _mock_wh_handler(request: httpx.Request) -> httpx.Response:
+        parsed = json.loads(request.content.decode("utf-8"))
+        captured_webhooks.append(parsed)
+        if fail_webhooks:
+            return httpx.Response(503, json={"error": "unavailable"})
+        return httpx.Response(202, json={"status": "accepted"})
+
+    wh_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_wh_handler))
+
+    alice = _make_user(101, first_name="Alice", username="alice_v15")
+    bob = _make_user(102, first_name="Bob", username="bob_v15")
+    fake_client = FakeTelethonClient(entities={101: alice, 102: bob})
+    fake_client.next_msg_id = 404  # First sent msg_id will be 405
+
+    settings = _make_settings(
+        tmp_path,
+        webhook_url=webhook_url,
+        webhook_secret=webhook_secret,
+        default_typing_patience=0.0,
+    )
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", read_inbox_max_id=10, now=int(clock.wall_time()))
+        await store.upsert_contact(102, display_name="Bob", read_inbox_max_id=0, now=int(clock.wall_time()))
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=15,
+                sender_id=101,
+                is_outgoing=False,
+                origin="peer",
+                text="hey are you free?",
+                timestamp=int(clock.wall_time()) - 20,
+                ingested_at=int(clock.wall_time()) - 20,
+            )
+        )
+        # Seed pre-existing human takeover cooldown on 102 to verify send_human_message does NOT self-lockout.
+        takeover_seed_ts = int(clock.wall_time()) - 30
+        await store.record_human_activity(102, takeover_seed_ts, is_human_message=False, now=takeover_seed_ts)
+
+        adapter = TelegramAdapter(
+            settings,
+            store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        )
+        await adapter.connect()
+        humanizer = Humanizer(
+            settings,
+            store,
+            adapter,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+            rng=rng,
+        )
+        await humanizer.start()
+        dispatcher = WebhookDispatcher(
+            settings,
+            store,
+            adapter,
+            humanizer=humanizer,
+            http_client=wh_http,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+            max_retries=0,
+        )
+        await dispatcher.start()
+
+        try:
+            app = create_asgi_app(
+                settings,
+                store,
+                adapter=adapter,
+                humanizer=humanizer,
+                webhook_dispatcher=dispatcher,
+            )
+            wild_control = mint_token(MCP_SECRET, "*", "control")
+            dlg_101_rw = mint_token(MCP_SECRET, [101], "rw")
+
+            async with app.router.lifespan_context(app):
+                # 1. Queue 2 daemon jobs and open viewport hold on chat 101.
+                async with _open_mcp_session(app, "/mcp/dialog", dlg_101_rw) as sess_dlg:
+                    j1 = await sess_dlg.call_tool(
+                        "send_message", {"text": "daemon bubble 1", "hold_in_chat_sec": 30.0}
+                    )
+                    j2 = await sess_dlg.call_tool("send_message", {"text": "daemon bubble 2"})
+                    assert not j1.is_error and not j2.is_error
+                    await clock.advance(0.1)
+                    assert humanizer.get_daemon_chat_telemetry(101).daemon_in_chat is True
+
+                await dispatcher.wait_for_idle()
+                captured_webhooks.clear()
+
+                # 2. Control-surface send_human_message cancels both jobs, closes viewport, acks unread,
+                #    sends immediately with reply_to, mirrors origin='human', updates last_human_message_at,
+                #    suppresses takeover cooldown, and emits daemon_activity(latest_msg_id=405).
+                async with _open_mcp_session(app, "/mcp", wild_control) as sess_ctrl:
+                    res1 = await sess_ctrl.call_tool(
+                        "send_human_message",
+                        {
+                            "chat_id": 101,
+                            "text": "hey! just saw this, hopping on a call",
+                            "reply_to_msg_id": 15,
+                            "mark_read": True,
+                            "suppress_takeover_cooldown": True,
+                        },
+                    )
+                    assert not res1.is_error
+                    payload1 = res1.structured_content
+                    assert payload1["status"] == "sent"
+                    assert payload1["chat_id"] == 101
+                    assert payload1["msg_id"] == 405
+                    assert payload1["origin"] == "human"
+                    assert payload1["cancelled_jobs"] == 2
+                    sent_ts1 = payload1["timestamp"]
+
+                    # Verify MTProto calls and viewport closed immediately.
+                    assert fake_client.send_message_calls[-1] == {
+                        "chat_id": 101,
+                        "text": "hey! just saw this, hopping on a call",
+                        "reply_to": 15,
+                        "msg_id": 405,
+                    }
+                    assert ((), {"max_id": 15}) in [
+                        (args[1:], kw) for args, kw in fake_client.send_read_acknowledge_calls
+                    ] or ((101,), {"max_id": 15}) in fake_client.send_read_acknowledge_calls
+                    assert humanizer.get_daemon_chat_telemetry(101).daemon_in_chat is False
+
+                    # Verify SQLite mirror + contact state + read_chat response.
+                    rc1 = await sess_ctrl.call_tool("read_chat", {"chat_id": 101})
+                    assert not rc1.is_error
+                    rc1_data = rc1.structured_content
+                    assert rc1_data["human_active_in_chat_recently"] is False
+                    assert rc1_data["last_human_message_at"] == sent_ts1
+                    assert rc1_data["unread_count"] == 0
+                    mirrored = [m for m in rc1_data["messages"] if m["msg_id"] == 405][0]
+                    assert mirrored["origin"] == "human"
+                    assert mirrored["is_outgoing"] is True
+                    assert mirrored["reply_to_msg_id"] == 15
+                    assert mirrored["text"] == "hey! just saw this, hopping on a call"
+
+                    # 3. Simulate MTProto outgoing-message echo and read-receipt echo for msg_id=405;
+                    #    MUST NOT flip human_active_in_chat_recently or emit human_takeover!
+                    await adapter._on_new_message_event(
+                        SimpleNamespace(
+                            is_private=True,
+                            chat_id=101,
+                            message=_make_msg(
+                                101,
+                                405,
+                                out=True,
+                                text="hey! just saw this, hopping on a call",
+                                ts=sent_ts1,
+                            ),
+                        )
+                    )
+                    await adapter._on_read_history_inbox(
+                        types.UpdateReadHistoryInbox(
+                            peer=types.PeerUser(101),
+                            max_id=15,
+                            still_unread_count=0,
+                            pts=1,
+                            pts_count=1,
+                        )
+                    )
+                    await clock.flush()
+                    await dispatcher.wait_for_idle()
+
+                    assert adapter.human_active_in_chat_recently(101) is False
+                    rc_after_echo = await sess_ctrl.call_tool("read_chat", {"chat_id": 101})
+                    assert rc_after_echo.structured_content["human_active_in_chat_recently"] is False
+                    assert not any(ev["event"] == "human_takeover" for ev in captured_webhooks)
+                    daemon_events = [
+                        ev for ev in captured_webhooks if ev["event"] == "daemon_activity"
+                    ]
+                    assert any(ev.get("latest_msg_id") == 405 for ev in daemon_events)
+
+                    # 4. Succeeds when human_active_in_chat_recently == True (chat 102):
+                    #    4a. suppress_takeover_cooldown=True succeeds without advancing last_human_activity_at or emitting human_takeover.
+                    captured_webhooks.clear()
+                    res2_sup = await sess_ctrl.call_tool(
+                        "send_human_message",
+                        {
+                            "chat_id": 102,
+                            "text": "override while takeover active",
+                            "mark_read": False,
+                            "suppress_takeover_cooldown": True,
+                        },
+                    )
+                    assert not res2_sup.is_error
+                    assert res2_sup.structured_content["msg_id"] == 406
+                    await clock.flush()
+                    await dispatcher.wait_for_idle()
+                    c102_sup = await store.get_contact(102)
+                    assert c102_sup is not None
+                    assert c102_sup.last_human_activity_at == takeover_seed_ts
+                    assert c102_sup.last_human_message_at == res2_sup.structured_content["timestamp"]
+                    assert not any(ev["event"] == "human_takeover" for ev in captured_webhooks)
+
+                    #    4b. suppress_takeover_cooldown=False DOES apply cooldown & emit human_takeover.
+                    captured_webhooks.clear()
+                    await clock.advance(10.0)
+                    res2 = await sess_ctrl.call_tool(
+                        "send_human_message",
+                        {
+                            "chat_id": 102,
+                            "text": "follow-up with cooldown",
+                            "mark_read": False,
+                            "suppress_takeover_cooldown": False,
+                        },
+                    )
+                    assert not res2.is_error
+                    assert res2.structured_content["msg_id"] == 407
+                    assert res2.structured_content["cancelled_jobs"] == 0
+                    await clock.flush()
+                    await dispatcher.wait_for_idle()
+
+                    assert adapter.human_active_in_chat_recently(102) is True
+                    c102 = await store.get_contact(102)
+                    assert c102 is not None
+                    assert c102.last_human_activity_at == res2.structured_content["timestamp"]
+                    assert c102.last_human_message_at == res2.structured_content["timestamp"]
+                    assert [ev["event"] for ev in captured_webhooks if ev["event"] == "human_takeover"] == [
+                        "human_takeover"
+                    ]
+                    assert any(
+                        ev["event"] == "daemon_activity" and ev.get("latest_msg_id") == 407
+                        for ev in captured_webhooks
+                    )
+
+                    # 5. Best-effort webhook failure does not fail send_human_message.
+                    fail_webhooks = True
+                    captured_webhooks.clear()
+                    res3 = await sess_ctrl.call_tool(
+                        "send_human_message",
+                        {"chat_id": 101, "text": "still succeeds on 503 webhook"},
+                    )
+                    assert not res3.is_error
+                    assert res3.structured_content["msg_id"] == 408
+                    await dispatcher.wait_for_idle()
+        finally:
+            await dispatcher.close()
+            await humanizer.close()
+            await adapter.close()
+            await wh_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cli_run_serve_wires_webhook_dispatcher_to_asgi_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cli._run_serve passes webhook_dispatcher into mcp_server.create_asgi_app."""
+    session_file = tmp_path / "serve_wire.session"
+    session_file.write_bytes(b"session")
+    settings = _make_settings(
+        tmp_path,
+        session_path=session_file,
+        db_path=tmp_path / "serve_wire.db",
+        webhook_url="https://envoy.example.com/hooks",
+        webhook_secret="whsec-cli-wire-secret",
+    )
+    fake_client = FakeTelethonClient()
+    captured_create_kwargs: dict[str, Any] = {}
+
+    class SpyWebhook:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        async def start(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    orig_create = create_asgi_app
+
+    def spy_create(*args: Any, **kwargs: Any) -> Any:
+        captured_create_kwargs.update(kwargs)
+        return orig_create(*args, **kwargs)
+
+    class SpyServer:
+        def __init__(self, config: Any) -> None:
+            del config
+
+        async def serve(self) -> None:
+            return None
+
+    monkeypatch.setattr("tg_cadence.tg_client.TelegramClient", lambda *a, **kw: fake_client)
+    monkeypatch.setattr("tg_cadence.cli.WebhookDispatcher", SpyWebhook)
+    monkeypatch.setattr("tg_cadence.mcp_server.create_asgi_app", spy_create)
+    monkeypatch.setattr("tg_cadence.cli.uvicorn.Server", SpyServer)
+
+    await cli._run_serve(settings, host="127.0.0.1", port=8765)
+    assert isinstance(captured_create_kwargs.get("webhook_dispatcher"), SpyWebhook)

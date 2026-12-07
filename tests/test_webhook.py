@@ -1574,9 +1574,14 @@ async def test_webhook_peer_message_exposes_daemon_chat_focus(tmp_path: Path) ->
                         PEER_ID, _peer_msg(PEER_ID, 3, text="After exit", ts=int(clock.wall_time()))
                     )
                     await dispatcher.wait_for_idle()
-                    assert len(captured) == 2
-                    assert captured[1][2]["daemon_in_chat"] is False
-                    assert captured[1][2]["last_daemon_in_chat_at"] == exit_ts
+                    peer_events = [c for c in captured if c[2]["event"] == "peer_message"]
+                    activity_events = [c for c in captured if c[2]["event"] == "daemon_activity"]
+                    assert len(peer_events) == 2
+                    assert peer_events[1][2]["daemon_in_chat"] is False
+                    assert peer_events[1][2]["last_daemon_in_chat_at"] == exit_ts
+                    assert len(activity_events) >= 1
+                    assert activity_events[-1][2]["daemon_in_chat"] is False
+                    assert activity_events[-1][2]["last_daemon_in_chat_at"] == exit_ts
             finally:
                 await humanizer.close()
         finally:
@@ -1637,6 +1642,184 @@ async def test_adr0006_webhook_suppresses_denylisted_and_non_allowed_chats(tmp_p
                 await dispatcher.wait_for_idle()
                 assert len(captured) == 1
                 assert captured[0][2]["chat_id"] == PEER_ID
+        finally:
+            await adapter.close()
+    await http_client.aclose()
+
+
+async def test_v15_daemon_activity_webhook_v2_signature_suppression_latest_msg_id_and_nonblocking(
+    tmp_path: Path,
+) -> None:
+    from tg_cadence.humanizer import Humanizer
+    from tg_cadence.models import IMMUTABLE_DENYLIST_CHAT_IDS
+
+    class _ActivityStubClient(StubTelethonClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sent_messages: list[int] = []
+
+        async def __call__(self, request: Any) -> bool:
+            del request
+            return True
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> Any:
+            del chat_id, text, kwargs
+            msg_id = len(self.sent_messages) + 1
+            self.sent_messages.append(msg_id)
+            return SimpleNamespace(
+                id=msg_id,
+                date=datetime.fromtimestamp(int(clock.wall_time()), tz=timezone.utc),
+                sender_id=OWNER_ID,
+            )
+
+    clock = FakeClock(start_mono=1000.0, start_wall=1_795_975_900.0)
+    client = _ActivityStubClient()
+    captured: list[tuple[httpx.Request, bytes, dict[str, Any]]] = []
+    stall_gate = asyncio.Event()
+    stall_mode = False
+    fail_mode = False
+
+    async def handler(req: httpx.Request, body: bytes, parsed: dict[str, Any]) -> httpx.Response:
+        del req, body, parsed
+        if stall_mode:
+            await stall_gate.wait()
+        if fail_mode:
+            return httpx.Response(502, json={"error": "bad_gateway"})
+        return httpx.Response(202, json={"status": "accepted"})
+
+    http_client = _capture_transport(handler, captured)
+    DENIED_IN_ALLOW = 501501
+    settings = _make_settings(
+        tmp_path,
+        denylisted_chat_ids=[DENIED_IN_ALLOW],
+        allowed_chat_ids=[PEER_ID, DENIED_IN_ALLOW],
+        default_typing_patience=0.0,
+    )
+
+    async with SqliteStore(settings.db_path, owner_user_id=OWNER_ID) as seed_store:
+        await seed_store.upsert_contact(
+            PEER_ID,
+            display_name="Alice",
+            now=int(clock.wall_time()),
+        )
+        await seed_store.record_human_activity(PEER_ID, int(clock.wall_time()))
+        await seed_store.upsert_contact(PEER_ID_2, display_name="Excluded")
+        await seed_store.upsert_contact(DENIED_IN_ALLOW, display_name="Denied")
+
+    async with SqliteStore.from_settings(settings) as store:
+        adapter = TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        )
+        await adapter.connect()
+        try:
+            humanizer = Humanizer(
+                settings,
+                store,
+                adapter,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+                rng=random.Random(7),
+            )
+            await humanizer.start()
+            try:
+                async with WebhookDispatcher(
+                    settings,
+                    store,
+                    adapter,
+                    humanizer=humanizer,
+                    http_client=http_client,
+                    sleep_fn=clock.sleep,
+                    monotonic_fn=clock.monotonic,
+                    wall_time_fn=clock.wall_time,
+                    max_retries=1,
+                    retry_base_delay_sec=0.01,
+                ) as dispatcher:
+                    # 1. Pre-flight suppression: denylist / Saved Messages / outside ALLOWED_CHAT_IDS are suppressed.
+                    for hidden_cid in (*sorted(IMMUTABLE_DENYLIST_CHAT_IDS), OWNER_ID, DENIED_IN_ALLOW, PEER_ID_2):
+                        assert await dispatcher.emit_daemon_activity(hidden_cid, latest_msg_id=10) is False
+
+                    # 2. human_active_in_chat_recently MUST NOT suppress daemon_activity!
+                    assert adapter.human_active_in_chat_recently(PEER_ID, int(clock.wall_time())) is True
+                    assert await dispatcher.emit_daemon_activity(PEER_ID, latest_msg_id=405) is True
+                    await dispatcher.wait_for_idle()
+                    assert len(captured) == 1
+                    req0, raw0, body0 = captured[0]
+                    assert body0["event"] == "daemon_activity"
+                    assert body0["chat_id"] == PEER_ID
+                    assert body0["latest_msg_id"] == 405
+                    assert body0["motor_phase"] == "idle"
+                    assert body0["daemon_in_chat"] is False
+                    assert body0["daemon_typing"] is False
+                    assert body0["viewport_hold_remaining_sec"] is None
+                    ts0 = req0.headers[WEBHOOK_TIMESTAMP_HEADER.lower()]
+                    assert req0.headers[WEBHOOK_SIGNATURE_V2_HEADER.lower()] == sign_webhook_payload_v2(
+                        WEBHOOK_SECRET, ts0, raw0
+                    )
+
+                    # 3. Live Humanizer transitions emit V2-signed daemon_activity even when webhook stalls/fails.
+                    # Clear human takeover timestamp in DB so send_message passes write firewall.
+                    await store.connection.execute(
+                        "UPDATE contacts SET last_human_activity_at = NULL WHERE chat_id = ?",
+                        (PEER_ID,),
+                    )
+                    await store.connection.commit()
+
+                    captured.clear()
+                    stall_mode = True
+                    await humanizer.enqueue_send_message(
+                        PEER_ID,
+                        "hello live monitor",
+                        mark_read=False,
+                        hold_in_chat_sec=10.0,
+                        offline_delay_sec=5.0,
+                    )
+                    # Motor execution progresses and finishes send + hold + teardown WITHOUT unblocking stall_gate!
+                    await clock.advance(4.0)
+                    assert len(client.sent_messages) == 1
+                    assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "viewport_hold"
+                    await clock.advance(10.0)
+                    assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "offline_teardown"
+                    await clock.advance(5.0)
+                    assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "idle"
+
+                    # Now release stall gate and verify all queued daemon_activity payloads delivered in order with V2 sigs.
+                    stall_mode = False
+                    stall_gate.set()
+                    await dispatcher.wait_for_idle()
+
+                    assert len(captured) >= 5
+                    for req, raw, parsed in captured:
+                        assert parsed["event"] == "daemon_activity"
+                        assert parsed["chat_id"] == PEER_ID
+                        ts = req.headers[WEBHOOK_TIMESTAMP_HEADER.lower()]
+                        assert req.headers[WEBHOOK_SIGNATURE_V2_HEADER.lower()] == sign_webhook_payload_v2(
+                            WEBHOOK_SECRET, ts, raw
+                        )
+                    phases = [p[2]["motor_phase"] for p in captured]
+                    assert "typing" in phases
+                    assert "viewport_hold" in phases
+                    assert "offline_teardown" in phases
+                    assert any(p[2]["daemon_typing"] is True for p in captured)
+                    assert any(p[2]["latest_msg_id"] == 1 for p in captured)
+                    hold_events = [p[2] for p in captured if p[2]["motor_phase"] == "viewport_hold"]
+                    assert hold_events[0]["viewport_hold_remaining_sec"] is not None
+                    assert hold_events[0]["viewport_hold_remaining_sec"] > 0.0
+
+                    # 4. Webhook HTTP 502 failures are best-effort and never raise or block callers.
+                    captured.clear()
+                    fail_mode = True
+                    assert await dispatcher.emit_daemon_activity(PEER_ID, latest_msg_id=406) is True
+                    await clock.advance(0.1)
+                    await dispatcher.wait_for_idle()
+                    assert len(captured) == 2  # initial + 1 retry
+            finally:
+                await humanizer.close()
         finally:
             await adapter.close()
     await http_client.aclose()

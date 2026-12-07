@@ -376,13 +376,18 @@ async def _run_serve(
                 port=effective_port,
             )
             await webhook.start()
+        app_kwargs: dict[str, object] = {
+            "adapter": adapter,
+            "humanizer": humanizer,
+            "host": effective_host,
+            "port": effective_port,
+        }
+        if webhook is not None:
+            app_kwargs["webhook_dispatcher"] = webhook
         app = mcp_server.create_asgi_app(
             settings,
             store,
-            adapter=adapter,
-            humanizer=humanizer,
-            host=effective_host,
-            port=effective_port,
+            **app_kwargs,  # type: ignore[arg-type]
         )
         config = uvicorn.Config(
             app,
