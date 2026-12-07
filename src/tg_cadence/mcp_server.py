@@ -178,11 +178,14 @@ def _enrich_read_chat_response(
             }
         )
     if humanizer is not None:
-        daemon_in_chat, last_daemon_in_chat_at = humanizer.get_daemon_chat_focus(response.chat_id)
+        telemetry = humanizer.get_daemon_chat_telemetry(response.chat_id)
         updates.update(
             {
-                "daemon_in_chat": daemon_in_chat,
-                "last_daemon_in_chat_at": last_daemon_in_chat_at,
+                "daemon_in_chat": telemetry.daemon_in_chat,
+                "last_daemon_in_chat_at": telemetry.last_daemon_in_chat_at,
+                "daemon_typing": telemetry.daemon_typing,
+                "motor_phase": telemetry.motor_phase,
+                "viewport_hold_remaining_sec": telemetry.viewport_hold_remaining_sec,
             }
         )
     if not updates:

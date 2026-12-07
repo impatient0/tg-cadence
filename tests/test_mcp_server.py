@@ -2909,6 +2909,191 @@ async def test_mcp_read_chat_exposes_daemon_chat_focus_on_multi_and_dialog(
                         assert r3.structured_content["last_daemon_in_chat_at"] == expected_exit_ts
 
 
+async def test_mcp_v15_read_chat_exposes_live_motor_telemetry_on_ro_and_dialog(
+    tmp_path: Path,
+) -> None:
+    clock = VirtualClock(start_mono=8000.0, start_wall=1_700_070_000.0)
+    rng = DeterministicRandom(random_value=0.0)
+    settings = _make_settings(tmp_path)
+    alice = _make_user(101, first_name="Alice", username="alice_telemetry")
+    fake_client = FakeTelethonClient(
+        me=_make_user(OWNER_ID, first_name="Owner", is_self=True),
+        entities={101: alice},
+    )
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(
+            101,
+            display_name="Alice",
+            read_inbox_max_id=0,
+            now=int(clock.wall_time()),
+        )
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=1,
+                sender_id=101,
+                is_outgoing=False,
+                origin="peer",
+                text="x" * 120,
+                timestamp=int(clock.wall_time()),
+                ingested_at=int(clock.wall_time()),
+            )
+        )
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            async with Humanizer(
+                settings,
+                store,
+                adapter,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+                rng=rng,
+            ) as humanizer:
+                app = create_asgi_app(settings, store, adapter=adapter, humanizer=humanizer)
+                wild_ro = mint_token(MCP_SECRET, "*", "ro")
+                dlg_101_rw = mint_dialog_token(MCP_SECRET, 101, mode="rw")
+
+                async with app.router.lifespan_context(app):
+                    async with (
+                        _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro,
+                        _open_mcp_session(app, "/mcp/dialog", dlg_101_rw) as sess_dlg,
+                    ):
+                        # 1. Idle defaults on both /mcp/ro and /mcp/dialog
+                        r_idle_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_idle_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_idle_ro, r_idle_dlg):
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "idle"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        # 2. mark_as_read(start_typing=True, typing_delay_sec=1.0, hold_in_chat_sec=10.0)
+                        mark_res = await sess_dlg.call_tool(
+                            "mark_as_read",
+                            {
+                                "up_to_msg_id": 1,
+                                "hold_in_chat_sec": 10.0,
+                                "offline_delay_sec": 2.0,
+                                "start_typing": True,
+                                "typing_delay_sec": 1.0,
+                            },
+                        )
+                        assert not mark_res.is_error
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "pre_typing_delay"
+                        )
+                        r_pre_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_pre_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_pre_ro, r_pre_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "pre_typing_delay"
+                            assert res.structured_content["viewport_hold_remaining_sec"] > 8.0
+
+                        await clock.advance(1.1)
+                        r_pt_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_pt_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_pt_ro, r_pt_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is True
+                            assert res.structured_content["motor_phase"] == "typing"
+                            assert res.structured_content["viewport_hold_remaining_sec"] > 7.0
+
+                        # 3. send_message with hold_in_chat_sec=5.0 -> typing -> viewport_hold -> offline_teardown -> idle
+                        send_res = await sess_dlg.call_tool(
+                            "send_message",
+                            {
+                                "text": "Here is a longer reply so typing runs cleanly",
+                                "mark_read": True,
+                                "hold_in_chat_sec": 5.0,
+                                "offline_delay_sec": 2.0,
+                            },
+                        )
+                        assert not send_res.is_error
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "typing"
+                        )
+                        r_type_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_type_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_type_ro, r_type_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is True
+                            assert res.structured_content["motor_phase"] == "typing"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "viewport_hold"
+                        )
+                        r_hold_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_hold_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_hold_ro, r_hold_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "viewport_hold"
+                            assert 4.0 <= res.structured_content["viewport_hold_remaining_sec"] <= 5.0
+
+                        await clock.advance(5.2)
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "offline_teardown"
+                        )
+                        r_td_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_td_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_td_ro, r_td_dlg):
+                            assert res.structured_content["daemon_in_chat"] is False
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "offline_teardown"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        await clock.advance(2.5)
+                        r_end_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_end_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_end_ro, r_end_dlg):
+                            assert res.structured_content["motor_phase"] == "idle"
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+                        # 4. send_message with unread_chars > 0 exposes reading_pause on read_chat
+                        await store.upsert_message(
+                            MessageRecord(
+                                chat_id=101,
+                                msg_id=2,
+                                sender_id=101,
+                                is_outgoing=False,
+                                origin="peer",
+                                text="y" * 160,
+                                timestamp=int(clock.wall_time()),
+                                ingested_at=int(clock.wall_time()),
+                            )
+                        )
+                        send2_res = await sess_dlg.call_tool(
+                            "send_message",
+                            {
+                                "text": "reading pause check",
+                                "mark_read": True,
+                                "hold_in_chat_sec": 0.0,
+                                "offline_delay_sec": 1.0,
+                            },
+                        )
+                        assert not send2_res.is_error
+                        await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "reading_pause"
+                        )
+                        r_rp_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_rp_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_rp_ro, r_rp_dlg):
+                            assert res.structured_content["daemon_in_chat"] is True
+                            assert res.structured_content["daemon_typing"] is False
+                            assert res.structured_content["motor_phase"] == "reading_pause"
+                            assert res.structured_content["viewport_hold_remaining_sec"] is None
+
+
 async def test_style_sample_turns_settings_and_mcp_get_style_profile_max_samples(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

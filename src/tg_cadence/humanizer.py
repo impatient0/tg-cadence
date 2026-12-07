@@ -26,9 +26,11 @@ from tg_cadence.db import ChatNotAllowedError, DenylistedChatError, SqliteStore
 from tg_cadence.models import (
     CancelOutboundJobsResponse,
     ContactRecord,
+    DaemonActivityWebhookPayload,
     LeaveChatResponse,
     MessageReaction,
     MessageRecord,
+    MotorPhase,
     OutboundJobQueuedResponse,
     OutboundJobRecord,
     OutboundJobStatus,
@@ -43,6 +45,7 @@ __all__ = [
     "CONSECUTIVE_ABORT_RESET_SEC",
     "DELETE_PAUSE_MAX_SEC",
     "DELETE_PAUSE_MIN_SEC",
+    "DaemonChatTelemetry",
     "EDIT_PAUSE_MAX_SEC",
     "EDIT_PAUSE_MIN_SEC",
     "FloodWaitExhaustedError",
@@ -326,6 +329,18 @@ def compute_inter_bubble_pause(next_bubble: str, rng: random.Random) -> float:
     return rng.uniform(INTER_BUBBLE_LONG_MIN_SEC, INTER_BUBBLE_LONG_MAX_SEC)
 
 
+@dataclass(frozen=True, slots=True)
+class DaemonChatTelemetry:
+    """Point-in-time live motor and viewport telemetry snapshot (Cadence Protocol v1.5)."""
+
+    daemon_in_chat: bool = False
+    last_daemon_in_chat_at: int | None = None
+    daemon_typing: bool = False
+    motor_phase: MotorPhase = "idle"
+    viewport_hold_remaining_sec: float | None = None
+    active_outbound_job: OutboundJobRecord | None = None
+
+
 @dataclass
 class _ChatWorkerState:
     """Per-chat FIFO queue, interrupt signals, viewport focus, and abort-decay state."""
@@ -348,10 +363,14 @@ class _ChatWorkerState:
     reactive_ack_task: asyncio.Task[None] | None = None
     reactive_ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     hold_task: asyncio.Task[None] | None = None
+    hold_deadline_mono: float | None = None
+    hold_seq: int = 0
     pending_leave_override: tuple[float, float | None] | None = None
     is_typing_active: bool = False
     pre_send_typing_task: asyncio.Task[None] | None = None
     pre_send_typing_active: bool = False
+    in_pre_typing_delay: bool = False
+    active_motor_phase: MotorPhase | None = None
 
     hard_interrupt_status: OutboundJobStatus | None = None
     hard_interrupt_error: str | None = None
@@ -579,21 +598,28 @@ class JobContext:
             return
 
         yield_elapsed = 0.0
-        while (
-            self.humanizer.adapter.is_typing(self.chat_id)
-            and yield_elapsed < TYPING_YIELD_MAX_SEC
-        ):
-            p_wait = compute_typing_yield_probability(self.effective_patience, yield_elapsed)
-            if p_wait <= 0.0:
-                break
-            if p_wait < 1.0 and self.rng.random() >= p_wait:
-                break
-            tick = min(
-                self.rng.uniform(TYPING_YIELD_TICK_MIN_SEC, TYPING_YIELD_TICK_MAX_SEC),
-                TYPING_YIELD_MAX_SEC - yield_elapsed,
-            )
-            await self.sleep_interruptible(tick, allow_peer_abort=True, count_as_wait=True)
-            yield_elapsed += tick
+        try:
+            while (
+                self.humanizer.adapter.is_typing(self.chat_id)
+                and yield_elapsed < TYPING_YIELD_MAX_SEC
+            ):
+                p_wait = compute_typing_yield_probability(self.effective_patience, yield_elapsed)
+                if p_wait <= 0.0:
+                    break
+                if p_wait < 1.0 and self.rng.random() >= p_wait:
+                    break
+                tick = min(
+                    self.rng.uniform(TYPING_YIELD_TICK_MIN_SEC, TYPING_YIELD_TICK_MAX_SEC),
+                    TYPING_YIELD_MAX_SEC - yield_elapsed,
+                )
+                if self._state.active_motor_phase != "yielding_to_peer_typing":
+                    self._state.active_motor_phase = "yielding_to_peer_typing"
+                    self.humanizer._notify_activity(self._state)
+                await self.sleep_interruptible(tick, allow_peer_abort=True, count_as_wait=True)
+                yield_elapsed += tick
+        finally:
+            if self._state.active_motor_phase == "yielding_to_peer_typing":
+                self._state.active_motor_phase = None
 
         # Once a turn passes or completes its typing yield, later bubbles do not re-roll unless a peer message arrives.
         self.typing_yield_armed = False
@@ -625,14 +651,18 @@ class JobContext:
             await self.go_online()
 
         # ADR 0005 §2: Envoy owns entry timing; tg-cadence opens in_chat immediately without NOTICING_DELAY.
+        entered = False
         if not self._state.in_chat:
             self._state.in_chat = True
+            entered = True
 
         # Keep reactive live-viewport acks active during send/reaction and during held mark_as_read (early_read_before_llm).
         wants_hold = (self.hold_in_chat_sec or 0.0) > 0.0
         self._state.in_chat_mark_read = effective_mark_read and (
             ack_up_to_msg_id is None or wants_hold
         )
+        if entered:
+            self.humanizer._notify_activity(self._state)
         if effective_mark_read:
             if ack_up_to_msg_id is not None:
                 target_id: int | None = ack_up_to_msg_id
@@ -665,6 +695,7 @@ class JobContext:
         if not self._state.is_typing_active:
             return
         self._state.is_typing_active = False
+        self.humanizer._notify_activity(self._state)
         try:
             res = self.humanizer.adapter.client(
                 SetTypingRequest(peer=self.chat_id, action=SendMessageCancelAction())
@@ -800,16 +831,21 @@ class JobContext:
             await self.humanizer.store.upsert_message(record)
 
             self.sent_msg_ids.append(msg_id)
-            await self.humanizer.store.update_outbound_job(
+            updated_job = await self.humanizer.store.update_outbound_job(
                 self.job.job_id,
                 sent_msg_ids=self.sent_msg_ids,
                 updated_at=now_ts,
             )
+            if updated_job is not None:
+                self.job = updated_job
+                if self._state.active_job is not None and self._state.active_job.job_id == updated_job.job_id:
+                    self._state.active_job = updated_job
 
             # Delivering any authentic daemon bubble resets consecutive peer-abort decay.
             self._state.consecutive_peer_aborts = 0
             self._state.last_peer_abort_mono = None
             self.consecutive_peer_aborts = 0
+            self.humanizer._notify_activity(self._state, latest_msg_id=msg_id)
             return msg_id
         finally:
             self._state.in_non_cancellable_rpc = False
@@ -854,6 +890,9 @@ class JobContext:
                         ) from exc
                     retries += 1
                     base_wait = max(0.0, float(getattr(exc, "seconds", 0) or 0))
+                    if self._state.active_motor_phase is not None:
+                        self._state.active_motor_phase = None
+                        self.humanizer._notify_activity(self._state)
                     await self.sleep_interruptible(
                         base_wait + self.rng.uniform(0.5, 2.0),
                         allow_peer_abort=allow_peer_abort,
@@ -863,6 +902,8 @@ class JobContext:
         # ADR 0004 §3: Sticky SetTypingRequest at start and refreshed every ~4.0s without inter-bubble cancel flicker.
         await _send_typing_with_retry(allow_peer_abort=(duration > MOTOR_COMMIT_WINDOW_SEC))
         self._state.is_typing_active = True
+        self._state.active_motor_phase = None
+        self.humanizer._notify_activity(self._state)
 
         remaining = duration
         since_refresh = 0.0
@@ -942,9 +983,15 @@ class Humanizer:
         self._job_enqueued_peer_seq: dict[str, int] = {}
         self._pending_offline_delay_sec: float | None = None
         self._teardown_task: asyncio.Task[None] | None = None
+        self._teardown_chat_id: int | None = None
         self._started = False
         self._closing = False
         self._callbacks_registered = False
+        self._daemon_activity_callbacks: list[
+            Callable[[DaemonActivityWebhookPayload], Any]
+        ] = []
+        self._activity_callback_tasks: set[asyncio.Task[None]] = set()
+        self._last_emitted_activity_key: dict[int, tuple[Any, ...]] = {}
 
         self.register_handler("send_message", self._handle_send_message)
         self.register_handler("mark_as_read", self._handle_mark_as_read)
@@ -969,6 +1016,12 @@ class Humanizer:
             raise ValueError("job_type must be a non-empty string")
         self._handlers[job_type] = handler
 
+    def on_daemon_activity(
+        self, callback: Callable[[DaemonActivityWebhookPayload], Any]
+    ) -> None:
+        """Register a sync or async callback invoked on daemon motor/viewport/job transitions."""
+        self._daemon_activity_callbacks.append(callback)
+
     def _now_ts(self) -> int:
         return int(self._wall_time())
 
@@ -979,9 +1032,177 @@ class Humanizer:
             return (False, None)
         return (state.in_chat, state.last_in_chat_at)
 
+    @staticmethod
+    def _resolve_active_outbound_job(state: _ChatWorkerState) -> OutboundJobRecord | None:
+        """Select active/queued job matching db.read_chat precedence without DB I/O."""
+        candidates: list[OutboundJobRecord] = []
+        if state.active_job is not None and state.active_job.status in ("queued", "in_progress"):
+            candidates.append(state.active_job)
+        for queued_job in state.queue:
+            if queued_job.status in ("queued", "in_progress"):
+                candidates.append(queued_job)
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda job: (
+                0 if job.job_type == "send_message" else 1,
+                0 if job.status == "in_progress" else 1,
+                job.created_at,
+            )
+        )
+        return candidates[0].model_copy(deep=True)
+
+    def _is_teardown_active_for(self, chat_id: int) -> bool:
+        return (
+            self._teardown_chat_id == chat_id
+            and self._teardown_task is not None
+            and not self._teardown_task.done()
+        )
+
+    def _resolve_motor_phase(self, state: _ChatWorkerState) -> MotorPhase:
+        if state.active_job is not None:
+            if state.is_typing_active:
+                return "typing"
+            if state.active_motor_phase is not None:
+                return state.active_motor_phase
+            return "idle"
+        if state.pre_send_typing_active:
+            return "typing"
+        if (
+            state.in_pre_typing_delay
+            and state.pre_send_typing_task is not None
+            and not state.pre_send_typing_task.done()
+        ):
+            return "pre_typing_delay"
+        if state.in_chat and state.hold_task is not None and not state.hold_task.done():
+            return "viewport_hold"
+        if not state.in_chat and self._is_teardown_active_for(state.chat_id):
+            return "offline_teardown"
+        return "idle"
+
+    def get_daemon_chat_telemetry(self, chat_id: int) -> DaemonChatTelemetry:
+        """Return live motor, typing, viewport-hold, and job telemetry for chat_id without allocating state."""
+        state = self._chats.get(chat_id)
+        if state is None:
+            motor_phase: MotorPhase = (
+                "offline_teardown" if self._is_teardown_active_for(chat_id) else "idle"
+            )
+            return DaemonChatTelemetry(
+                daemon_in_chat=False,
+                last_daemon_in_chat_at=None,
+                daemon_typing=False,
+                motor_phase=motor_phase,
+                viewport_hold_remaining_sec=None,
+                active_outbound_job=None,
+            )
+        hold_remaining: float | None = None
+        if (
+            state.in_chat
+            and state.hold_task is not None
+            and not state.hold_task.done()
+            and state.hold_deadline_mono is not None
+        ):
+            hold_remaining = max(0.0, float(state.hold_deadline_mono - self._monotonic()))
+        return DaemonChatTelemetry(
+            daemon_in_chat=state.in_chat,
+            last_daemon_in_chat_at=state.last_in_chat_at,
+            daemon_typing=state.is_typing_active or state.pre_send_typing_active,
+            motor_phase=self._resolve_motor_phase(state),
+            viewport_hold_remaining_sec=hold_remaining,
+            active_outbound_job=self._resolve_active_outbound_job(state),
+        )
+
+    def _notify_activity(
+        self,
+        state: _ChatWorkerState,
+        *,
+        latest_msg_id: int | None = None,
+    ) -> None:
+        self._notify_activity_for_chat(state.chat_id, latest_msg_id=latest_msg_id)
+
+    def _notify_activity_for_chat(
+        self,
+        chat_id: int,
+        *,
+        latest_msg_id: int | None = None,
+    ) -> None:
+        if self._closing:
+            return
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id <= 0:
+            return
+        telemetry = self.get_daemon_chat_telemetry(chat_id)
+        state = self._chats.get(chat_id)
+        active_hold_seq = (
+            state.hold_seq
+            if (
+                state is not None
+                and telemetry.viewport_hold_remaining_sec is not None
+            )
+            else None
+        )
+        active_job = telemetry.active_outbound_job
+        job_key = (
+            (active_job.job_id, active_job.status, tuple(active_job.sent_msg_ids), active_job.error)
+            if active_job is not None
+            else None
+        )
+        dedup_key = (
+            telemetry.daemon_in_chat,
+            telemetry.daemon_typing,
+            telemetry.motor_phase,
+            active_hold_seq,
+            telemetry.last_daemon_in_chat_at,
+            job_key,
+        )
+        if latest_msg_id is None and self._last_emitted_activity_key.get(chat_id) == dedup_key:
+            return
+        self._last_emitted_activity_key[chat_id] = dedup_key
+        if not self._daemon_activity_callbacks:
+            return
+
+        payload = DaemonActivityWebhookPayload(
+            event="daemon_activity",
+            chat_id=chat_id,
+            daemon_in_chat=telemetry.daemon_in_chat,
+            daemon_typing=telemetry.daemon_typing,
+            motor_phase=telemetry.motor_phase,
+            viewport_hold_remaining_sec=telemetry.viewport_hold_remaining_sec,
+            last_daemon_in_chat_at=telemetry.last_daemon_in_chat_at,
+            active_outbound_job=active_job,
+            latest_msg_id=latest_msg_id,
+            timestamp=self._now_ts(),
+        )
+        self._dispatch_daemon_activity(payload)
+
+    def _dispatch_daemon_activity(self, payload: DaemonActivityWebhookPayload) -> None:
+        async def _run_async_cb(coro: Awaitable[Any]) -> None:
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Error in async daemon_activity callback for chat_id=%s",
+                    payload.chat_id,
+                )
+
+        for callback in list(self._daemon_activity_callbacks):
+            try:
+                result = callback(payload)
+                if inspect.isawaitable(result):
+                    task = asyncio.create_task(_run_async_cb(result))
+                    self._activity_callback_tasks.add(task)
+                    task.add_done_callback(self._activity_callback_tasks.discard)
+            except Exception:
+                logger.exception(
+                    "Error in daemon_activity callback for chat_id=%s",
+                    payload.chat_id,
+                )
+
     async def _cancel_hold_task(self, state: _ChatWorkerState) -> None:
         task = state.hold_task
         state.hold_task = None
+        state.hold_deadline_mono = None
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
             try:
@@ -994,6 +1215,7 @@ class Humanizer:
         state: _ChatWorkerState,
         *,
         send_cancel_action: bool,
+        notify: bool = True,
     ) -> None:
         """Stop any pre-send typing refresh loop and optionally emit best-effort SendMessageCancelAction."""
         task = state.pre_send_typing_task
@@ -1005,7 +1227,9 @@ class Humanizer:
             except asyncio.CancelledError:
                 pass
         was_active = state.pre_send_typing_active
+        was_delay = state.in_pre_typing_delay
         state.pre_send_typing_active = False
+        state.in_pre_typing_delay = False
         if send_cancel_action and was_active:
             try:
                 res = self.adapter.client(
@@ -1019,20 +1243,29 @@ class Humanizer:
                     state.chat_id,
                     exc_info=True,
                 )
+        if notify and (was_active or was_delay):
+            self._notify_activity(state)
 
     def _start_pre_send_typing(
         self,
         state: _ChatWorkerState,
         *,
         typing_delay_sec: float | None = None,
+        notify: bool = True,
     ) -> None:
         """Start sticky typing refresh during an active mark_as_read hold (in-chat LLM overlap)."""
         old_task = state.pre_send_typing_task
         if old_task is not None and old_task is not asyncio.current_task() and not old_task.done():
             old_task.cancel()
+        effective_delay = (
+            PRE_SEND_TYPING_BEAT_SEC if typing_delay_sec is None else typing_delay_sec
+        )
+        state.in_pre_typing_delay = effective_delay > 0.0
         state.pre_send_typing_task = asyncio.create_task(
             self._run_pre_send_typing(state, typing_delay_sec=typing_delay_sec)
         )
+        if notify:
+            self._notify_activity(state)
 
     async def _run_pre_send_typing(
         self,
@@ -1048,6 +1281,7 @@ class Humanizer:
         try:
             if effective_delay > 0.0:
                 await self._sleep(effective_delay)
+            state.in_pre_typing_delay = False
             while (
                 not self._closing
                 and state.in_chat
@@ -1061,8 +1295,12 @@ class Humanizer:
                     )
                     if inspect.isawaitable(res):
                         await res
+                    was_typing = state.pre_send_typing_active
                     state.pre_send_typing_active = True
+                    if not was_typing:
+                        self._notify_activity(state)
                 except Exception:
+                    self._notify_activity(state)
                     logger.debug(
                         "Best-effort pre-send SetTypingRequest failed for chat_id=%s",
                         state.chat_id,
@@ -1075,6 +1313,7 @@ class Humanizer:
         finally:
             if state.pre_send_typing_task is current:
                 state.pre_send_typing_task = None
+                state.in_pre_typing_delay = False
 
     def _start_viewport_hold(
         self,
@@ -1082,11 +1321,14 @@ class Humanizer:
         *,
         hold_sec: float,
         offline_delay_sec: float | None,
+        notify: bool = True,
     ) -> None:
         old_task = state.hold_task
         if old_task is not None and old_task is not asyncio.current_task() and not old_task.done():
             old_task.cancel()
         clamped_hold = min(max(0.0, hold_sec), MAX_HOLD_IN_CHAT_SEC)
+        state.hold_deadline_mono = self._monotonic() + clamped_hold
+        state.hold_seq += 1
         state.hold_task = asyncio.create_task(
             self._run_viewport_hold(
                 state,
@@ -1094,6 +1336,8 @@ class Humanizer:
                 offline_delay_sec=offline_delay_sec,
             )
         )
+        if notify:
+            self._notify_activity(state)
 
     async def _run_viewport_hold(
         self,
@@ -1125,6 +1369,9 @@ class Humanizer:
                     break
                 step = min(HOLD_TYPING_POLL_SEC, remaining_cap)
                 step_start = self._monotonic()
+                state.hold_deadline_mono = step_start + step
+                state.hold_seq += 1
+                self._notify_activity(state)
                 await self._sleep(step)
                 step_elapsed = max(0.0, self._monotonic() - step_start)
                 accumulated += step if step_elapsed == 0.0 else step_elapsed
@@ -1141,24 +1388,30 @@ class Humanizer:
                     and not self.open_chats
                     and not self._has_any_active_or_queued_jobs()
                 ):
-                    self._schedule_offline_teardown(delay_sec=offline_delay_sec)
+                    self._schedule_offline_teardown(
+                        delay_sec=offline_delay_sec,
+                        chat_id=state.chat_id,
+                    )
         except asyncio.CancelledError:
             raise
         finally:
             if state.hold_task is current:
                 state.hold_task = None
+                state.hold_deadline_mono = None
 
-    async def _close_in_chat(self, state: _ChatWorkerState) -> None:
+    async def _close_in_chat(self, state: _ChatWorkerState, *, notify: bool = True) -> None:
         """Clear in_chat viewport state and stamp last_in_chat_at on True -> False transitions (ADR 0004 §3)."""
         was_in_chat = state.in_chat
         state.in_chat_mark_read = False
         state.in_chat = False
         if was_in_chat:
             state.last_in_chat_at = self._now_ts()
-        await self._cancel_pre_send_typing(state, send_cancel_action=True)
+        await self._cancel_pre_send_typing(state, send_cancel_action=True, notify=False)
         await self._cancel_hold_task(state)
         await self._cancel_reactive_ack_task(state, clear_pending=True)
         self.open_chats.discard(state.chat_id)
+        if notify and was_in_chat:
+            self._notify_activity(state)
 
     def _get_or_create_chat(self, chat_id: int) -> _ChatWorkerState:
         state = self._chats.get(chat_id)
@@ -1234,10 +1487,18 @@ class Humanizer:
             await asyncio.gather(*worker_tasks, return_exceptions=True)
 
         for state in list(self._chats.values()):
-            await self._close_in_chat(state)
+            await self._close_in_chat(state, notify=False)
         self.open_chats.clear()
         self._focus_owner_chat_id = None
         self._focus_waiters.clear()
+
+        cb_tasks = [t for t in self._activity_callback_tasks if not t.done()]
+        for task in cb_tasks:
+            task.cancel()
+        if cb_tasks:
+            await asyncio.gather(*cb_tasks, return_exceptions=True)
+        self._activity_callback_tasks.clear()
+        self._last_emitted_activity_key.clear()
 
         # Final defensive sweep in case any job raced shutdown.
         await self.store.cancel_active_outbound_jobs(
@@ -1477,6 +1738,7 @@ class Humanizer:
         state.queue_ready.set()
         self._ensure_worker(state)
         await self._cancel_offline_teardown()
+        self._notify_activity(state)
 
         return OutboundJobQueuedResponse(
             status="queued",
@@ -1640,7 +1902,10 @@ class Humanizer:
                 and not self.open_chats
                 and not self._has_any_active_or_queued_jobs()
             ):
-                self._schedule_offline_teardown(delay_sec=validated_offline)
+                self._schedule_offline_teardown(
+                    delay_sec=validated_offline,
+                    chat_id=target_chat_id,
+                )
             return LeaveChatResponse(status="closed", chat_id=target_chat_id, in_chat=False)
 
         if state.active_job is not None:
@@ -1657,10 +1922,13 @@ class Humanizer:
                 and not self.open_chats
                 and not self._has_any_active_or_queued_jobs()
             ):
-                self._schedule_offline_teardown(delay_sec=validated_offline)
+                self._schedule_offline_teardown(
+                    delay_sec=validated_offline,
+                    chat_id=target_chat_id,
+                )
             return LeaveChatResponse(status="closed", chat_id=target_chat_id, in_chat=False)
 
-        await self._cancel_pre_send_typing(state, send_cancel_action=True)
+        await self._cancel_pre_send_typing(state, send_cancel_action=True, notify=False)
         if self._closing or not state.in_chat:
             return LeaveChatResponse(status="closed", chat_id=target_chat_id, in_chat=False)
         if self._has_leave_protected_job(state) or state.active_job is not None:
@@ -1671,6 +1939,7 @@ class Humanizer:
             state,
             hold_sec=clamped_after,
             offline_delay_sec=validated_offline,
+            notify=True,
         )
         return LeaveChatResponse(status="scheduled", chat_id=target_chat_id, in_chat=True)
 
@@ -1707,7 +1976,7 @@ class Humanizer:
             and not self.open_chats
             and not self._has_any_active_or_queued_jobs()
         ):
-            self._schedule_offline_teardown()
+            self._schedule_offline_teardown(chat_id=target_chat_id)
         return CancelOutboundJobsResponse(
             status="cancelled",
             chat_id=target_chat_id,
@@ -1761,6 +2030,8 @@ class Humanizer:
         ):
             # ADR 0005 §2 & ADR 0006 §4: Immediately preempt any open viewport hold.
             await self._close_in_chat(state)
+        elif state.active_job is None and drained:
+            self._notify_activity(state)
 
         closed_viewport = (
             had_viewport
@@ -1796,6 +2067,7 @@ class Humanizer:
             return
 
         now_ts = self._now_ts()
+        aborted_any = False
         while not self._closing and state.hard_interrupt_status is None:
             stale_job: OutboundJobRecord | None = None
             for idx, queued_job in enumerate(state.queue):
@@ -1815,6 +2087,9 @@ class Humanizer:
                 sent_msg_ids=[],
                 updated_at=now_ts,
             )
+            aborted_any = True
+        if aborted_any:
+            self._notify_activity(state)
 
     async def on_peer_message(self, chat_id: int, message: MessageRecord) -> None:
         """TelegramAdapter callback notifying active per-chat workers and live viewports of a peer message."""
@@ -1907,7 +2182,10 @@ class Humanizer:
                 ):
                     delay_override = self._pending_offline_delay_sec
                     self._pending_offline_delay_sec = None
-                    self._schedule_offline_teardown(delay_sec=delay_override)
+                    self._schedule_offline_teardown(
+                        delay_sec=delay_override,
+                        chat_id=state.chat_id,
+                    )
         finally:
             if state.worker_task is asyncio.current_task():
                 state.worker_task = None
@@ -2095,6 +2373,7 @@ class Humanizer:
                 await self._cancel_pre_send_typing(
                     state,
                     send_cancel_action=(job.job_type != "send_message"),
+                    notify=False,
                 )
                 # Cancel any prior idle post-job hold timer for this chat so it cannot close in_chat mid-job.
                 await self._cancel_hold_task(state)
@@ -2146,11 +2425,15 @@ class Humanizer:
                 )
                 return
 
-            await self.store.update_outbound_job(
+            updated_job = await self.store.update_outbound_job(
                 job.job_id,
                 status="in_progress",
                 updated_at=self._now_ts(),
             )
+            if updated_job is not None:
+                job = updated_job
+                state.active_job = updated_job
+            self._notify_activity(state)
 
             snapshot_msg_id, unread_chars = await self._snapshot_unread(
                 job.chat_id, contact.read_inbox_max_id
@@ -2215,6 +2498,7 @@ class Humanizer:
             state.active_job = None
             state.active_ctx = None
             state.is_typing_active = False
+            state.active_motor_phase = None
             state.last_peer_msg_id = None
 
             effective_hold_sec = (
@@ -2240,9 +2524,14 @@ class Humanizer:
                     state,
                     hold_sec=effective_hold_sec,
                     offline_delay_sec=effective_offline_delay_sec,
+                    notify=False,
                 )
                 if start_typing and job.job_type == "mark_as_read":
-                    self._start_pre_send_typing(state, typing_delay_sec=typing_delay_sec)
+                    self._start_pre_send_typing(
+                        state,
+                        typing_delay_sec=typing_delay_sec,
+                        notify=False,
+                    )
             elif (
                 not policy_passed
                 or not state.queue
@@ -2250,9 +2539,10 @@ class Humanizer:
                 or self._closing
                 or self._has_other_focus_waiter(state.chat_id)
             ):
-                await self._close_in_chat(state)
+                await self._close_in_chat(state, notify=False)
                 if effective_offline_delay_sec is not None:
                     self._pending_offline_delay_sec = effective_offline_delay_sec
+            self._notify_activity(state)
             if focus_acquired:
                 self._release_focus(state.chat_id)
             state.clear_hard_interrupt()
@@ -2332,9 +2622,15 @@ class Humanizer:
             # skip when messages were already read via early_read_before_llm or an open live viewport.
             if ctx.unread_chars > 0:
                 reading_pause = compute_reading_pause(ctx.unread_chars, ctx.rng)
-                await ctx.sleep_interruptible(
-                    reading_pause, allow_peer_abort=True, count_as_wait=True
-                )
+                ctx._state.active_motor_phase = "reading_pause"
+                self._notify_activity(ctx._state)
+                try:
+                    await ctx.sleep_interruptible(
+                        reading_pause, allow_peer_abort=True, count_as_wait=True
+                    )
+                finally:
+                    if ctx._state.active_motor_phase == "reading_pause":
+                        ctx._state.active_motor_phase = None
 
             # Step 5: Sequential bubble delivery.
             total = len(bubbles)
@@ -2350,11 +2646,17 @@ class Humanizer:
                 )
                 if has_more:
                     inter_pause = compute_inter_bubble_pause(bubbles[idx + 1], ctx.rng)
-                    await ctx.sleep_interruptible(
-                        inter_pause,
-                        allow_peer_abort=True,
-                        count_as_wait=True,
-                    )
+                    ctx._state.active_motor_phase = "inter_bubble_pause"
+                    self._notify_activity(ctx._state)
+                    try:
+                        await ctx.sleep_interruptible(
+                            inter_pause,
+                            allow_peer_abort=True,
+                            count_as_wait=True,
+                        )
+                    finally:
+                        if ctx._state.active_motor_phase == "inter_bubble_pause":
+                            ctx._state.active_motor_phase = None
 
         return "sent"
 
@@ -2406,6 +2708,7 @@ class Humanizer:
                     }
                 )
                 await self.store.upsert_message(updated_record)
+                self._notify_activity(ctx._state, latest_msg_id=msg_id)
             finally:
                 ctx._state.in_non_cancellable_rpc = False
 
@@ -2596,26 +2899,43 @@ class Humanizer:
 
     async def _cancel_offline_teardown(self) -> None:
         task = self._teardown_task
+        prev_chat_id = self._teardown_chat_id
         self._teardown_task = None
+        self._teardown_chat_id = None
         if task is not None and not task.done():
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
+        if prev_chat_id is not None and not self._closing:
+            self._notify_activity_for_chat(prev_chat_id)
 
-    def _schedule_offline_teardown(self, *, delay_sec: float | None = None) -> None:
+    def _schedule_offline_teardown(
+        self,
+        *,
+        delay_sec: float | None = None,
+        chat_id: int | None = None,
+    ) -> None:
         if self._closing:
             return
         old_task = self._teardown_task
+        old_chat_id = self._teardown_chat_id
+        self._teardown_task = None
+        self._teardown_chat_id = None
         if old_task is not None and not old_task.done():
             old_task.cancel()
+        if old_chat_id is not None and old_chat_id != chat_id:
+            self._notify_activity_for_chat(old_chat_id)
         delay = (
             max(0.0, delay_sec)
             if delay_sec is not None
             else self._rng.uniform(OFFLINE_TEARDOWN_MIN_SEC, OFFLINE_TEARDOWN_MAX_SEC)
         )
+        self._teardown_chat_id = chat_id
         self._teardown_task = asyncio.create_task(self._run_offline_teardown(delay))
+        if chat_id is not None:
+            self._notify_activity_for_chat(chat_id)
 
     async def _run_offline_teardown(self, delay: float) -> None:
         try:
@@ -2641,4 +2961,8 @@ class Humanizer:
             raise
         finally:
             if self._teardown_task is asyncio.current_task():
+                prev_chat_id = self._teardown_chat_id
                 self._teardown_task = None
+                self._teardown_chat_id = None
+                if prev_chat_id is not None and not self._closing:
+                    self._notify_activity_for_chat(prev_chat_id)
