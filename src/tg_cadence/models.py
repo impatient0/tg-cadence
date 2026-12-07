@@ -287,7 +287,7 @@ class AbortedDraftSummary(BaseModel):
 
 
 class InboxDialogSummary(BaseModel):
-    """Per-dialog summary item in get_inbox_status (ADR 0003 §2A, ADR 0006 §4)."""
+    """Per-dialog summary item in get_inbox_status (ADR 0003 §2A, ADR 0006 §4, Cadence Protocol v1.5 §5)."""
 
     chat_id: int
     display_name: str
@@ -303,6 +303,8 @@ class InboxDialogSummary(BaseModel):
     last_message_outgoing: bool | None = None
     last_message_origin: MessageOrigin | None = None
     last_message_preview: str | None = None
+    volume_chars: StrictInt | None = Field(default=None, ge=0)
+    volume_min_msg_id: StrictInt | None = None
 
 
 class InboxStatusResponse(BaseModel):

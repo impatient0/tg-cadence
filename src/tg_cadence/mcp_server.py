@@ -373,6 +373,7 @@ class _McpServiceContext:
         since: int | None = None,
         include_preview: bool = True,
         preview_chars: int = 120,
+        volume_window_days: int | None = None,
     ) -> InboxStatusResponse:
         claims = get_current_claims()
         owner_id = self._owner_id()
@@ -410,6 +411,7 @@ class _McpServiceContext:
                 since=since,
                 include_preview=include_preview,
                 preview_chars=preview_chars,
+                volume_window_days=volume_window_days,
             )
         except (ValueError, DenylistedChatError, ChatNotAllowedError, TokenAuthError) as exc:
             raise ToolError(str(exc)) from exc
@@ -1126,6 +1128,7 @@ def _register_multi_chat_read_tools(server: MCPServer, service: _McpServiceConte
         since: StrictInt | None = None,
         include_preview: bool = True,
         preview_chars: StrictInt = 120,
+        volume_window_days: StrictInt | None = None,
     ) -> InboxStatusResponse:
         """Return cursor-paginated inbox summary across authorized private dialogs."""
         return await service.get_inbox_status(
@@ -1136,6 +1139,7 @@ def _register_multi_chat_read_tools(server: MCPServer, service: _McpServiceConte
             since=since,
             include_preview=include_preview,
             preview_chars=preview_chars,
+            volume_window_days=volume_window_days,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=True))
