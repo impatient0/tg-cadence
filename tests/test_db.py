@@ -2308,3 +2308,150 @@ async def test_pacing_history_truncation_fairness_and_validation(tmp_path: Path)
         for kwargs in invalid_calls:
             with pytest.raises(ValueError):
                 await store.get_pacing_history(**kwargs)
+
+
+async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
+    async with SqliteStore(":memory:") as store:
+        await store.upsert_contact(101, display_name="Alice", now=100)
+        await store.upsert_contact(102, display_name="Bob", now=100)
+
+        # Unrelated chat job must never leak into chat 101.
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="other-chat-send",
+                chat_id=102,
+                job_type="send_message",
+                bubbles=["wrong chat"],
+                status="in_progress",
+                created_at=100,
+                updated_at=100,
+            )
+        )
+
+        # 1. in_progress send_message beats a newer queued mark_as_read.
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="send-in-progress",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["hello"],
+                status="in_progress",
+                created_at=200,
+                updated_at=205,
+            )
+        )
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="mark-queued-newer",
+                chat_id=101,
+                job_type="mark_as_read",
+                up_to_msg_id=10,
+                status="queued",
+                created_at=300,
+                updated_at=300,
+            )
+        )
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "send-in-progress"
+
+        # Finish send-in-progress; mark-queued-newer becomes visible.
+        await store.update_outbound_job("send-in-progress", status="sent", updated_at=305)
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "mark-queued-newer"
+
+        # 2. queued send_message beats both an in_progress and a newer queued mark_as_read.
+        await store.update_outbound_job("mark-queued-newer", status="in_progress", updated_at=310)
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="mark-queued-newest",
+                chat_id=101,
+                job_type="mark_as_read",
+                up_to_msg_id=11,
+                status="queued",
+                created_at=400,
+                updated_at=400,
+            )
+        )
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="send-queued-older",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["queued reply"],
+                status="queued",
+                created_at=350,
+                updated_at=350,
+            )
+        )
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "send-queued-older"
+
+        # 3. Same job_type: in_progress beats older queued; multiple queued break ties FIFO.
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="send-queued-same-ts-second",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["same ts second"],
+                status="queued",
+                created_at=350,
+                updated_at=350,
+            )
+        )
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="send-queued-newer-ts",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["newer ts"],
+                status="queued",
+                created_at=360,
+                updated_at=360,
+            )
+        )
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="send-in-progress-newer",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=["active now"],
+                status="in_progress",
+                created_at=370,
+                updated_at=370,
+            )
+        )
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "send-in-progress-newer"
+
+        # Once send-in-progress-newer completes, oldest FIFO queued send_message wins
+        # (created_at=350, earlier rowid).
+        await store.update_outbound_job("send-in-progress-newer", status="sent", updated_at=375)
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "send-queued-older"
+
+        await store.update_outbound_job("send-queued-older", status="sent", updated_at=380)
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "send-queued-same-ts-second"
+
+        await store.update_outbound_job("send-queued-same-ts-second", status="sent", updated_at=385)
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "send-queued-newer-ts"
+
+        # Once all send_message jobs are done, in_progress mark_as_read beats queued mark_as_read.
+        await store.update_outbound_job("send-queued-newer-ts", status="sent", updated_at=390)
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "mark-queued-newer"
+
+        # Completing that leaves the remaining queued mark_as_read.
+        await store.update_outbound_job("mark-queued-newer", status="completed", updated_at=395)
+        res = await store.read_chat(101)
+        assert res.active_outbound_job is not None
+        assert res.active_outbound_job.job_id == "mark-queued-newest"
