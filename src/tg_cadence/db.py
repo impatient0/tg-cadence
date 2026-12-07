@@ -1506,14 +1506,16 @@ class SqliteStore:
     async def _compute_last_aborted_draft(
         self, conn: aiosqlite.Connection, chat_id: int
     ) -> AbortedDraftSummary | None:
+        # Order by FIFO creation/queue order (created_at, rowid) so an already-in_progress earlier job
+        # finishing after a queued job aborted does not mask the aborted queued draft.
         async with conn.execute(
             """
-            SELECT *
+            SELECT *, rowid AS job_rowid
             FROM outbound_jobs
             WHERE chat_id = ?
               AND job_type = 'send_message'
               AND status IN ('sent', 'aborted_new_message', 'aborted_human_takeover')
-            ORDER BY updated_at DESC, rowid DESC
+            ORDER BY created_at DESC, rowid DESC
             LIMIT 1
             """,
             (chat_id,),
@@ -1527,23 +1529,46 @@ class SqliteStore:
         if latest_job.status not in _ABORTED_JOB_STATUSES:
             return None
 
-        # Suppress stale aborted draft if a later outgoing message was delivered after the abort.
-        if latest_job.sent_msg_ids:
-            placeholders = ", ".join("?" for _ in latest_job.sent_msg_ids)
-            sql = (
-                f"SELECT MAX(timestamp) AS max_ts FROM messages "
-                f"WHERE chat_id = ? AND is_outgoing = 1 AND msg_id NOT IN ({placeholders})"
-            )
-            params: list[Any] = [chat_id, *latest_job.sent_msg_ids]
-        else:
-            sql = "SELECT MAX(timestamp) AS max_ts FROM messages WHERE chat_id = ? AND is_outgoing = 1"
-            params = [chat_id]
+        latest_rowid = int(latest_row["job_rowid"])
+        # Suppress stale aborted draft if a later outgoing message was delivered after the abort
+        # (excluding messages sent by latest_job itself or earlier FIFO jobs completing later).
+        async with conn.execute(
+            """
+            SELECT msg_id
+            FROM messages
+            WHERE chat_id = ?
+              AND is_outgoing = 1
+              AND timestamp > ?
+            """,
+            (chat_id, latest_job.updated_at),
+        ) as cur:
+            later_outgoing_rows = await cur.fetchall()
 
-        async with conn.execute(sql, params) as cur:
-            delivered_row = await cur.fetchone()
-        max_delivered_ts = delivered_row["max_ts"] if delivered_row is not None else None
-        if max_delivered_ts is not None and max_delivered_ts > latest_job.updated_at:
-            return None
+        if later_outgoing_rows:
+            async with conn.execute(
+                """
+                SELECT sent_msg_ids_json
+                FROM outbound_jobs
+                WHERE chat_id = ?
+                  AND job_type = 'send_message'
+                  AND (
+                    created_at < ?
+                    OR (created_at = ? AND rowid <= ?)
+                  )
+                  AND sent_msg_ids_json != '[]'
+                """,
+                (chat_id, latest_job.created_at, latest_job.created_at, latest_rowid),
+            ) as cur:
+                prior_rows = await cur.fetchall()
+
+            excluded_msg_ids: set[int] = set(latest_job.sent_msg_ids)
+            for prior_row in prior_rows:
+                for mid in json.loads(prior_row["sent_msg_ids_json"]):
+                    if isinstance(mid, int) and not isinstance(mid, bool):
+                        excluded_msg_ids.add(mid)
+
+            if any(int(row["msg_id"]) not in excluded_msg_ids for row in later_outgoing_rows):
+                return None
 
         bubbles = latest_job.bubbles or []
         sent_count = len(latest_job.sent_msg_ids)
@@ -1674,12 +1699,18 @@ class SqliteStore:
 
         unread_count = await self._count_unread_messages(conn, target_chat_id, read_inbox_max_id)
 
+        # ADR 0002 & ADR 0004: Surface active send_message ahead of auxiliary jobs
+        # (such as mark_as_read), prefer in_progress over queued, and break ties FIFO.
         async with conn.execute(
             """
             SELECT *
             FROM outbound_jobs
             WHERE chat_id = ? AND status IN ('queued', 'in_progress')
-            ORDER BY created_at DESC, rowid DESC
+            ORDER BY
+                CASE WHEN job_type = 'send_message' THEN 0 ELSE 1 END ASC,
+                CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END ASC,
+                created_at ASC,
+                rowid ASC
             LIMIT 1
             """,
             (target_chat_id,),
