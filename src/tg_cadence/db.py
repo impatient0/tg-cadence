@@ -94,6 +94,8 @@ _PACING_MAX_MESSAGES_PER_CHAT = 2000
 _PACING_DEFAULT_MAX_MESSAGES_PER_CHAT = 500
 _PACING_MAX_TOTAL_MESSAGES = 25000
 _PACING_DEFAULT_MAX_TOTAL_MESSAGES = 10000
+_VOLUME_WINDOW_MIN_DAYS = 1
+_VOLUME_WINDOW_MAX_DAYS = 90
 
 _EMOJI_UNIT = (
     r"(?:"
@@ -1759,6 +1761,7 @@ class SqliteStore:
         since: int | None = None,
         include_preview: bool = True,
         preview_chars: int = 120,
+        volume_window_days: int | None = None,
         now: int | None = None,
     ) -> InboxStatusResponse:
         """Return cursor-paginated inbox summary across visible non-denylisted contacts."""
@@ -1771,6 +1774,18 @@ class SqliteStore:
             raise ValueError("preview_chars must be >= 0")
         if since is not None:
             since = _validate_int(since, "since")
+        validated_volume_window_days: int | None = None
+        if volume_window_days is not None:
+            validated_volume_window_days = _validate_int(
+                volume_window_days, "volume_window_days"
+            )
+            if (
+                validated_volume_window_days < _VOLUME_WINDOW_MIN_DAYS
+                or validated_volume_window_days > _VOLUME_WINDOW_MAX_DAYS
+            ):
+                raise ValueError(
+                    f"volume_window_days must be between {_VOLUME_WINDOW_MIN_DAYS} and {_VOLUME_WINDOW_MAX_DAYS}"
+                )
 
         cursor_tuple = _decode_inbox_cursor(cursor) if cursor is not None else None
         current_now = _resolve_now(now)
@@ -1878,8 +1893,35 @@ class SqliteStore:
         has_more = len(rows) > validated_limit
         selected_rows = rows[:validated_limit]
 
+        volume_by_chat: dict[int, tuple[int, int | None]] = {}
+        if validated_volume_window_days is not None and selected_rows:
+            # Cadence Protocol v1.5 §4.2, §5: single grouped SQL aggregation across all non-deleted origins.
+            cutoff_ts = current_now - validated_volume_window_days * 86400
+            page_chat_ids = [int(row["chat_id"]) for row in selected_rows]
+            placeholders = ", ".join("?" for _ in page_chat_ids)
+            volume_sql = f"""
+            SELECT
+                chat_id,
+                COALESCE(SUM(LENGTH(COALESCE(text, ''))), 0) AS volume_chars,
+                MIN(msg_id) AS volume_min_msg_id
+            FROM messages
+            WHERE chat_id IN ({placeholders})
+              AND deleted_at IS NULL
+              AND timestamp >= ?
+            GROUP BY chat_id
+            """
+            async with conn.execute(volume_sql, [*page_chat_ids, cutoff_ts]) as cur:
+                volume_rows = await cur.fetchall()
+            for vrow in volume_rows:
+                v_min = vrow["volume_min_msg_id"]
+                volume_by_chat[int(vrow["chat_id"])] = (
+                    int(vrow["volume_chars"]),
+                    int(v_min) if v_min is not None else None,
+                )
+
         dialogs: list[InboxDialogSummary] = []
         for row in selected_rows:
+            chat_id = int(row["chat_id"])
             last_message_at = row["last_message_at"]
             last_message_outgoing = (
                 bool(row["last_message_outgoing"])
@@ -1896,7 +1938,7 @@ class SqliteStore:
                     else None
                 )
                 msg_stub = MessageRecord(
-                    chat_id=row["chat_id"],
+                    chat_id=chat_id,
                     msg_id=1,
                     is_outgoing=bool(row["last_message_outgoing"]),
                     origin=last_message_origin or "unknown",
@@ -1908,9 +1950,17 @@ class SqliteStore:
                 )
                 preview = _truncate_preview(msg_stub.rendered_text(), validated_preview_chars)
 
+            if validated_volume_window_days is not None:
+                volume_chars: int | None
+                volume_min_msg_id: int | None
+                volume_chars, volume_min_msg_id = volume_by_chat.get(chat_id, (0, None))
+            else:
+                volume_chars = None
+                volume_min_msg_id = None
+
             dialogs.append(
                 InboxDialogSummary(
-                    chat_id=row["chat_id"],
+                    chat_id=chat_id,
                     display_name=row["display_name"],
                     username=row["username"],
                     unread_count=int(row["unread_count"]),
@@ -1923,6 +1973,8 @@ class SqliteStore:
                     last_message_outgoing=last_message_outgoing,
                     last_message_origin=last_message_origin,
                     last_message_preview=preview,
+                    volume_chars=volume_chars,
+                    volume_min_msg_id=volume_min_msg_id,
                 )
             )
 

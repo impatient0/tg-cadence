@@ -7,6 +7,7 @@ import contextlib
 import heapq
 import json
 import random
+import time
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3865,6 +3866,160 @@ async def test_mcp_ro_get_pacing_history_end_to_end(tmp_path: Path) -> None:
                 assert [c["chat_id"] for c in scoped_res.structured_content["chats"]] == [101]
 
     # 4. Zero MTProto calls / zero backfill / zero read receipts (enforced by _SpyNoIoAdapter)
+
+
+async def test_mcp_ro_get_inbox_status_volume_window_days(tmp_path: Path) -> None:
+    """Verify /mcp/ro get_inbox_status volume_window_days opt-in aggregation and bounds validation."""
+    settings = _make_settings(tmp_path)
+    now = int(time.time())
+
+    class _StubPresenceAdapter:
+        owner_user_id = OWNER_ID
+        owner_status = "offline"
+        owner_active_recently = False
+
+        def get_peer_presence(self, chat_id: int) -> tuple[str, int | None]:
+            return ("online", now) if chat_id == 101 else ("offline", None)
+
+        def is_typing(self, chat_id: int) -> bool:
+            return False
+
+        def human_active_in_chat_recently(self, chat_id: int) -> bool:
+            return False
+
+    adapter = _StubPresenceAdapter()
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=now - 20_000)
+        await store.upsert_contact(102, display_name="QuietBob", now=now - 20_000)
+
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=1,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="too old",
+                    timestamp=now - 10 * 86400,
+                    ingested_at=now - 10 * 86400,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=2,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="hello",
+                    timestamp=now - 500,
+                    ingested_at=now - 500,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=3,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="human",
+                    text="hi!",
+                    timestamp=now - 400,
+                    ingested_at=now - 400,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=4,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="daemon",
+                    text="yo",
+                    timestamp=now - 300,
+                    ingested_at=now - 300,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=5,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="unknown",
+                    text="ok",
+                    timestamp=now - 200,
+                    ingested_at=now - 200,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=6,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="gone",
+                    timestamp=now - 100,
+                    deleted_at=now - 50,
+                    ingested_at=now - 100,
+                ),
+                MessageRecord(
+                    chat_id=102,
+                    msg_id=1,
+                    sender_id=102,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="stale bob",
+                    timestamp=now - 20 * 86400,
+                    ingested_at=now - 20 * 86400,
+                ),
+            ]
+        )
+
+        app = create_asgi_app(settings, store, adapter=adapter)  # type: ignore[arg-type]
+        wild_ro = mint_token(MCP_SECRET, "*", "ro")
+
+        async with app.router.lifespan_context(app):
+            async with _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro:
+                listed = await sess_ro.list_tools()
+                by_name = {t.name: t for t in listed.tools}
+                assert "volume_window_days" in by_name["get_inbox_status"].input_schema["properties"]
+
+                # Omitted / null volume_window_days skips aggregation and returns null fields.
+                for args in ({}, {"volume_window_days": None}):
+                    res_none = await sess_ro.call_tool("get_inbox_status", args)
+                    assert not res_none.is_error
+                    for dialog in res_none.structured_content["dialogs"]:
+                        assert dialog["volume_chars"] is None
+                        assert dialog["volume_min_msg_id"] is None
+
+                # Valid volume_window_days=7 aggregates all non-deleted origins in window.
+                res_7 = await sess_ro.call_tool(
+                    "get_inbox_status", {"volume_window_days": 7}
+                )
+                assert not res_7.is_error
+                by_id = {d["chat_id"]: d for d in res_7.structured_content["dialogs"]}
+                assert by_id[101]["online_status"] == "online"
+                assert by_id[101]["last_seen"] == now
+                assert by_id[101]["volume_chars"] == 12
+                assert by_id[101]["volume_min_msg_id"] == 2
+                assert by_id[102]["volume_chars"] == 0
+                assert by_id[102]["volume_min_msg_id"] is None
+
+                # Boundary valid values (1 and 90).
+                res_1 = await sess_ro.call_tool(
+                    "get_inbox_status", {"volume_window_days": 1}
+                )
+                assert not res_1.is_error
+                res_90 = await sess_ro.call_tool(
+                    "get_inbox_status", {"volume_window_days": 90}
+                )
+                assert not res_90.is_error
+                by_id_90 = {d["chat_id"]: d for d in res_90.structured_content["dialogs"]}
+                assert by_id_90[101]["volume_chars"] == 19
+                assert by_id_90[101]["volume_min_msg_id"] == 1
+                assert by_id_90[102]["volume_chars"] == 9
+                assert by_id_90[102]["volume_min_msg_id"] == 1
+
+                # Invalid values rejected with MCP tool error.
+                for bad_val in (0, -1, 91, True, False, 7.5, "7"):
+                    err = await sess_ro.call_tool(
+                        "get_inbox_status", {"volume_window_days": bad_val}
+                    )
+                    assert err.is_error
 
 
 @pytest.mark.asyncio

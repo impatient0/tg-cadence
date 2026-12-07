@@ -2455,3 +2455,115 @@ async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
         res = await store.read_chat(101)
         assert res.active_outbound_job is not None
         assert res.active_outbound_job.job_id == "mark-queued-newest"
+
+
+async def test_get_inbox_status_volume_window_days() -> None:
+    now = 2_000_000
+    cutoff = now - 7 * 86400
+
+    async with SqliteStore(":memory:") as store:
+        await store.upsert_contact(101, display_name="Active Mix", now=100)
+        await store.upsert_contact(102, display_name="Media Only", now=100)
+        await store.upsert_contact(103, display_name="Quiet Window", now=100)
+        await store.upsert_contact(104, display_name="Empty Chat", now=100)
+        await store.upsert_contact(100, display_name="Page Two Only", now=100)
+
+        await store.upsert_messages(
+            [
+                # 101: outside window + all 4 origins + media-only + soft-deleted
+                _msg(101, 1, is_outgoing=False, origin="peer", text="outside", timestamp=cutoff - 1),
+                _msg(101, 2, is_outgoing=False, origin="peer", text="12345", timestamp=cutoff),
+                _msg(101, 3, is_outgoing=True, origin="human", text="abc", timestamp=cutoff + 100),
+                _msg(101, 4, is_outgoing=True, origin="daemon", text="de", timestamp=cutoff + 200),
+                _msg(101, 5, is_outgoing=True, origin="unknown", text="fghi", timestamp=cutoff + 300),
+                _msg(
+                    101,
+                    6,
+                    is_outgoing=False,
+                    origin="peer",
+                    text=None,
+                    media_type="voice",
+                    media_meta=MediaMetadata(duration_sec=5.0),
+                    timestamp=cutoff + 400,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=7,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="deleted!",
+                    timestamp=cutoff + 500,
+                    deleted_at=cutoff + 550,
+                    ingested_at=cutoff + 500,
+                ),
+                # 102: media-only in window -> volume_chars=0, volume_min_msg_id=10
+                _msg(
+                    102,
+                    10,
+                    is_outgoing=False,
+                    origin="peer",
+                    text=None,
+                    media_type="photo",
+                    timestamp=cutoff + 50,
+                ),
+                # 103: old non-deleted + soft-deleted in window -> 0 / None
+                _msg(103, 20, is_outgoing=False, origin="peer", text="old msg", timestamp=cutoff - 10),
+                MessageRecord(
+                    chat_id=103,
+                    msg_id=21,
+                    sender_id=999,
+                    is_outgoing=True,
+                    origin="human",
+                    text="deleted in window",
+                    timestamp=cutoff + 25,
+                    deleted_at=cutoff + 30,
+                    ingested_at=cutoff + 25,
+                ),
+            ]
+        )
+
+        executed_calls: list[tuple[str, Any]] = []
+        orig_execute = store.connection.execute
+
+        def _spy_execute(sql: str, parameters: Any = ()) -> Any:
+            executed_calls.append((sql, list(parameters) if parameters is not None else []))
+            return orig_execute(sql, parameters)
+
+        store.connection.execute = _spy_execute  # type: ignore[method-assign]
+
+        # 1. Omitted volume_window_days skips volume query and leaves fields None.
+        without_vol = await store.get_inbox_status(limit=4, now=now)
+        assert not any("GROUP BY chat_id" in sql for sql, _ in executed_calls)
+        assert [d.chat_id for d in without_vol.dialogs] == [101, 102, 103, 104]
+        assert all(d.volume_chars is None and d.volume_min_msg_id is None for d in without_vol.dialogs)
+
+        # 2. volume_window_days=7 runs exactly one grouped SQL query for the page's chat_ids.
+        executed_calls.clear()
+        with_vol = await store.get_inbox_status(limit=4, volume_window_days=7, now=now)
+        group_queries = [(sql, params) for sql, params in executed_calls if "GROUP BY chat_id" in sql]
+        assert len(group_queries) == 1
+        assert group_queries[0][1] == [101, 102, 103, 104, cutoff]
+
+        by_id = {d.chat_id: d for d in with_vol.dialogs}
+        assert by_id[101].volume_chars == 14
+        assert by_id[101].volume_min_msg_id == 2
+        assert by_id[102].volume_chars == 0
+        assert by_id[102].volume_min_msg_id == 10
+        assert by_id[103].volume_chars == 0
+        assert by_id[103].volume_min_msg_id is None
+        assert by_id[104].volume_chars == 0
+        assert by_id[104].volume_min_msg_id is None
+
+        # 3. Boundary values [1, 90] succeed; invalid values raise ValueError.
+        res_1 = await store.get_inbox_status(chat_ids=[101], volume_window_days=1, now=now)
+        assert res_1.dialogs[0].volume_chars == 0
+        assert res_1.dialogs[0].volume_min_msg_id is None
+
+        res_90 = await store.get_inbox_status(chat_ids=[101], volume_window_days=90, now=now)
+        assert res_90.dialogs[0].volume_chars == 21
+        assert res_90.dialogs[0].volume_min_msg_id == 1
+
+        for bad_days in (0, -1, 91, True, False, 7.5, "7"):
+            with pytest.raises(ValueError, match="volume_window_days"):
+                await store.get_inbox_status(volume_window_days=bad_days, now=now)  # type: ignore[arg-type]
