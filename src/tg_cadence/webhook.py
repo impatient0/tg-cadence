@@ -628,11 +628,14 @@ class WebhookDispatcher:
 
         raw_body = payload.model_dump_json().encode("utf-8")
         lock = self._daemon_activity_locks.setdefault(target_chat_id, asyncio.Lock())
+        # Cadence Protocol v1.5 §3.4: Best-effort observability push — single attempt (max_retries=0)
+        # so unreachable receivers never accumulate multi-second exponential-backoff retry storms.
         self._spawn_delivery_task(
             target_chat_id,
             "daemon_activity",
             raw_body,
             chat_lock=lock,
+            max_retries=0,
         )
         return True
 
@@ -671,6 +674,7 @@ class WebhookDispatcher:
         raw_body: bytes,
         *,
         chat_lock: asyncio.Lock | None = None,
+        max_retries: int | None = None,
     ) -> None:
         if self._closing:
             return
@@ -687,9 +691,21 @@ class WebhookDispatcher:
                     async with chat_lock:
                         if self._closing:
                             return
-                        await self._post_with_retries(chat_id, raw_body, signature, webhook_secret)
+                        await self._post_with_retries(
+                            chat_id,
+                            raw_body,
+                            signature,
+                            webhook_secret,
+                            max_retries=max_retries,
+                        )
                 else:
-                    await self._post_with_retries(chat_id, raw_body, signature, webhook_secret)
+                    await self._post_with_retries(
+                        chat_id,
+                        raw_body,
+                        signature,
+                        webhook_secret,
+                        max_retries=max_retries,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -709,14 +725,17 @@ class WebhookDispatcher:
         raw_body: bytes,
         signature: str,
         webhook_secret: bytes,
+        *,
+        max_retries: int | None = None,
     ) -> bool:
         webhook_url = self.settings.webhook_url
         if webhook_url is None:
             return False
 
         client = self._ensure_http_client()
+        effective_max_retries = self._max_retries if max_retries is None else max_retries
 
-        for attempt in range(self._max_retries + 1):
+        for attempt in range(effective_max_retries + 1):
             if self._closing:
                 return False
 
@@ -754,13 +773,20 @@ class WebhookDispatcher:
             except httpx.HTTPError as exc:
                 failure_desc = type(exc).__name__
 
-            if attempt >= self._max_retries:
-                logger.error(
-                    "Webhook delivery failed after %s attempt(s) for chat_id=%s (%s)",
-                    attempt + 1,
-                    chat_id,
-                    failure_desc,
-                )
+            if attempt >= effective_max_retries:
+                if effective_max_retries == 0:
+                    logger.debug(
+                        "Best-effort webhook delivery failed for chat_id=%s (%s); not retrying",
+                        chat_id,
+                        failure_desc,
+                    )
+                else:
+                    logger.error(
+                        "Webhook delivery failed after %s attempt(s) for chat_id=%s (%s)",
+                        attempt + 1,
+                        chat_id,
+                        failure_desc,
+                    )
                 return False
 
             backoff = self._retry_base_delay_sec * (2**attempt)
@@ -770,7 +796,7 @@ class WebhookDispatcher:
                 failure_desc,
                 backoff,
                 attempt + 1,
-                self._max_retries,
+                effective_max_retries,
             )
             await self._sleep(backoff)
 

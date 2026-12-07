@@ -1811,13 +1811,12 @@ async def test_v15_daemon_activity_webhook_v2_signature_suppression_latest_msg_i
                     assert hold_events[0]["viewport_hold_remaining_sec"] is not None
                     assert hold_events[0]["viewport_hold_remaining_sec"] > 0.0
 
-                    # 4. Webhook HTTP 502 failures are best-effort and never raise or block callers.
+                    # 4. Webhook HTTP 502 failures are single-attempt best-effort (no exponential backoff retry storm).
                     captured.clear()
                     fail_mode = True
                     assert await dispatcher.emit_daemon_activity(PEER_ID, latest_msg_id=406) is True
-                    await clock.advance(0.1)
                     await dispatcher.wait_for_idle()
-                    assert len(captured) == 2  # initial + 1 retry
+                    assert len(captured) == 1  # single best-effort attempt, zero retries
             finally:
                 await humanizer.close()
         finally:
