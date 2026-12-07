@@ -936,6 +936,7 @@ class Humanizer:
         self._focus_waiters: deque[tuple[int, asyncio.Future[None]]] = deque()
         self._handlers: dict[str, JobHandler] = {}
         self._job_presence_opts: dict[str, _JobPresenceOptions] = {}
+        self._job_enqueued_peer_seq: dict[str, int] = {}
         self._pending_offline_delay_sec: float | None = None
         self._teardown_task: asyncio.Task[None] | None = None
         self._started = False
@@ -1425,6 +1426,9 @@ class Humanizer:
             if reply_to_msg_id <= 0:
                 raise ValueError("reply_to_msg_id must be a positive integer")
 
+        existing_state = self._chats.get(chat_id)
+        enqueued_peer_seq = existing_state.peer_msg_seq if existing_state is not None else 0
+
         await self.check_write_policy(chat_id)
 
         now_ts = self._now_ts()
@@ -1463,6 +1467,8 @@ class Humanizer:
         state = self._get_or_create_chat(chat_id)
         if state.active_job is None and not state.queue:
             state.clear_hard_interrupt()
+        if job.job_type == "send_message":
+            self._job_enqueued_peer_seq[job.job_id] = enqueued_peer_seq
         state.queue.append(job)
         queue_position = len(state.queue) + (1 if state.active_job is not None else 0)
         state.queue_ready.set()
@@ -1757,6 +1763,41 @@ class Humanizer:
             wait_for_active=wait_for_active,
         )
 
+    async def _record_peer_message_and_abort_stale_queued(
+        self,
+        state: _ChatWorkerState,
+    ) -> None:
+        """Advance peer_msg_seq and deterministically abort stale queued send_message jobs (ADR 0004)."""
+        state.record_peer_message()
+        stale_send_jobs: list[OutboundJobRecord] = []
+        if state.queue:
+            remaining: deque[OutboundJobRecord] = deque()
+            for queued_job in state.queue:
+                if queued_job.job_type == "send_message":
+                    enqueued_seq = self._job_enqueued_peer_seq.get(queued_job.job_id)
+                    if enqueued_seq is not None and state.peer_msg_seq > enqueued_seq:
+                        self._job_enqueued_peer_seq.pop(queued_job.job_id, None)
+                        self._job_presence_opts.pop(queued_job.job_id, None)
+                        stale_send_jobs.append(queued_job)
+                        continue
+                remaining.append(queued_job)
+            if stale_send_jobs:
+                state.queue = remaining
+
+        if not stale_send_jobs:
+            return
+
+        now_ts = self._now_ts()
+        for stale_job in stale_send_jobs:
+            if self._closing or state.hard_interrupt_status is not None:
+                break
+            await self.store.update_outbound_job(
+                stale_job.job_id,
+                status="aborted_new_message",
+                sent_msg_ids=[],
+                updated_at=now_ts,
+            )
+
     async def on_peer_message(self, chat_id: int, message: MessageRecord) -> None:
         """TelegramAdapter callback notifying active per-chat workers and live viewports of a peer message."""
         state = self._chats.get(chat_id)
@@ -1777,7 +1818,7 @@ class Humanizer:
                     message.msg_id,
                 )
                 self._ensure_reactive_ack_task(state)
-        state.record_peer_message()
+        await self._record_peer_message_and_abort_stale_queued(state)
 
     async def on_peer_message_edited(
         self,
@@ -1790,7 +1831,7 @@ class Humanizer:
         state = self._chats.get(chat_id)
         if state is None:
             return
-        state.record_peer_message()
+        await self._record_peer_message_and_abort_stale_queued(state)
 
     async def on_human_takeover(self, chat_id: int, trigger_reason: str) -> None:
         """TelegramAdapter callback unconditionally aborting active/queued jobs on owner activity."""
@@ -1813,6 +1854,7 @@ class Humanizer:
         while state.queue:
             queued_job = state.queue.popleft()
             self._job_presence_opts.pop(queued_job.job_id, None)
+            self._job_enqueued_peer_seq.pop(queued_job.job_id, None)
             updated = await self.store.update_outbound_job(
                 queued_job.job_id,
                 status=status,
@@ -1981,6 +2023,7 @@ class Humanizer:
         state.active_job = job
         state.active_job_done.clear()
         presence_opts = self._job_presence_opts.pop(job.job_id, _JobPresenceOptions())
+        enqueued_peer_seq = self._job_enqueued_peer_seq.pop(job.job_id, None)
         hold_in_chat_sec = presence_opts.hold_in_chat_sec
         offline_delay_sec = presence_opts.offline_delay_sec
         start_typing = presence_opts.start_typing
@@ -1995,6 +2038,19 @@ class Humanizer:
 
         try:
             try:
+                if self._closing:
+                    raise _JobAborted("cancelled", "Cancelled during humanizer shutdown")
+                if state.hard_interrupt_status is not None:
+                    raise _JobAborted(state.hard_interrupt_status, state.hard_interrupt_error)
+                # ADR 0004: Queued send_message jobs that have not started yet abort deterministically
+                # if any peer message arrived after enqueue, never entering in_chat or typing.
+                if (
+                    job.job_type == "send_message"
+                    and enqueued_peer_seq is not None
+                    and state.peer_msg_seq > enqueued_peer_seq
+                ):
+                    raise _JobAborted("aborted_new_message")
+
                 # Hand off seamlessly to send_message without cancel flicker; cancel pre-send typing for other jobs.
                 await self._cancel_pre_send_typing(
                     state,

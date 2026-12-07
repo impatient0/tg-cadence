@@ -2562,3 +2562,140 @@ async def test_mark_as_read_viewport_close_paths_cancel_pending_typing_delay() -
         await humanizer.close()
         await adapter.close()
         await store.close()
+
+
+async def test_queued_send_message_aborts_deterministically_on_peer_message() -> None:
+    # Even with patience=0.0, a queued send_message (not yet started) must deterministically abort
+    # when a peer message arrives, without starting typing or sending bubbles, while active Job 1 completes.
+    clock, client, store, adapter, humanizer = await _build_stack(default_typing_patience=0.0)
+    try:
+        await _seed_contact(store, clock, PEER_ID)
+        await humanizer.start()
+
+        # Job 1: 25 chars at 450 cpm => 3.333s typing, patience=0.0 so Job 1 will complete normally.
+        r1 = await humanizer.enqueue_send_message(
+            PEER_ID, "a" * 25, mark_read=False, patience=0.0
+        )
+        await clock.advance(0.75)
+        assert len(client.typing_events) == 1
+
+        # Job 2 queued behind active Job 1.
+        r2 = await humanizer.enqueue_send_message(
+            PEER_ID, ["queued bubble 1", "queued bubble 2"], mark_read=False, patience=0.0
+        )
+        assert r2.queue_position == 2
+
+        # Advance wall_time by +1s while Job 1 is still typing, then peer sends a new message.
+        await clock.advance(1.1)
+        await _emit_peer_message(adapter, clock, PEER_ID, 200, "Wait, ignore my earlier text")
+        await clock.flush()
+
+        # Job 2 aborts immediately on peer message (available immediately for webhook get_last_aborted_draft).
+        j2_immediate = await store.get_outbound_job(r2.job_id)
+        assert j2_immediate is not None
+        assert j2_immediate.status == "aborted_new_message"
+        assert j2_immediate.sent_msg_ids == []
+
+        draft_immediate = await store.get_last_aborted_draft(PEER_ID)
+        assert draft_immediate is not None
+        assert draft_immediate.job_id == r2.job_id
+        assert draft_immediate.status == "aborted_new_message"
+        assert draft_immediate.sent_bubbles == []
+        assert draft_immediate.unsent_bubbles == ["queued bubble 1", "queued bubble 2"]
+
+        # Job 1 finishes its in-progress delivery later with a newer updated_at timestamp.
+        await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
+        await clock.flush()
+
+        j1 = await store.get_outbound_job(r1.job_id)
+        j2 = await store.get_outbound_job(r2.job_id)
+        assert j1 is not None and j1.status == "sent"
+        assert j2 is not None and j2.status == "aborted_new_message"
+        assert j2.sent_msg_ids == []
+        assert [m["text"] for m in client.sent_messages] == ["a" * 25]
+        # Job 2 never entered typing or sent any bubbles.
+        assert [kind for kind, _, _ in client.typing_events] == ["typing"]
+
+        # Already-in_progress Job 1 completing after Job 2 aborted must NOT mask Job 2's aborted draft.
+        draft_after = await store.get_last_aborted_draft(PEER_ID)
+        assert draft_after is not None
+        assert draft_after.job_id == r2.job_id
+        assert draft_after.status == "aborted_new_message"
+        assert draft_after.sent_bubbles == []
+        assert draft_after.unsent_bubbles == ["queued bubble 1", "queued bubble 2"]
+
+        read_resp = await store.read_chat(PEER_ID, now=int(clock.wall_time()))
+        assert read_resp.last_aborted_draft == draft_after
+
+        # A subsequent send_message job completing after the abort supersedes last_aborted_draft cleanly.
+        r3 = await humanizer.enqueue_send_message(PEER_ID, "fresh reply", mark_read=False)
+        await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=10.0)
+        await clock.flush()
+        j3 = await store.get_outbound_job(r3.job_id)
+        assert j3 is not None and j3.status == "sent"
+        assert await store.get_last_aborted_draft(PEER_ID) is None
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_queued_send_message_dequeue_guard_and_in_progress_patience_regression() -> None:
+    # 1. Belt-and-suspenders dequeue guard in _execute_job aborts stale queued send_message
+    #    even if peer_msg_seq advances without draining state.queue first.
+    clock, client, store, adapter, humanizer = await _build_stack(default_typing_patience=0.0)
+    try:
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi")])
+        await humanizer.start()
+
+        # Enqueue Job 1 (mark_as_read) and Job 2 (send_message).
+        r1 = await humanizer.enqueue_mark_as_read(PEER_ID, 10)
+        r2 = await humanizer.enqueue_send_message(
+            PEER_ID, ["stale queued"], mark_read=False, patience=0.0
+        )
+        # Simulate peer_msg_seq advancing directly while Job 2 sits in state.queue.
+        humanizer._chats[PEER_ID].record_peer_message()
+
+        await clock.advance_until(
+            lambda: (j1 := humanizer._chats[PEER_ID].active_job) is None
+            and len(humanizer._chats[PEER_ID].queue) == 0,
+            max_time=5.0,
+        )
+        await clock.flush()
+
+        j1 = await store.get_outbound_job(r1.job_id)
+        j2 = await store.get_outbound_job(r2.job_id)
+        assert j1 is not None and j1.status == "completed"
+        assert j2 is not None and j2.status == "aborted_new_message"
+        assert j2.sent_msg_ids == []
+        assert client.sent_messages == []
+        assert client.typing_events == []
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+    # 2. Regression: an already-in_progress send_message job continues to use probabilistic patience.
+    #    With patience=0.85 and rng roll 0.90 >= 0.85, the active job survives and sends.
+    rng = ScriptedRandom(random_values=[0.90])
+    clock2, client2, store2, adapter2, humanizer2 = await _build_stack(
+        rng=rng, default_typing_patience=0.85
+    )
+    try:
+        await _seed_contact(store2, clock2, PEER_ID)
+        await humanizer2.start()
+
+        r_active = await humanizer2.enqueue_send_message(
+            PEER_ID, "a" * 25, mark_read=False, patience=0.85
+        )
+        await clock2.advance(0.75)
+        await _emit_peer_message(adapter2, clock2, PEER_ID, 201, "minor interjection")
+        await clock2.advance_until(lambda: len(client2.sent_messages) == 1, max_time=10.0)
+
+        active_job = await store2.get_outbound_job(r_active.job_id)
+        assert active_job is not None and active_job.status == "sent"
+        assert [m["text"] for m in client2.sent_messages] == ["a" * 25]
+    finally:
+        await humanizer2.close()
+        await adapter2.close()
+        await store2.close()
