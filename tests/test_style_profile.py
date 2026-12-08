@@ -1,4 +1,4 @@
-"""Comprehensive tests for M4.1 per-dialog authentic style grounding (StyleProfile)."""
+"""Comprehensive tests for Cadence Protocol v1.7 mechanical per-dialog StyleProfile."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import heapq
 import json
-import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -26,6 +25,7 @@ from tg_cadence.models import (
     IMMUTABLE_DENYLIST_CHAT_IDS,
     MediaMetadata,
     MessageOrigin,
+    MessageReaction,
     MessageRecord,
     OutboundBubble,
     OutboundJobRecord,
@@ -53,6 +53,8 @@ def _msg(
     ts: int = NOW - 100,
     media_type: str | None = None,
     media_meta: MediaMetadata | None = None,
+    reply_to_msg_id: int | None = None,
+    reactions: list[MessageReaction] | None = None,
 ) -> MessageRecord:
     return MessageRecord(
         chat_id=chat_id,
@@ -63,14 +65,19 @@ def _msg(
         text=text,
         media_type=media_type,
         media_meta=media_meta,
+        reply_to_msg_id=reply_to_msg_id,
+        reactions=reactions or [],
         timestamp=ts,
         ingested_at=ts,
     )
 
 
-def _assert_no_raw_decimals(descriptors: list[str]) -> None:
-    for desc in descriptors:
-        assert not re.search(r"\d+\.\d+", desc), f"Unexpected raw decimal in descriptor: {desc!r}"
+def _owner_texts(snippet: Any) -> list[str]:
+    return [m.text for m in snippet.messages if m.role == "owner" and m.text is not None]
+
+
+def _peer_texts(snippet: Any) -> list[str]:
+    return [m.text for m in snippet.messages if m.role == "peer" and m.text is not None]
 
 
 class _FakeClock:
@@ -219,7 +226,8 @@ async def test_style_profile_denylist_scoping_and_anti_collapse(tmp_path: Path) 
         profile = await store.get_style_profile(CHAT_ID, now=NOW)
         assert profile is not None
         assert profile.sample_size_turns == 3
-        sampled_texts = [b for t in profile.sample_turns for b in t.owner_bubbles]
+        assert profile.latest_owner_msg_id == 6
+        sampled_texts = [t for c in profile.candidates for t in _owner_texts(c)]
         assert sampled_texts == ["authentic one", "authentic two", "authentic three"]
         assert profile.top_emojis == []
 
@@ -229,14 +237,15 @@ async def test_style_profile_excludes_soft_deleted_messages_when_column_exists(t
     async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
         await store.upsert_messages(
             [
-                _msg(CHAT_ID, 1, is_outgoing=True, origin="human", text="kept one", ts=NOW - 400),
-                _msg(CHAT_ID, 2, is_outgoing=True, origin="human", text="deleted two", ts=NOW - 300),
-                _msg(CHAT_ID, 3, is_outgoing=True, origin="human", text="kept three", ts=NOW - 200),
-                _msg(CHAT_ID, 4, is_outgoing=True, origin="human", text="kept four", ts=NOW - 100),
+                _msg(CHAT_ID, 1, is_outgoing=False, origin="peer", text="deleted peer", ts=NOW - 410),
+                _msg(CHAT_ID, 2, is_outgoing=True, origin="human", text="kept one", ts=NOW - 400),
+                _msg(CHAT_ID, 3, is_outgoing=True, origin="human", text="deleted two", ts=NOW - 300),
+                _msg(CHAT_ID, 4, is_outgoing=True, origin="human", text="kept three", ts=NOW - 200),
+                _msg(CHAT_ID, 5, is_outgoing=True, origin="human", text="kept four", ts=NOW - 100),
             ]
         )
         await store.connection.execute(
-            "UPDATE messages SET deleted_at = ? WHERE chat_id = ? AND msg_id = 2",
+            "UPDATE messages SET deleted_at = ? WHERE chat_id = ? AND msg_id IN (1, 3)",
             (NOW - 50, CHAT_ID),
         )
         await store.connection.commit()
@@ -244,9 +253,11 @@ async def test_style_profile_excludes_soft_deleted_messages_when_column_exists(t
         profile = await store.get_style_profile(CHAT_ID, now=NOW)
         assert profile is not None
         assert profile.sample_size_turns == 3
-        sampled_texts = [b for t in profile.sample_turns for b in t.owner_bubbles]
+        assert profile.latest_owner_msg_id == 5
+        sampled_texts = [t for c in profile.candidates for t in _owner_texts(c)]
         assert "deleted two" not in sampled_texts
         assert sampled_texts == ["kept one", "kept three", "kept four"]
+        assert all(_peer_texts(c) == [] for c in profile.candidates)
 
 
 async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_300_cap(tmp_path: Path) -> None:
@@ -273,7 +284,8 @@ async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_300_cap(t
         dormant_profile = await store.get_style_profile(CHAT_ID, lookback_days=180, now=NOW)
         assert dormant_profile is not None
         assert dormant_profile.sample_size_turns == 3
-        dormant_texts = [b for t in dormant_profile.sample_turns for b in t.owner_bubbles]
+        assert dormant_profile.latest_owner_msg_id == 6
+        dormant_texts = [t for c in dormant_profile.candidates for t in _owner_texts(c)]
         assert dormant_texts == ["dormant 1", "dormant 2", "recent 1"]
 
         # Add 2 more turns inside 180d -> primary 180d window now has 3 turns, so dormant 200d+ turns are NOT sampled.
@@ -286,7 +298,8 @@ async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_300_cap(t
         primary_profile = await store.get_style_profile(CHAT_ID, lookback_days=180, now=NOW)
         assert primary_profile is not None
         assert primary_profile.sample_size_turns == 3
-        primary_texts = [b for t in primary_profile.sample_turns for b in t.owner_bubbles]
+        assert primary_profile.latest_owner_msg_id == 8
+        primary_texts = [t for c in primary_profile.candidates for t in _owner_texts(c)]
         assert primary_texts == ["recent 1", "recent 2", "recent 3"]
 
     # Verify 300-message scan cap in a fresh chat.
@@ -307,11 +320,15 @@ async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_300_cap(t
         capped = await store.get_style_profile(CHAT_ID, lookback_days=180, now=NOW)
         assert capped is not None
         assert capped.sample_size_turns == 300
-        sampled_texts = [b for t in capped.sample_turns for b in t.owner_bubbles]
+        assert capped.latest_owner_msg_id == 350
+        assert len(capped.candidates) == 40
+        sampled_texts = [t for c in capped.candidates for t in _owner_texts(c)]
         assert all(int(text.split()[1]) >= 51 for text in sampled_texts)
 
 
-async def test_style_profile_turn_segmentation_peer_prompts_and_stratified_dedup(tmp_path: Path) -> None:
+async def test_style_profile_gap_bounded_peer_bursts_quote_replies_and_stratification(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "turns.db"
     async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
         long_prompt = (
@@ -321,38 +338,91 @@ async def test_style_profile_turn_segmentation_peer_prompts_and_stratified_dedup
 
         await store.upsert_messages(
             [
-                # Turn 1: standalone owner opener (first message in dialog) with 2 bubbles (<60s apart)
-                _msg(CHAT_ID, 1, is_outgoing=True, origin="human", text="yo", ts=NOW - 5000),
-                _msg(CHAT_ID, 2, is_outgoing=True, origin="human", text="quick question", ts=NOW - 4960),
-                # Non-text peer photo followed by Turn 2 -> peer_prompt must be None
-                _msg(CHAT_ID, 3, is_outgoing=False, origin="peer", text=None, media_type="photo", ts=NOW - 4500),
-                _msg(CHAT_ID, 4, is_outgoing=True, origin="human", text="looks clean", ts=NOW - 4450),
-                # Intervening peer text splits Turn 3 even within 60s, and truncates long_prompt <= 80 chars
-                _msg(CHAT_ID, 5, is_outgoing=False, origin="peer", text=long_prompt, ts=NOW - 4420),
-                _msg(CHAT_ID, 6, is_outgoing=True, origin="human", text="yep works for me", ts=NOW - 4400),
-                # >=60s gap starts Turn 4 as standalone owner opener -> peer_prompt must be None
-                _msg(CHAT_ID, 7, is_outgoing=True, origin="human", text="also check email", ts=NOW - 4340),
+                # Turn 1 (first owner turn in window) preceded by a 2-message peer burst within gap
+                _msg(CHAT_ID, 1, is_outgoing=False, origin="peer", text="yo", ts=NOW - 10_030),
+                _msg(CHAT_ID, 2, is_outgoing=False, origin="peer", text="you around?", ts=NOW - 10_015),
+                _msg(CHAT_ID, 3, is_outgoing=True, origin="human", text="yeah", ts=NOW - 10_000),
+                _msg(CHAT_ID, 4, is_outgoing=True, origin="human", text="quick sec", ts=NOW - 9_960),
+                # Non-text peer photo followed by Turn 2 -> media metadata preserved verbatim
+                _msg(CHAT_ID, 5, is_outgoing=False, origin="peer", text=None, media_type="photo", ts=NOW - 8_500),
+                _msg(CHAT_ID, 6, is_outgoing=True, origin="human", text="looks clean", ts=NOW - 8_450),
+                # Full multi-message peer burst with full long_prompt preserved (no 80-char truncation)
+                _msg(CHAT_ID, 7, is_outgoing=False, origin="peer", text=long_prompt, ts=NOW - 8_420),
+                _msg(
+                    CHAT_ID,
+                    8,
+                    is_outgoing=False,
+                    origin="peer",
+                    text=None,
+                    media_type="sticker",
+                    media_meta=MediaMetadata(sticker_emoji="🙏"),
+                    ts=NOW - 8_410,
+                ),
+                _msg(
+                    CHAT_ID,
+                    9,
+                    is_outgoing=True,
+                    origin="human",
+                    text="yep works for me",
+                    reply_to_msg_id=7,
+                    ts=NOW - 8_400,
+                ),
+                # Multi-hour silence (> 1800s default max_prompt_gap_sec) -> Turn 4 must NOT attach old peer msg
+                _msg(CHAT_ID, 10, is_outgoing=False, origin="peer", text="goodnight!", ts=NOW - 7_200),
+                _msg(CHAT_ID, 11, is_outgoing=True, origin="human", text="morning, also check email", ts=NOW - 1_000),
+                # Daemon reply breaks pending peer burst so Turn 5 does NOT attach pre-daemon peer message
+                _msg(CHAT_ID, 12, is_outgoing=False, origin="peer", text="before daemon", ts=NOW - 500),
+                _msg(CHAT_ID, 13, is_outgoing=True, origin="daemon", text="daemon reply", ts=NOW - 490),
+                _msg(CHAT_ID, 14, is_outgoing=True, origin="human", text="human follow-up", ts=NOW - 400),
             ]
         )
         profile = await store.get_style_profile(CHAT_ID, now=NOW)
         assert profile is not None
-        assert profile.sample_size_turns == 4
-        assert len(profile.sample_turns) == 4
-        assert profile.sample_turns[0].peer_prompt is None
-        assert profile.sample_turns[0].owner_bubbles == ["yo", "quick question"]
-        assert profile.sample_turns[1].peer_prompt is None
-        assert profile.sample_turns[1].owner_bubbles == ["looks clean"]
-        assert profile.sample_turns[2].peer_prompt is not None
-        assert len(profile.sample_turns[2].peer_prompt) <= 80
-        assert profile.sample_turns[2].peer_prompt.endswith("...")
-        assert profile.sample_turns[2].owner_bubbles == ["yep works for me"]
-        assert profile.sample_turns[3].peer_prompt is None
-        assert profile.sample_turns[3].owner_bubbles == ["also check email"]
+        assert profile.sample_size_turns == 5
+        assert len(profile.candidates) == 5
 
-    # Recency-weighted stratified sampling (5-8 turns) + trivial single-bubble deduplication
+        s1, s2, s3, s4, s5 = profile.candidates
+        assert [c.snippet_id for c in profile.candidates] == ["s1", "s2", "s3", "s4", "s5"]
+
+        # s1: leading multi-message peer burst attached + multi-bubble owner reply
+        assert s1.kind == "reply"
+        assert [(m.role, m.text) for m in s1.messages] == [
+            ("peer", "yo"),
+            ("peer", "you around?"),
+            ("owner", "yeah"),
+            ("owner", "quick sec"),
+        ]
+
+        # s2: peer photo preserved cleanly
+        assert s2.kind == "reaction_or_short"
+        assert [(m.role, m.media_type, m.text) for m in s2.messages] == [
+            ("peer", "photo", None),
+            ("owner", None, "looks clean"),
+        ]
+
+        # s3: full long peer prompt + sticker_emoji + owner quote_reply
+        assert s3.kind == "quote_reply"
+        assert s3.messages[0].text == long_prompt
+        assert s3.messages[1].media_type == "sticker"
+        assert s3.messages[1].sticker_emoji == "🙏"
+        assert s3.messages[2].text == "yep works for me"
+        assert s3.messages[2].reply_to_msg_id == 7
+
+        # s4: multi-hour silence detaches "goodnight!" -> owner_initiated
+        assert s4.kind == "owner_initiated"
+        assert [(m.role, m.text) for m in s4.messages] == [
+            ("owner", "morning, also check email"),
+        ]
+
+        # s5: daemon intervention excluded & clears pending peer burst
+        assert s5.kind == "owner_initiated"
+        assert [(m.role, m.text) for m in s5.messages] == [
+            ("owner", "human follow-up"),
+        ]
+
+    # Recency-weighted stratified sampling (max_candidates=8) + trivial single-bubble dedup
     db_path2 = tmp_path / "stratified.db"
     async with SqliteStore(db_path2, owner_user_id=OWNER_ID) as store:
-        # 18 turns: many repeated "ок" mixed with varied phrases across older + recent thirds
         turns_data = [
             "ок", "sounds good", "ок", "let me check", "ок", "tomorrow morning",
             "ок", "send the link", "ок", "on my way", "ок", "see you at five",
@@ -366,24 +436,21 @@ async def test_style_profile_turn_segmentation_peer_prompts_and_stratified_dedup
             batch.append(_msg(CHAT_ID, idx * 2, is_outgoing=True, origin="human", text=text, ts=ts))
         await store.upsert_messages(batch)
 
-        profile = await store.get_style_profile(CHAT_ID, now=NOW)
+        profile = await store.get_style_profile(CHAT_ID, now=NOW, max_candidates=8)
         assert profile is not None
         assert profile.sample_size_turns == 18
-        assert 5 <= len(profile.sample_turns) <= 8
-        assert len(profile.sample_turns) == 8
-        sampled_bubbles = [t.owner_bubbles[0] for t in profile.sample_turns]
-        # Duplicate trivial "ок" should appear at most once because enough unique turns exist
+        assert len(profile.candidates) == 8
+        sampled_bubbles = [t for c in profile.candidates for t in _owner_texts(c)]
         assert sampled_bubbles.count("ок") <= 1
-        # Most recent turn is in the recent third (~60% drawn from last 6 turns)
         recent_texts = set(turns_data[-6:])
         recent_sampled_count = sum(1 for text in sampled_bubbles if text in recent_texts)
         assert recent_sampled_count >= 4
 
 
-async def test_style_profile_descriptors_emojis_stickers_and_schema_resilient_reactions(
+async def test_style_profile_metrics_emojis_stickers_and_reaction_hygiene(
     tmp_path: Path,
 ) -> None:
-    # Profile A: bursty, very brief, lowercase, rarely periods, frequent emojis + stickers, NO reactions_json column
+    # Profile A: bursty (3 bubbles/turn), brief, lowercase, 0 periods, frequent emojis + stickers, NO reactions_json
     db_a = tmp_path / "style_a.db"
     async with SqliteStore(db_a, owner_user_id=OWNER_ID) as store:
         msgs: list[MessageRecord] = []
@@ -398,7 +465,7 @@ async def test_style_profile_descriptors_emojis_stickers_and_schema_resilient_re
             mid += 1
             msgs.append(_msg(CHAT_ID, mid, is_outgoing=True, origin="human", text="❤️", ts=base_ts + 10))
             mid += 1
-        # Add 5 owner stickers out of 23 authentic owner messages (>15%) with sticker_emoji that must be ignored
+        # Add 5 owner stickers out of 23 authentic owner messages -> sticker_share = 5/23
         for s_idx in range(5):
             msgs.append(
                 _msg(
@@ -417,21 +484,19 @@ async def test_style_profile_descriptors_emojis_stickers_and_schema_resilient_re
 
         prof_a = await store.get_style_profile(CHAT_ID, now=NOW)
         assert prof_a is not None
-        _assert_no_raw_decimals(prof_a.descriptors)
-        joined_a = " | ".join(prof_a.descriptors).lower()
-        assert "multi-bubble bursts" in joined_a
-        assert "very brief" in joined_a
-        assert "lowercase" in joined_a
-        assert "rarely uses trailing periods" in joined_a
-        assert "frequently uses emojis" in joined_a
-        assert "frequently sends stickers" in joined_a
-        assert "reacts to peer messages" not in joined_a
+        assert prof_a.metrics.mean_bubbles == 3.0
+        assert prof_a.metrics.median_bubble_chars == 6
+        assert prof_a.metrics.lowercase_frac == 1.0
+        assert prof_a.metrics.trailing_period_frac == 0.0
+        assert prof_a.metrics.emoji_rate == 1.0
+        assert prof_a.metrics.sticker_share == pytest.approx(5 / 23, abs=1e-4)
+        assert prof_a.metrics.reaction_rate == 0.0
         assert "🐸" not in prof_a.top_emojis
         assert set(prof_a.top_emojis) == {"😂", "🔥", "❤️"}
         assert prof_a.top_reactions == []
 
-    # Profile B: single-message, detailed (>90 chars), standard capitalization, periods, rare emojis,
-    # no stickers, WITH reactions_json column + completed daemon send_reaction exclusion.
+    # Profile B: single-message, detailed, standard capitalization, periods, rare emojis,
+    # no stickers, WITH reactions_json + completed daemon send_reaction exclusion.
     db_b = tmp_path / "style_b.db"
     async with SqliteStore(db_b, owner_user_id=OWNER_ID) as store:
         long_reply = (
@@ -449,11 +514,10 @@ async def test_style_profile_descriptors_emojis_stickers_and_schema_resilient_re
             )
         await store.upsert_messages(msgs_b)
 
-        # Populate reactions_json on the 6 peer messages:
-        # msg 1, 3, 5 have chosen=true authentic 👍 (3/6 = 50% -> frequently, count=3 >= 2)
-        # msg 7 has chosen=true 🔥 from completed daemon send_reaction job (must be excluded!)
-        # msg 9 has chosen=true 🔥 from cancelled daemon job (NOT completed -> counts as authentic, count=1 < 2)
-        # msg 11 has chosen=false 🎉 (peer reaction, NOT owner -> ignored)
+        # msg 1, 3, 5: authentic chosen=True 👍 (3 + 1 from cancelled job 9 -> 4/6)
+        # msg 7: chosen=True 🔥 from completed daemon send_reaction job (must be excluded from metrics & candidates!)
+        # msg 9: chosen=True 🔥 from cancelled daemon job (NOT completed -> counts as authentic, count=1 < 2)
+        # msg 11: chosen=False 🎉 (peer reaction, NOT owner -> ignored in reaction_rate/top_reactions)
         reaction_updates = {
             1: [{"emoji": "👍", "count": 1, "chosen": True}],
             3: [{"emoji": "👍", "count": 1, "chosen": True}],
@@ -484,33 +548,29 @@ async def test_style_profile_descriptors_emojis_stickers_and_schema_resilient_re
 
         prof_b = await store.get_style_profile(CHAT_ID, now=NOW)
         assert prof_b is not None
-        _assert_no_raw_decimals(prof_b.descriptors)
-        joined_b = " | ".join(prof_b.descriptors).lower()
-        assert "single-message replies" in joined_b
-        assert "detailed and paragraph-style" in joined_b
-        assert "standard sentence capitalization" in joined_b
-        assert "usually ends messages with periods" in joined_b
-        assert "rarely or never uses emojis" in joined_b
-        assert "rarely or never sends stickers" in joined_b
-        assert "frequently reacts to peer messages" in joined_b
+        assert prof_b.metrics.mean_bubbles == 1.0
+        assert prof_b.metrics.median_bubble_chars == len(long_reply)
+        assert prof_b.metrics.lowercase_frac == 0.0
+        assert prof_b.metrics.trailing_period_frac == 1.0
+        assert prof_b.metrics.emoji_rate == 0.0
+        assert prof_b.metrics.sticker_share == 0.0
+        assert prof_b.metrics.reaction_rate == pytest.approx(4 / 6, abs=1e-4)
         assert prof_b.top_reactions == ["👍"]
-        assert "👍" in joined_b
         assert "🔥" not in prof_b.top_reactions
         assert "🎉" not in prof_b.top_reactions
+        # Completed daemon reaction on peer msg 7 must be stripped from candidate reactions
+        msg7 = next(m for c in prof_b.candidates for m in c.messages if m.msg_id == 7)
+        assert msg7.reactions == []
+        # Cancelled daemon reaction on peer msg 9 remains authentic
+        msg9 = next(m for c in prof_b.candidates for m in c.messages if m.msg_id == 9)
+        assert [r.emoji for r in msg9.reactions] == ["🔥"]
 
 
-async def test_style_profile_intermediate_descriptor_bands_and_edge_cases(
+async def test_style_profile_intermediate_metrics_and_non_alpha_edge_cases(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "mid_bands.db"
     async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
-        # 6 turns, 9 bubbles -> mean bubbles/turn = 1.5 (1.25..1.9)
-        # Bubble lengths around ~40-50 chars -> median in 30..90
-        # 3 lowercase + 3 uppercase alphabetic starts -> mixed capitalization (0.5)
-        # 2 trailing periods, 2 ellipses (...), 5 plain -> period_frac = 2/9 = 0.222 (0.15..0.6)
-        # 2 bubbles with multi-codepoint emojis -> emoji_rate = 2/9 = 0.222 (0.05..0.35), © 2026 ignored
-        # 1 sticker out of 10 owner msgs -> sticker_share = 0.10 (0.03..0.15)
-        # 10 peer msgs, 1 chosen reaction -> reaction_rate = 0.10 (0.05..0.25)
         bubbles_per_turn = [
             ["Sounds good, let us check the calendar...", "sounds fine by me © 2026."],
             ["I will send the updated draft shortly..."],
@@ -532,7 +592,6 @@ async def test_style_profile_intermediate_descriptor_bands_and_edge_cases(
                     _msg(CHAT_ID, mid, is_outgoing=True, origin="human", text=text, ts=base_ts + offset * 5)
                 )
                 mid += 1
-        # Add 4 more peer msgs (total 10 peer msgs) and 1 owner sticker (total 10 owner msgs)
         for extra in range(4):
             msgs.append(
                 _msg(CHAT_ID, mid, is_outgoing=False, origin="peer", text=f"extra {extra}", ts=NOW - 1000 + extra * 10)
@@ -543,12 +602,11 @@ async def test_style_profile_intermediate_descriptor_bands_and_edge_cases(
         )
         await store.upsert_messages(msgs)
 
-        # Before setting any reactions_json (all NULL): reaction descriptor must be omitted
+        # Before setting any reactions_json (all NULL): reaction_rate == 0.0
         prof_null_rxn = await store.get_style_profile(CHAT_ID, now=NOW)
         assert prof_null_rxn is not None
-        assert all("reacts" not in d.lower() for d in prof_null_rxn.descriptors)
+        assert prof_null_rxn.metrics.reaction_rate == 0.0
 
-        # Mark 1 of 10 peer msgs with chosen=True and 1 with [] so reaction data exists (rate=0.10)
         await store.connection.execute(
             "UPDATE messages SET reactions_json = ? WHERE chat_id = ? AND msg_id = 1",
             (json.dumps([{"emoji": "❤️", "count": 1, "chosen": True}]), CHAT_ID),
@@ -561,19 +619,16 @@ async def test_style_profile_intermediate_descriptor_bands_and_edge_cases(
 
         prof_mid = await store.get_style_profile(CHAT_ID, now=NOW)
         assert prof_mid is not None
-        _assert_no_raw_decimals(prof_mid.descriptors)
-        joined = " | ".join(prof_mid.descriptors).lower()
-        assert "two sequential bubbles" in joined
-        assert "concise and conversational" in joined
-        assert "mixed capitalization" in joined
-        assert "occasionally uses trailing periods" in joined
-        assert "occasionally uses emojis" in joined
-        assert "occasionally sends stickers" in joined
-        assert "occasionally reacts to peer messages" in joined
+        assert prof_mid.metrics.mean_bubbles == 1.5
+        assert prof_mid.metrics.lowercase_frac == pytest.approx(5 / 9, abs=1e-4)
+        assert prof_mid.metrics.trailing_period_frac == pytest.approx(2 / 9, abs=1e-4)
+        assert prof_mid.metrics.emoji_rate == pytest.approx(2 / 9, abs=1e-4)
+        assert prof_mid.metrics.sticker_share == 0.1
+        assert prof_mid.metrics.reaction_rate == 0.1
         assert set(prof_mid.top_emojis) == {"👍🏽", "👨‍💻"}
         assert prof_mid.top_reactions == []
 
-    # Non-alphabetic bubbles + identical single-bubble turns fallback to target count 8
+    # Non-alphabetic bubbles default lowercase_frac to 0.0
     db_path2 = tmp_path / "non_alpha.db"
     async with SqliteStore(db_path2, owner_user_id=OWNER_ID) as store:
         await store.upsert_messages(
@@ -582,11 +637,11 @@ async def test_style_profile_intermediate_descriptor_bands_and_edge_cases(
                 for i in range(1, 11)
             ]
         )
-        prof_num = await store.get_style_profile(CHAT_ID, now=NOW)
+        prof_num = await store.get_style_profile(CHAT_ID, now=NOW, max_candidates=8)
         assert prof_num is not None
         assert prof_num.sample_size_turns == 10
-        assert len(prof_num.sample_turns) == 8
-        assert all("capitalization" not in d.lower() and "lowercase" not in d.lower() for d in prof_num.descriptors)
+        assert len(prof_num.candidates) == 8
+        assert prof_num.metrics.lowercase_frac == 0.0
 
 
 async def test_mcp_get_style_profile_surfaces_auth_and_read_chat_omission(tmp_path: Path) -> None:
@@ -627,7 +682,10 @@ async def test_mcp_get_style_profile_surfaces_auth_and_read_chat_omission(tmp_pa
                     assert res.structured_content is not None
                     result = res.structured_content["result"]
                     assert result["sample_size_turns"] == 3
-                    assert len(result["sample_turns"]) == 3
+                    assert result["latest_owner_msg_id"] == 6
+                    assert len(result["candidates"]) == 3
+                    assert "descriptors" not in result
+                    assert "sample_turns" not in result
 
                     # Cold-start unknown non-denylisted chat returns null cleanly
                     res_unknown = await sess.call_tool("get_style_profile", {"chat_id": 555_555})

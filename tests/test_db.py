@@ -31,6 +31,7 @@ def _msg(
     text: str | None = "hello",
     media_type: str | None = None,
     media_meta: MediaMetadata | None = None,
+    reply_to_msg_id: int | None = None,
     timestamp: int = 1_700_000_000,
     ingested_at: int | None = None,
 ) -> MessageRecord:
@@ -43,6 +44,7 @@ def _msg(
         text=text,
         media_type=media_type,
         media_meta=media_meta,
+        reply_to_msg_id=reply_to_msg_id,
         timestamp=timestamp,
         ingested_at=timestamp if ingested_at is None else ingested_at,
     )
@@ -1450,19 +1452,15 @@ async def test_soft_deleted_messages_excluded_from_unread_inbox_and_count_after(
         assert p2.next_cursor is None
 
 
-def _classify_shape_for_test(owner_bubbles: list[str]) -> str:
-    total_chars = sum(len(b) for b in owner_bubbles)
-    max_bubble = max(len(b) for b in owner_bubbles)
-    if max_bubble > 120 or total_chars > 150:
-        return "long_substantive"
-    if len(owner_bubbles) >= 2:
-        return "multi_bubble"
-    if max_bubble >= 26:
-        return "medium_single"
-    return "short_single"
+def _owner_texts(snippet: Any) -> list[str]:
+    return [m.text for m in snippet.messages if m.role == "owner" and m.text is not None]
 
 
-async def test_style_profile_shape_session_gap_prompt_balance_and_max_samples() -> None:
+def _peer_texts(snippet: Any) -> list[str]:
+    return [m.text for m in snippet.messages if m.role == "peer" and m.text is not None]
+
+
+async def test_style_profile_v17_stratification_gap_bounds_and_validation() -> None:
     now = 1_800_000_000
     chat_id = 501
     async with SqliteStore(":memory:", owner_user_id=999) as store:
@@ -1472,39 +1470,40 @@ async def test_style_profile_shape_session_gap_prompt_balance_and_max_samples() 
             "I reviewed the full rollout plan and verified that every migration runs cleanly "
             "without locking the main connection pool under load."
         )
-        assert len(long_single_text) > 120
-
         medium_text = "Sure, let's aim for Thursday afternoon."
-        assert 26 <= len(medium_text) <= 120
 
         msgs: list[MessageRecord] = [
-            # Session 0 (10h ago): unprompted long_substantive
+            # Session 0 (10h ago): owner-initiated opener
             _msg(chat_id, 1, is_outgoing=True, origin="human", text=long_single_text, timestamp=now - 10 * 3600),
-            # Session 1 (7h ago): prompted multi_bubble (<= 150 total)
-            _msg(chat_id, 2, is_outgoing=False, origin="peer", text="what do you think?", timestamp=now - 7 * 3600 - 10),
-            _msg(chat_id, 3, is_outgoing=True, origin="human", text="looks solid", timestamp=now - 7 * 3600),
-            _msg(chat_id, 4, is_outgoing=True, origin="human", text="ship it", timestamp=now - 7 * 3600 + 10),
-            # Session 2 (4h ago): unprompted medium_single
-            _msg(chat_id, 5, is_outgoing=True, origin="unknown", text=medium_text, timestamp=now - 4 * 3600),
-            # Session 3 (dense recent thread within <1h): 10 short_single turns (duplicates + daemon exclusion)
-            _msg(chat_id, 6, is_outgoing=False, origin="peer", text="ping 1", timestamp=now - 900),
-            _msg(chat_id, 7, is_outgoing=True, origin="human", text="ok", timestamp=now - 890),
-            _msg(chat_id, 8, is_outgoing=True, origin="daemon", text="daemon leak never", timestamp=now - 850),
-            _msg(chat_id, 9, is_outgoing=True, origin="unknown", text="daemon backfill leak", timestamp=now - 800),
-            _msg(chat_id, 10, is_outgoing=False, origin="peer", text="ping 2", timestamp=now - 750),
-            _msg(chat_id, 11, is_outgoing=True, origin="human", text="ok", timestamp=now - 740),
-            _msg(chat_id, 12, is_outgoing=False, origin="peer", text="ping 3", timestamp=now - 680),
-            _msg(chat_id, 13, is_outgoing=True, origin="human", text="on my way", timestamp=now - 670),
-            _msg(chat_id, 14, is_outgoing=True, origin="human", text="be there soon", timestamp=now - 600),
-            _msg(chat_id, 15, is_outgoing=False, origin="peer", text="ping 4", timestamp=now - 520),
-            _msg(chat_id, 16, is_outgoing=True, origin="human", text="sounds good", timestamp=now - 510),
-            _msg(chat_id, 17, is_outgoing=True, origin="human", text="checking now", timestamp=now - 440),
-            _msg(chat_id, 18, is_outgoing=False, origin="peer", text="ping 5", timestamp=now - 360),
-            _msg(chat_id, 19, is_outgoing=True, origin="human", text="ok", timestamp=now - 350),
-            _msg(chat_id, 20, is_outgoing=True, origin="human", text="ready", timestamp=now - 280),
-            _msg(chat_id, 21, is_outgoing=False, origin="peer", text="ping 6", timestamp=now - 200),
-            _msg(chat_id, 22, is_outgoing=True, origin="human", text="see ya", timestamp=now - 190),
-            _msg(chat_id, 23, is_outgoing=True, origin="human", text="heading out", timestamp=now - 100),
+            # Session 1 (7h ago): multi-bubble reply to multi-message peer burst
+            _msg(chat_id, 2, is_outgoing=False, origin="peer", text="hey", timestamp=now - 7 * 3600 - 20),
+            _msg(chat_id, 3, is_outgoing=False, origin="peer", text="what do you think?", timestamp=now - 7 * 3600 - 10),
+            _msg(chat_id, 4, is_outgoing=True, origin="human", text="looks solid", timestamp=now - 7 * 3600),
+            _msg(chat_id, 5, is_outgoing=True, origin="human", text="ship it", timestamp=now - 7 * 3600 + 10),
+            # Session 2 (4h ago): > max_prompt_gap_sec after previous peer/owner -> owner_initiated
+            _msg(chat_id, 6, is_outgoing=True, origin="unknown", text=medium_text, timestamp=now - 4 * 3600),
+            # Session 3 (3h ago): quote_reply turn
+            _msg(chat_id, 7, is_outgoing=False, origin="peer", text="what about friday?", timestamp=now - 3 * 3600 - 15),
+            _msg(chat_id, 8, is_outgoing=True, origin="human", text="friday works too", reply_to_msg_id=7, timestamp=now - 3 * 3600),
+            # Session 4 (dense recent thread within <1h): short replies + daemon exclusion
+            _msg(chat_id, 9, is_outgoing=False, origin="peer", text="ping 1", timestamp=now - 900),
+            _msg(chat_id, 10, is_outgoing=True, origin="human", text="ok", timestamp=now - 890),
+            _msg(chat_id, 11, is_outgoing=True, origin="daemon", text="daemon leak never", timestamp=now - 850),
+            _msg(chat_id, 12, is_outgoing=True, origin="unknown", text="daemon backfill leak", timestamp=now - 800),
+            _msg(chat_id, 13, is_outgoing=False, origin="peer", text="ping 2", timestamp=now - 750),
+            _msg(chat_id, 14, is_outgoing=True, origin="human", text="ok", timestamp=now - 740),
+            _msg(chat_id, 15, is_outgoing=False, origin="peer", text="ping 3", timestamp=now - 680),
+            _msg(chat_id, 16, is_outgoing=True, origin="human", text="on my way", timestamp=now - 670),
+            _msg(chat_id, 17, is_outgoing=True, origin="human", text="be there soon", timestamp=now - 600),
+            _msg(chat_id, 18, is_outgoing=False, origin="peer", text="ping 4", timestamp=now - 520),
+            _msg(chat_id, 19, is_outgoing=True, origin="human", text="sounds good", timestamp=now - 510),
+            _msg(chat_id, 20, is_outgoing=True, origin="human", text="checking now", timestamp=now - 440),
+            _msg(chat_id, 21, is_outgoing=False, origin="peer", text="ping 5", timestamp=now - 360),
+            _msg(chat_id, 22, is_outgoing=True, origin="human", text="ok", timestamp=now - 350),
+            _msg(chat_id, 23, is_outgoing=True, origin="human", text="ready", timestamp=now - 280),
+            _msg(chat_id, 24, is_outgoing=False, origin="peer", text="ping 6", timestamp=now - 200),
+            _msg(chat_id, 25, is_outgoing=True, origin="human", text="see ya", timestamp=now - 190),
+            _msg(chat_id, 26, is_outgoing=True, origin="human", text="heading out", timestamp=now - 100),
         ]
         await store.upsert_messages(msgs)
         await store.create_outbound_job(
@@ -1514,96 +1513,89 @@ async def test_style_profile_shape_session_gap_prompt_balance_and_max_samples() 
                 job_type="send_message",
                 bubbles=[OutboundBubble(text="daemon backfill leak")],
                 status="sent",
-                sent_msg_ids=[9],
+                sent_msg_ids=[12],
                 created_at=now - 800,
                 updated_at=now - 800,
             )
         )
 
-        # Validation of max_samples bounds and non-int rejection
-        for bad_max in (2, 21, True, False, "8"):
-            with pytest.raises(ValueError, match="max_samples"):
-                await store.get_style_profile(chat_id, now=now, max_samples=bad_max)  # type: ignore[arg-type]
+        # Validation of lookback_days, max_candidates, max_prompt_gap_sec bounds and non-int rejection
+        for bad_days in (0, -1, 366, True, False, "180"):
+            with pytest.raises(ValueError, match="lookback_days"):
+                await store.get_style_profile(chat_id, lookback_days=bad_days, now=now)  # type: ignore[arg-type]
+        for bad_max in (0, -1, 101, True, False, "40"):
+            with pytest.raises(ValueError, match="max_candidates"):
+                await store.get_style_profile(chat_id, now=now, max_candidates=bad_max)  # type: ignore[arg-type]
+        for bad_gap in (59, 0, 86401, True, False, "1800"):
+            with pytest.raises(ValueError, match="max_prompt_gap_sec"):
+                await store.get_style_profile(chat_id, now=now, max_prompt_gap_sec=bad_gap)  # type: ignore[arg-type]
 
-        profile = await store.get_style_profile(chat_id, now=now)
+        profile = await store.get_style_profile(chat_id, now=now, max_candidates=8)
         assert profile is not None
-        assert profile.sample_size_turns == 13
-        assert len(profile.sample_turns) == 8
+        assert profile.sample_size_turns == 14
+        assert profile.latest_owner_msg_id == 26
+        assert len(profile.candidates) == 8
+        assert [c.snippet_id for c in profile.candidates] == [f"s{i}" for i in range(1, 9)]
 
-        sampled_flat = [b for t in profile.sample_turns for b in t.owner_bubbles]
+        sampled_flat = [t for c in profile.candidates for t in _owner_texts(c)]
         assert "daemon leak never" not in sampled_flat
         assert "daemon backfill leak" not in sampled_flat
         assert sampled_flat.count("ok") <= 1
 
-        # All 4 shape buckets and all 3 older sessions must survive despite 10 dense recent turns
-        sampled_shapes = {_classify_shape_for_test(t.owner_bubbles) for t in profile.sample_turns}
-        assert sampled_shapes == {"short_single", "medium_single", "multi_bubble", "long_substantive"}
+        # All 4 kinds (quote_reply, owner_initiated, reply, reaction_or_short) and multi-bubble must survive
+        kinds = {c.kind for c in profile.candidates}
+        assert kinds == {"quote_reply", "owner_initiated", "reply", "reaction_or_short"}
         assert long_single_text in sampled_flat
         assert medium_text in sampled_flat
-        assert ["looks solid", "ship it"] in [t.owner_bubbles for t in profile.sample_turns]
+        multi_snippet = next(
+            c for c in profile.candidates if _owner_texts(c) == ["looks solid", "ship it"]
+        )
+        assert _peer_texts(multi_snippet) == ["hey", "what do you think?"]
+        quote_snippet = next(c for c in profile.candidates if c.kind == "quote_reply")
+        assert _owner_texts(quote_snippet) == ["friday works too"]
+        assert quote_snippet.messages[-1].reply_to_msg_id == 7
 
-        # Chronological order: older sessions come before dense recent turns
-        assert profile.sample_turns[0].owner_bubbles == [long_single_text]
-        assert profile.sample_turns[1].owner_bubbles == ["looks solid", "ship it"]
-        assert profile.sample_turns[2].owner_bubbles == [medium_text]
+        # Explicit max_candidates overrides (1, 4, and 12)
+        p1 = await store.get_style_profile(chat_id, now=now, max_candidates=1)
+        assert p1 is not None and len(p1.candidates) == 1
+        p4 = await store.get_style_profile(chat_id, now=now, max_candidates=4)
+        assert p4 is not None and len(p4.candidates) == 4
+        assert {c.kind for c in p4.candidates} == {
+            "quote_reply",
+            "owner_initiated",
+            "reply",
+            "reaction_or_short",
+        }
+        p12 = await store.get_style_profile(chat_id, now=now, max_candidates=12)
+        assert p12 is not None and len(p12.candidates) == 12
 
-        # Prompted vs unprompted balance
-        prompted_n = sum(1 for t in profile.sample_turns if t.peer_prompt is not None)
-        unprompted_n = sum(1 for t in profile.sample_turns if t.peer_prompt is None)
-        assert prompted_n >= 3 and unprompted_n >= 3
-
-        # Explicit max_samples overrides (3 and 12)
-        p3 = await store.get_style_profile(chat_id, now=now, max_samples=3)
-        assert p3 is not None and len(p3.sample_turns) == 3
-        p12 = await store.get_style_profile(chat_id, now=now, max_samples=12)
-        assert p12 is not None and len(p12.sample_turns) == 12
-
-    # Separate DB verifying multi-bubble > 150 chars total classifies as long_substantive
-    # and prompted/unprompted balancing when all turns are uniform shape.
+    # Separate DB verifying exact max_prompt_gap_sec boundary (<= attaches, > detaches)
     async with SqliteStore(":memory:", owner_user_id=999) as store2:
-        await store2.upsert_contact(chat_id, display_name="Balanced Peer")
-        batch: list[MessageRecord] = []
-        mid = 1
-        for sess_idx in range(6):
-            base = now - (6 - sess_idx) * 7200
-            # Prompted turn
-            batch.append(_msg(chat_id, mid, is_outgoing=False, origin="peer", text=f"q {sess_idx}", timestamp=base - 10))
-            mid += 1
-            batch.append(_msg(chat_id, mid, is_outgoing=True, origin="human", text=f"reply {sess_idx}", timestamp=base))
-            mid += 1
-            # Unprompted turn (>60s later inside same session)
-            batch.append(_msg(chat_id, mid, is_outgoing=True, origin="human", text=f"opener {sess_idx}", timestamp=base + 120))
-            mid += 1
-        await store2.upsert_messages(batch)
-        balanced = await store2.get_style_profile(chat_id, now=now, max_samples=8)
-        assert balanced is not None
-        assert len(balanced.sample_turns) == 8
-        prompted_cnt = sum(1 for t in balanced.sample_turns if t.peer_prompt is not None)
-        unprompted_cnt = sum(1 for t in balanced.sample_turns if t.peer_prompt is None)
-        assert prompted_cnt == 4 and unprompted_cnt == 4
+        await store2.upsert_contact(chat_id, display_name="Gap Boundary Peer")
+        await store2.upsert_messages(
+            [
+                _msg(chat_id, 1, is_outgoing=False, origin="peer", text="at exact boundary", timestamp=now - 3600),
+                _msg(chat_id, 2, is_outgoing=True, origin="human", text="reply exact", timestamp=now - 3600 + 60),
+                _msg(chat_id, 3, is_outgoing=False, origin="peer", text="just past boundary", timestamp=now - 2400),
+                _msg(chat_id, 4, is_outgoing=True, origin="human", text="opener past", timestamp=now - 2400 + 61),
+                _msg(chat_id, 5, is_outgoing=False, origin="peer", text="fresh ping", timestamp=now - 100),
+                _msg(chat_id, 6, is_outgoing=True, origin="human", text="fresh reply", timestamp=now - 80),
+            ]
+        )
+        gap60 = await store2.get_style_profile(chat_id, now=now, max_prompt_gap_sec=60)
+        assert gap60 is not None
+        assert len(gap60.candidates) == 3
+        assert gap60.candidates[0].kind == "reaction_or_short"
+        assert _peer_texts(gap60.candidates[0]) == ["at exact boundary"]
+        assert gap60.candidates[1].kind == "owner_initiated"
+        assert _peer_texts(gap60.candidates[1]) == []
+        assert gap60.candidates[2].kind == "reaction_or_short"
+        assert _peer_texts(gap60.candidates[2]) == ["fresh ping"]
 
-    async with SqliteStore(":memory:", owner_user_id=999) as store3:
-        await store3.upsert_contact(chat_id, display_name="Long Multi Peer")
-        long_b1 = "a" * 80
-        long_b2 = "b" * 80
-        assert len(long_b1) <= 120 and len(long_b2) <= 120 and len(long_b1) + len(long_b2) > 150
-        batch3: list[MessageRecord] = [
-            _msg(chat_id, 1, is_outgoing=True, origin="human", text=long_b1, timestamp=now - 5 * 3600),
-            _msg(chat_id, 2, is_outgoing=True, origin="human", text=long_b2, timestamp=now - 5 * 3600 + 10),
-            _msg(chat_id, 3, is_outgoing=True, origin="human", text="hi", timestamp=now - 4 * 3600),
-            _msg(chat_id, 4, is_outgoing=True, origin="human", text="there", timestamp=now - 4 * 3600 + 10),
-        ]
-        mid3 = 5
-        for idx in range(8):
-            ts = now - 900 + idx * 90
-            batch3.append(_msg(chat_id, mid3, is_outgoing=True, origin="human", text=f"short {idx}", timestamp=ts))
-            mid3 += 1
-        await store3.upsert_messages(batch3)
-        prof3 = await store3.get_style_profile(chat_id, now=now, max_samples=4)
-        assert prof3 is not None
-        sampled_bubbles3 = [t.owner_bubbles for t in prof3.sample_turns]
-        assert [long_b1, long_b2] in sampled_bubbles3
-        assert ["hi", "there"] in sampled_bubbles3
+        gap120 = await store2.get_style_profile(chat_id, now=now, max_prompt_gap_sec=120)
+        assert gap120 is not None
+        assert gap120.candidates[1].kind == "reaction_or_short"
+        assert _peer_texts(gap120.candidates[1]) == ["just past boundary"]
 
 
 async def test_adr0006_sqlite_static_visibility_fuses_and_precedence(tmp_path: Path) -> None:
