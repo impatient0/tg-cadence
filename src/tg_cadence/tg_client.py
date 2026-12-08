@@ -368,7 +368,7 @@ class EphemeralState:
         self,
         *,
         owner_active_window_sec: int = 300,
-        human_takeover_cooldown_sec: int = 1200,
+        human_takeover_cooldown_sec: int = 5,
         typing_ttl_sec: float = DEFAULT_TYPING_TTL_SEC,
         daemon_sent_capacity: int = DEFAULT_DAEMON_SENT_CAPACITY,
         daemon_read_ack_ttl_sec: float = DEFAULT_DAEMON_READ_ACK_TTL_SEC,
@@ -399,6 +399,7 @@ class EphemeralState:
         # Maps chat_id -> list of (max_id, monotonic_deadline) for short-lived daemon read-ack suppression.
         self._daemon_read_acks: dict[int, list[tuple[int, float]]] = {}
         self.last_chat_human_activity_at: dict[int, float] = {}
+        self._last_chat_human_activity_wall: dict[int, int] = {}
         self._last_global_human_activity_mono: float | None = None
         self.last_global_human_activity_at: int | None = None
 
@@ -526,6 +527,9 @@ class EphemeralState:
         if self.last_global_human_activity_at is None or ts > self.last_global_human_activity_at:
             self.last_global_human_activity_at = ts
         self.last_chat_human_activity_at[chat_id] = mono_now
+        prev_wall = self._last_chat_human_activity_wall.get(chat_id)
+        if prev_wall is None or ts > prev_wall:
+            self._last_chat_human_activity_wall[chat_id] = ts
 
     @property
     def owner_active_recently(self) -> bool:
@@ -534,20 +538,38 @@ class EphemeralState:
             return False
         return (self._monotonic() - self._last_global_human_activity_mono) < self._owner_active_window_sec
 
+    def human_takeover_until(
+        self,
+        chat_id: int,
+        persisted_last_human_activity_at: int | None = None,
+    ) -> int | None:
+        """Return Unix epoch seconds when the mechanical takeover fuse expires, or None if inactive (Cadence Protocol v1.6)."""
+        until_candidates: list[int] = []
+        mono_ts = self.last_chat_human_activity_at.get(chat_id)
+        if mono_ts is not None:
+            elapsed = self._monotonic() - mono_ts
+            if elapsed < self._human_takeover_cooldown_sec:
+                wall_base = self._last_chat_human_activity_wall.get(chat_id)
+                if wall_base is not None:
+                    until_candidates.append(int(wall_base + self._human_takeover_cooldown_sec))
+                else:
+                    remaining = self._human_takeover_cooldown_sec - elapsed
+                    until_candidates.append(int(self._wall_time() + remaining))
+        if persisted_last_human_activity_at is not None:
+            wall_now = int(self._wall_time())
+            if (wall_now - persisted_last_human_activity_at) < self._human_takeover_cooldown_sec:
+                until_candidates.append(
+                    int(persisted_last_human_activity_at + self._human_takeover_cooldown_sec)
+                )
+        return max(until_candidates) if until_candidates else None
+
     def human_active_in_chat_recently(
         self,
         chat_id: int,
         persisted_last_human_activity_at: int | None = None,
     ) -> bool:
         """Return True if the owner was manually active in chat_id within human_takeover_cooldown_sec."""
-        mono_ts = self.last_chat_human_activity_at.get(chat_id)
-        if mono_ts is not None and (self._monotonic() - mono_ts) < self._human_takeover_cooldown_sec:
-            return True
-        if persisted_last_human_activity_at is not None:
-            wall_now = int(self._wall_time())
-            if (wall_now - persisted_last_human_activity_at) < self._human_takeover_cooldown_sec:
-                return True
-        return False
+        return self.human_takeover_until(chat_id, persisted_last_human_activity_at) is not None
 
 
 async def run_interactive_auth(
@@ -878,6 +900,16 @@ class TelegramAdapter:
             chat_id, persisted_last_human_activity_at
         )
 
+    def human_takeover_until(
+        self,
+        chat_id: int,
+        persisted_last_human_activity_at: int | None = None,
+    ) -> int | None:
+        """Return Unix epoch seconds when the mechanical takeover fuse expires, or None if inactive (Cadence Protocol v1.6)."""
+        return self.ephemeral.human_takeover_until(
+            chat_id, persisted_last_human_activity_at
+        )
+
     def get_peer_presence(self, chat_id: int) -> tuple[str, int | None]:
         """Return cached (online_status, last_seen_unix) for chat_id."""
         if self._is_blocked_chat_id(chat_id):
@@ -1167,6 +1199,10 @@ class TelegramAdapter:
             (
                 self._on_read_history_inbox,
                 events.Raw(types=types.UpdateReadHistoryInbox),
+            ),
+            (
+                self._on_draft_message,
+                events.Raw(types=types.UpdateDraftMessage),
             ),
             (
                 self._on_raw_user_typing,
@@ -2326,6 +2362,39 @@ class TelegramAdapter:
             now=now_ts,
         )
         await self._invoke_callbacks(self._human_takeover_callbacks, chat_id, "read_receipt")
+
+    async def _on_draft_message(self, update: Any) -> None:
+        """Handle MTProto UpdateDraftMessage as a pre-send human takeover signal (Cadence Protocol v1.6 §3.3)."""
+        peer = getattr(update, "peer", None)
+        if isinstance(peer, types.PeerUser):
+            chat_id = peer.user_id
+        elif isinstance(peer, int) and not isinstance(peer, bool):
+            chat_id = peer
+        elif peer is None:
+            raw_cid = getattr(update, "chat_id", None)
+            chat_id = raw_cid if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) else None
+        else:
+            return
+
+        if chat_id is None or await self._is_blocked_peer_id(chat_id):
+            return
+
+        draft = getattr(update, "draft", None)
+        if draft is None or isinstance(draft, types.DraftMessageEmpty):
+            return
+        raw_message = getattr(draft, "message", None)
+        if not isinstance(raw_message, str) or not raw_message.strip():
+            return
+
+        now_ts = self._now_ts()
+        self.ephemeral.record_human_activity(chat_id, wall_ts=now_ts)
+        await self.store.record_human_activity(
+            chat_id,
+            now_ts,
+            is_human_message=False,
+            now=now_ts,
+        )
+        await self._invoke_callbacks(self._human_takeover_callbacks, chat_id, "draft")
 
     async def _on_message_reactions(self, update: Any) -> None:
         peer = getattr(update, "peer", None)

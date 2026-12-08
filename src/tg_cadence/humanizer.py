@@ -10,7 +10,7 @@ import random
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,6 +31,7 @@ from tg_cadence.models import (
     MessageReaction,
     MessageRecord,
     MotorPhase,
+    OutboundBubble,
     OutboundJobQueuedResponse,
     OutboundJobRecord,
     OutboundJobStatus,
@@ -229,24 +230,32 @@ def _datetime_to_unix(value: Any, fallback: int) -> int:
     return fallback
 
 
-def normalize_bubbles(text: str | Sequence[str]) -> list[str]:
-    """Normalize str | list[str] outbound text into non-empty bubble strings (ADR 0004 §3)."""
-    if isinstance(text, str):
-        raw_bubbles: list[Any] = [text]
-    elif isinstance(text, Sequence) and not isinstance(text, (bytes, bytearray)):
-        raw_bubbles = list(text)
-    else:
-        raise ValueError("text must be a non-empty string or sequence of non-empty strings")
+def normalize_bubbles(
+    bubbles: Sequence[OutboundBubble | Mapping[str, Any]],
+) -> list[OutboundBubble]:
+    """Validate structured outbound bubbles with optional per-bubble reply_to_msg_id (Cadence Protocol v1.6)."""
+    if (
+        isinstance(bubbles, (str, bytes, bytearray, Mapping))
+        or not isinstance(bubbles, Sequence)
+    ):
+        raise ValueError("bubbles must be a non-empty sequence of {text, reply_to_msg_id?} objects")
 
+    raw_bubbles = list(bubbles)
     if not raw_bubbles:
-        raise ValueError("text must contain at least one non-empty bubble")
+        raise ValueError("bubbles must contain at least one non-empty bubble")
 
-    bubbles: list[str] = []
+    normalized: list[OutboundBubble] = []
     for idx, item in enumerate(raw_bubbles):
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError(f"Bubble at index {idx} must be a non-empty string")
-        bubbles.append(item)
-    return bubbles
+        if isinstance(item, OutboundBubble):
+            normalized.append(item)
+        elif isinstance(item, Mapping):
+            try:
+                normalized.append(OutboundBubble.model_validate(item))
+            except Exception as exc:
+                raise ValueError(f"Bubble at index {idx} is invalid: {exc}") from exc
+        else:
+            raise ValueError(f"Bubble at index {idx} must be a {{text, reply_to_msg_id?}} object")
+    return normalized
 
 
 def resolve_effective_patience(
@@ -1645,12 +1654,11 @@ class Humanizer:
         chat_id: int,
         job_type: OutboundJobType,
         *,
-        bubbles: list[str] | None = None,
+        bubbles: list[OutboundBubble] | None = None,
         payload: dict[str, Any] | None = None,
         up_to_msg_id: int | None = None,
         mark_read: bool = True,
         patience: float | None = None,
-        reply_to_msg_id: int | None = None,
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
         start_typing: bool = False,
@@ -1694,10 +1702,6 @@ class Humanizer:
             up_to_msg_id = _validate_int(up_to_msg_id, "up_to_msg_id")
             if up_to_msg_id <= 0:
                 raise ValueError("up_to_msg_id must be a positive integer")
-        if reply_to_msg_id is not None:
-            reply_to_msg_id = _validate_int(reply_to_msg_id, "reply_to_msg_id")
-            if reply_to_msg_id <= 0:
-                raise ValueError("reply_to_msg_id must be a positive integer")
 
         existing_state = self._chats.get(chat_id)
         enqueued_peer_seq = existing_state.peer_msg_seq if existing_state is not None else 0
@@ -1714,7 +1718,6 @@ class Humanizer:
             up_to_msg_id=up_to_msg_id,
             mark_read=mark_read,
             patience=validated_patience,
-            reply_to_msg_id=reply_to_msg_id,
             status="queued",
             sent_msg_ids=[],
             error=None,
@@ -1758,24 +1761,22 @@ class Humanizer:
     async def enqueue_send_message(
         self,
         chat_id: int,
-        text: str | Sequence[str],
+        bubbles: Sequence[OutboundBubble | Mapping[str, Any]],
         *,
         mark_read: bool = True,
         patience: float | None = None,
-        reply_to_msg_id: int | None = None,
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
         typing_credit_sec: float | None = None,
     ) -> OutboundJobQueuedResponse:
-        """Validate and enqueue a humanized send_message job (single or multi-bubble)."""
-        bubbles = normalize_bubbles(text)
+        """Validate and enqueue a humanized send_message job with structured per-bubble quote-replies (Cadence Protocol v1.6)."""
+        normalized_bubbles = normalize_bubbles(bubbles)
         return await self.enqueue_job(
             chat_id,
             "send_message",
-            bubbles=bubbles,
+            bubbles=normalized_bubbles,
             mark_read=mark_read,
             patience=patience,
-            reply_to_msg_id=reply_to_msg_id,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
             typing_credit_sec=typing_credit_sec,
@@ -2641,20 +2642,19 @@ class Humanizer:
                     if ctx._state.active_motor_phase == "reading_pause":
                         ctx._state.active_motor_phase = None
 
-            # Step 5: Sequential bubble delivery.
+            # Step 5: Sequential bubble delivery (Cadence Protocol v1.6: per-bubble reply_to_msg_id).
             total = len(bubbles)
             for idx, bubble in enumerate(bubbles):
                 has_more = idx < (total - 1)
                 await ctx.yield_for_peer_typing()
-                reply_to = ctx.job.reply_to_msg_id if idx == 0 else None
                 await ctx.type_and_send_bubble(
-                    bubble,
-                    reply_to=reply_to,
+                    bubble.text,
+                    reply_to=bubble.reply_to_msg_id,
                     has_more_bubbles=has_more,
                     typing_credit_sec=ctx.typing_credit_sec if idx == 0 else None,
                 )
                 if has_more:
-                    inter_pause = compute_inter_bubble_pause(bubbles[idx + 1], ctx.rng)
+                    inter_pause = compute_inter_bubble_pause(bubbles[idx + 1].text, ctx.rng)
                     ctx._state.active_motor_phase = "inter_bubble_pause"
                     self._notify_activity(ctx._state)
                     try:

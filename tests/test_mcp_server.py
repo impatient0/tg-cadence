@@ -32,6 +32,7 @@ from tg_cadence.mcp_server import create_asgi_app
 from tg_cadence.models import (
     IMMUTABLE_DENYLIST_CHAT_IDS,
     MessageRecord,
+    OutboundBubble,
     OutboundJobRecord,
 )
 from tg_cadence.tg_client import TelegramAdapter
@@ -728,7 +729,7 @@ async def test_multi_chat_surfaces_behavior_enrichment_backfill_and_isolation(
                     job_id="job-101",
                     chat_id=101,
                     job_type="send_message",
-                    bubbles=["On it"],
+                    bubbles=[OutboundBubble(text="On it")],
                     status="queued",
                     created_at=1_700_004_900,
                     updated_at=1_700_004_900,
@@ -739,7 +740,7 @@ async def test_multi_chat_surfaces_behavior_enrichment_backfill_and_isolation(
                     job_id="job-202",
                     chat_id=202,
                     job_type="send_message",
-                    bubbles=["Secret"],
+                    bubbles=[OutboundBubble(text="Secret")],
                     status="in_progress",
                     created_at=1_700_004_950,
                     updated_at=1_700_004_950,
@@ -1097,7 +1098,7 @@ async def test_dialog_surface_single_chat_binding_backfill_and_job_isolation(
                 job_id="dlg-job-101",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["Hello"],
+                bubbles=[OutboundBubble(text="Hello")],
                 status="queued",
                 created_at=1_700_000_020,
                 updated_at=1_700_000_020,
@@ -1108,7 +1109,7 @@ async def test_dialog_surface_single_chat_binding_backfill_and_job_isolation(
                 job_id="dlg-job-202",
                 chat_id=202,
                 job_type="send_message",
-                bubbles=["Other"],
+                bubbles=[OutboundBubble(text="Other")],
                 status="queued",
                 created_at=1_700_000_025,
                 updated_at=1_700_000_025,
@@ -1592,13 +1593,7 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
                     async with _open_mcp_session(app, "/mcp", wild_rw) as sess:
                         queued = await sess.call_tool(
                             "send_message",
-                            {
-                                "chat_id": 101,
-                                "text": "Yes, right here!",
-                                "mark_read": True,
-                                "patience": 0.25,
-                                "reply_to_msg_id": 7,
-                            },
+                            {"chat_id": 101, "bubbles": [{"text": "Yes, right here!", "reply_to_msg_id": 7}], "mark_read": True, "patience": 0.25},
                         )
                         assert not queued.is_error
                         q_data = queued.structured_content
@@ -1611,7 +1606,10 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
                         assert not job_now.is_error
                         assert job_now.structured_content["status"] in {"queued", "in_progress"}
                         assert job_now.structured_content["patience"] == 0.25
-                        assert job_now.structured_content["reply_to_msg_id"] == 7
+                        assert "reply_to_msg_id" not in job_now.structured_content
+                        assert job_now.structured_content["bubbles"] == [
+                            {"text": "Yes, right here!", "reply_to_msg_id": 7}
+                        ]
 
                         read_now = await sess.call_tool("read_chat", {"chat_id": 101})
                         assert not read_now.is_error
@@ -1685,11 +1683,7 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
                         # Multi-bubble send_message on /mcp/dialog -> abort after bubble 1 on peer message
                         dlg_send = await sess_dlg.call_tool(
                             "send_message",
-                            {
-                                "text": ["First bubble", "Second bubble"],
-                                "mark_read": False,
-                                "patience": 1.0,
-                            },
+                            {"bubbles": [{"text": "First bubble"}, {"text": "Second bubble"}], "mark_read": False, "patience": 1.0},
                         )
                         assert not dlg_send.is_error
                         dlg_job_id = dlg_send.structured_content["job_id"]
@@ -1728,7 +1722,7 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
 
                         # Enqueue another job, then cancel_outbound_jobs on /mcp/dialog -> cancels active job without blocking future writes
                         queued_before_cancel = await sess_dlg.call_tool(
-                            "send_message", {"text": "Should be cancelled", "mark_read": False}
+                            "send_message", {"bubbles": [{"text": "Should be cancelled"}], "mark_read": False}
                         )
                         assert not queued_before_cancel.is_error
                         cancel_job_id = queued_before_cancel.structured_content["job_id"]
@@ -1754,7 +1748,7 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
                     # 3. cancel_outbound_jobs on /mcp (with control token) also cancels queued jobs on 202.
                     async with _open_mcp_session(app, "/mcp", wild_control) as sess:
                         q202 = await sess.call_tool(
-                            "send_message", {"chat_id": 202, "text": "Cancel me on 202"}
+                            "send_message", {"chat_id": 202, "bubbles": [{"text": "Cancel me on 202"}]}
                         )
                         assert not q202.is_error
                         job_202_id = q202.structured_content["job_id"]
@@ -1776,7 +1770,7 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
 
                         # Subsequent writes remain unblocked (no persistent pause state in tg-cadence).
                         after_202_send = await sess.call_tool(
-                            "send_message", {"chat_id": 202, "text": "Follow-up works"}
+                            "send_message", {"chat_id": 202, "bubbles": [{"text": "Follow-up works"}]}
                         )
                         assert not after_202_send.is_error
 
@@ -1833,7 +1827,7 @@ async def test_mcp_write_tools_dual_layer_enforcement_and_validation(tmp_path: P
                     async with _open_mcp_session(app, "/mcp", wild_ro) as sess_ro:
                         assert (
                             await sess_ro.call_tool(
-                                "send_message", {"chat_id": 101, "text": "hi"}
+                                "send_message", {"chat_id": 101, "bubbles": [{"text": "hi"}]}
                             )
                         ).is_error
                         assert (
@@ -1848,7 +1842,7 @@ async def test_mcp_write_tools_dual_layer_enforcement_and_validation(tmp_path: P
                         ).is_error
 
                     async with _open_mcp_session(app, "/mcp/dialog", dlg_101_ro) as sess_dlg_ro:
-                        assert (await sess_dlg_ro.call_tool("send_message", {"text": "hi"})).is_error
+                        assert (await sess_dlg_ro.call_tool("send_message", {"bubbles": [{"text": "hi"}]})).is_error
                         assert (
                             await sess_dlg_ro.call_tool("mark_as_read", {"up_to_msg_id": 1})
                         ).is_error
@@ -1860,7 +1854,7 @@ async def test_mcp_write_tools_dual_layer_enforcement_and_validation(tmp_path: P
                     async with _open_mcp_session(app, "/mcp", scoped_101_rw) as sess_scoped_rw:
                         assert (
                             await sess_scoped_rw.call_tool(
-                                "send_message", {"chat_id": 202, "text": "unauth"}
+                                "send_message", {"chat_id": 202, "bubbles": [{"text": "unauth"}]}
                             )
                         ).is_error
                         assert (
@@ -1885,7 +1879,7 @@ async def test_mcp_write_tools_dual_layer_enforcement_and_validation(tmp_path: P
                         ]
                         for blocked_cid, expected_reason in blocked_reasons:
                             err_send = await sess_control.call_tool(
-                                "send_message", {"chat_id": blocked_cid, "text": "blocked"}
+                                "send_message", {"chat_id": blocked_cid, "bubbles": [{"text": "blocked"}]}
                             )
                             assert err_send.is_error, f"send_message unexpectedly succeeded for {blocked_cid}"
                             assert err_send.content[0].text.startswith(
@@ -1901,7 +1895,7 @@ async def test_mcp_write_tools_dual_layer_enforcement_and_validation(tmp_path: P
 
                         for deny_cid in (*sorted(IMMUTABLE_DENYLIST_CHAT_IDS), OWNER_ID):
                             err_send_deny = await sess_control.call_tool(
-                                "send_message", {"chat_id": deny_cid, "text": "blocked"}
+                                "send_message", {"chat_id": deny_cid, "bubbles": [{"text": "blocked"}]}
                             )
                             assert err_send_deny.is_error
                             assert (
@@ -1955,7 +1949,7 @@ async def test_mcp_write_tools_dual_layer_enforcement_and_validation(tmp_path: P
                     # 4. /mcp/dialog with rw token fails closed when contact row is absent
                     async with _open_mcp_session(app, "/mcp/dialog", dlg_999_rw) as sess_dlg_rw:
                         err_dlg_send = await sess_dlg_rw.call_tool(
-                            "send_message", {"text": "blocked by DB"}
+                            "send_message", {"bubbles": [{"text": "blocked by DB"}]}
                         )
                         assert err_dlg_send.is_error
                         assert err_dlg_send.content[0].text.startswith(
@@ -1991,7 +1985,7 @@ async def test_mcp_write_tools_fail_closed_without_humanizer_or_when_unstarted(
                 job_id="pending-101",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["Pending"],
+                bubbles=[OutboundBubble(text="Pending")],
                 status="queued",
                 created_at=1_700_000_000,
                 updated_at=1_700_000_000,
@@ -2008,7 +2002,7 @@ async def test_mcp_write_tools_fail_closed_without_humanizer_or_when_unstarted(
         async with app_no_hum.router.lifespan_context(app_no_hum):
             async with _open_mcp_session(app_no_hum, "/mcp", wild_rw) as sess_rw:
                 err_send = await sess_rw.call_tool(
-                    "send_message", {"chat_id": 101, "text": "hello"}
+                    "send_message", {"chat_id": 101, "bubbles": [{"text": "hello"}]}
                 )
                 assert err_send.is_error
                 assert "Humanizer is not configured for outbound writes" in err_send.content[0].text
@@ -2051,7 +2045,7 @@ async def test_mcp_write_tools_fail_closed_without_humanizer_or_when_unstarted(
                 ).is_error
 
             async with _open_mcp_session(app_no_hum, "/mcp/dialog", dlg_101_rw) as sess_dlg:
-                err_dlg_send = await sess_dlg.call_tool("send_message", {"text": "hello"})
+                err_dlg_send = await sess_dlg.call_tool("send_message", {"bubbles": [{"text": "hello"}]})
                 assert err_dlg_send.is_error
                 assert (
                     "Humanizer is not configured for outbound writes"
@@ -2073,7 +2067,7 @@ async def test_mcp_write_tools_fail_closed_without_humanizer_or_when_unstarted(
             async with app_unstarted.router.lifespan_context(app_unstarted):
                 async with _open_mcp_session(app_unstarted, "/mcp", wild_rw) as sess_unstarted:
                     err_unstarted = await sess_unstarted.call_tool(
-                        "send_message", {"chat_id": 101, "text": "hello"}
+                        "send_message", {"chat_id": 101, "bubbles": [{"text": "hello"}]}
                     )
                     assert err_unstarted.is_error
                     assert "not running" in err_unstarted.content[0].text
@@ -2317,7 +2311,7 @@ async def test_mcp_write_policy_error_reason_tags_across_surfaces(tmp_path: Path
                             (105, "human_takeover_active"),
                         ):
                             for tool_name, args in (
-                                ("send_message", {"chat_id": cid, "text": "hi"}),
+                                ("send_message", {"chat_id": cid, "bubbles": [{"text": "hi"}]}),
                                 ("mark_as_read", {"chat_id": cid, "up_to_msg_id": 1}),
                                 ("send_reaction", {"chat_id": cid, "msg_id": 1, "emoji": "👍"}),
                                 ("edit_message", {"chat_id": cid, "msg_id": 1, "text": "edit"}),
@@ -2372,7 +2366,7 @@ async def test_mcp_write_policy_error_reason_tags_across_surfaces(tmp_path: Path
 
                     async with _open_mcp_session(app, "/mcp", wild_ro) as sess_ro:
                         res_auth = await sess_ro.call_tool(
-                            "send_message", {"chat_id": 101, "text": "hi"}
+                            "send_message", {"chat_id": 101, "bubbles": [{"text": "hi"}]}
                         )
                         assert res_auth.is_error
                         assert res_auth.content[0].text.startswith("Error executing tool send_message: ")
@@ -2388,7 +2382,7 @@ async def test_mcp_write_policy_error_reason_tags_across_surfaces(tmp_path: Path
                         dlg_tok = mint_dialog_token(MCP_SECRET, cid, mode="rw")
                         async with _open_mcp_session(app, "/mcp/dialog", dlg_tok) as sess_dlg:
                             for tool_name, args in (
-                                ("send_message", {"text": "hi"}),
+                                ("send_message", {"bubbles": [{"text": "hi"}]}),
                                 ("mark_as_read", {"up_to_msg_id": 1}),
                                 ("send_reaction", {"msg_id": 1, "emoji": "👍"}),
                                 ("edit_message", {"msg_id": 1, "text": "edit"}),
@@ -2530,7 +2524,7 @@ async def test_control_mint_dialog_token_e2e_auth_contacts_ttl_and_url(
         await store.upsert_contact(404, display_name="Dave")
         await store.upsert_contact(505, display_name="Eve")
         await store.record_human_activity(
-            505, int(clock.wall_time()) - 15, now=int(clock.wall_time())
+            505, int(clock.wall_time()) - 2, now=int(clock.wall_time())
         )
         await store.upsert_messages(
             [
@@ -2715,7 +2709,7 @@ async def test_control_mint_dialog_token_e2e_auth_contacts_ttl_and_url(
                         assert not read_101.is_error
                         assert read_101.structured_content["chat_id"] == 101
                         send_101 = await sess_dlg_101.call_tool(
-                            "send_message", {"text": "minted rw works"}
+                            "send_message", {"bubbles": [{"text": "minted rw works"}]}
                         )
                         assert not send_101.is_error
                         assert send_101.structured_content["status"] == "queued"
@@ -2727,7 +2721,7 @@ async def test_control_mint_dialog_token_e2e_auth_contacts_ttl_and_url(
                         assert not read_202.is_error
                         assert read_202.structured_content["chat_id"] == 202
                         send_202 = await sess_dlg_202.call_tool(
-                            "send_message", {"text": "should fail"}
+                            "send_message", {"bubbles": [{"text": "should fail"}]}
                         )
                         assert send_202.is_error
 
@@ -2736,7 +2730,7 @@ async def test_control_mint_dialog_token_e2e_auth_contacts_ttl_and_url(
                         app, "/mcp/dialog", res_human.structured_content["dialog_mcp_token"]
                     ) as sess_dlg_505:
                         assert not (await sess_dlg_505.call_tool("read_chat", {})).is_error
-                        w_505 = await sess_dlg_505.call_tool("send_message", {"text": "blocked"})
+                        w_505 = await sess_dlg_505.call_tool("send_message", {"bubbles": [{"text": "blocked"}]})
                         assert w_505.is_error
                         assert "[human_takeover_active]" in w_505.content[0].text
 
@@ -2884,7 +2878,7 @@ async def test_mcp_read_chat_exposes_daemon_chat_focus_on_multi_and_dialog(
                         # 2. Enqueue send_message, advance past noticing_delay (2.75s midpoint) -> daemon_in_chat is True.
                         queued = await sess_multi.call_tool(
                             "send_message",
-                            {"chat_id": 101, "text": "Checking viewport focus", "mark_read": False},
+                            {"chat_id": 101, "bubbles": [{"text": "Checking viewport focus"}], "mark_read": False},
                         )
                         assert not queued.is_error
                         await clock.advance(3.0)
@@ -3017,12 +3011,7 @@ async def test_mcp_v15_read_chat_exposes_live_motor_telemetry_on_ro_and_dialog(
                         # 3. send_message with hold_in_chat_sec=5.0 -> typing -> viewport_hold -> offline_teardown -> idle
                         send_res = await sess_dlg.call_tool(
                             "send_message",
-                            {
-                                "text": "Here is a longer reply so typing runs cleanly",
-                                "mark_read": True,
-                                "hold_in_chat_sec": 5.0,
-                                "offline_delay_sec": 2.0,
-                            },
+                            {"bubbles": [{"text": "Here is a longer reply so typing runs cleanly"}], "mark_read": True, "hold_in_chat_sec": 5.0, "offline_delay_sec": 2.0},
                         )
                         assert not send_res.is_error
                         await clock.advance_until(
@@ -3082,12 +3071,7 @@ async def test_mcp_v15_read_chat_exposes_live_motor_telemetry_on_ro_and_dialog(
                         )
                         send2_res = await sess_dlg.call_tool(
                             "send_message",
-                            {
-                                "text": "reading pause check",
-                                "mark_read": True,
-                                "hold_in_chat_sec": 0.0,
-                                "offline_delay_sec": 1.0,
-                            },
+                            {"bubbles": [{"text": "reading pause check"}], "mark_read": True, "hold_in_chat_sec": 0.0, "offline_delay_sec": 1.0},
                         )
                         assert not send2_res.is_error
                         await clock.advance_until(
@@ -3508,9 +3492,9 @@ async def test_adr0006_mcp_static_fuses_read_only_and_media_403(tmp_path: Path) 
                         ("mint_dialog_token", {"chat_id": 202}, "[chat_not_allowed]"),
                         ("cancel_outbound_jobs", {"chat_id": DENIED_IN_ALLOW}, "[denylisted_chat]"),
                         ("cancel_outbound_jobs", {"chat_id": 202}, "[chat_not_allowed]"),
-                        ("send_message", {"chat_id": DENIED_IN_ALLOW, "text": "x"}, "[denylisted_chat]"),
-                        ("send_message", {"chat_id": 202, "text": "x"}, "[chat_not_allowed]"),
-                        ("send_message", {"chat_id": 101, "text": "x"}, "[read_only_mode]"),
+                        ("send_message", {"chat_id": DENIED_IN_ALLOW, "bubbles": [{"text": "x"}]}, "[denylisted_chat]"),
+                        ("send_message", {"chat_id": 202, "bubbles": [{"text": "x"}]}, "[chat_not_allowed]"),
+                        ("send_message", {"chat_id": 101, "bubbles": [{"text": "x"}]}, "[read_only_mode]"),
                         ("mark_as_read", {"chat_id": 101, "up_to_msg_id": 10}, "[read_only_mode]"),
                         ("send_reaction", {"chat_id": 101, "msg_id": 10, "emoji": "👍"}, "[read_only_mode]"),
                     ):
@@ -3531,7 +3515,7 @@ async def test_adr0006_mcp_static_fuses_read_only_and_media_403(tmp_path: Path) 
                     }
 
                 async with _open_mcp_session(app, "/mcp/dialog", dlg_101) as sess_dlg:
-                    err_dlg_ro = await sess_dlg.call_tool("send_message", {"text": "blocked"})
+                    err_dlg_ro = await sess_dlg.call_tool("send_message", {"bubbles": [{"text": "blocked"}]})
                     assert err_dlg_ro.is_error
                     assert "[read_only_mode]" in err_dlg_ro.content[0].text
         finally:
@@ -3639,10 +3623,10 @@ async def test_adr0006_mcp_mint_mode_cancel_outbound_jobs_and_last_human_message
                     assert "chat_id" not in tools_dlg["cancel_outbound_jobs"].input_schema.get("properties", {})
 
                     q1 = await sess_dlg_rw.call_tool(
-                        "send_message", {"text": "queued first bubble in dialog"}
+                        "send_message", {"bubbles": [{"text": "queued first bubble in dialog"}]}
                     )
                     q2 = await sess_dlg_rw.call_tool(
-                        "send_message", {"text": "queued second bubble in dialog"}
+                        "send_message", {"bubbles": [{"text": "queued second bubble in dialog"}]}
                     )
                     assert not q1.is_error and not q2.is_error
                     await clock.advance(0.2)
@@ -3781,7 +3765,7 @@ async def test_mcp_ro_get_pacing_history_end_to_end(tmp_path: Path) -> None:
                 job_id="job_norm_4",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["PRIVATE_TEXT_4"],
+                bubbles=[OutboundBubble(text="PRIVATE_TEXT_4")],
                 status="sent",
                 sent_msg_ids=[4],
                 created_at=1055,
@@ -4256,9 +4240,9 @@ async def test_v15_send_human_message_preempts_jobs_echo_suppression_and_webhook
                 # 1. Queue 2 daemon jobs and open viewport hold on chat 101.
                 async with _open_mcp_session(app, "/mcp/dialog", dlg_101_rw) as sess_dlg:
                     j1 = await sess_dlg.call_tool(
-                        "send_message", {"text": "daemon bubble 1", "hold_in_chat_sec": 30.0}
+                        "send_message", {"bubbles": [{"text": "daemon bubble 1"}], "hold_in_chat_sec": 30.0}
                     )
-                    j2 = await sess_dlg.call_tool("send_message", {"text": "daemon bubble 2"})
+                    j2 = await sess_dlg.call_tool("send_message", {"bubbles": [{"text": "daemon bubble 2"}]})
                     assert not j1.is_error and not j2.is_error
                     await clock.advance(0.1)
                     assert humanizer.get_daemon_chat_telemetry(101).daemon_in_chat is True
@@ -4468,3 +4452,136 @@ async def test_cli_run_serve_wires_webhook_dispatcher_to_asgi_app(
 
     await cli._run_serve(settings, host="127.0.0.1", port=8765)
     assert isinstance(captured_create_kwargs.get("webhook_dispatcher"), SpyWebhook)
+
+
+async def test_v16_mcp_per_bubble_send_message_and_read_chat_human_takeover_until(
+    tmp_path: Path,
+) -> None:
+    clock = VirtualClock()
+    settings = _make_settings(tmp_path)
+    assert settings.human_takeover_cooldown_sec == 5
+
+    fake_client = FakeTelethonClient()
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=int(clock.wall_time()))
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=10,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="first question",
+                    timestamp=int(clock.wall_time()) - 10,
+                    ingested_at=int(clock.wall_time()) - 10,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=12,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="second question",
+                    timestamp=int(clock.wall_time()) - 5,
+                    ingested_at=int(clock.wall_time()) - 5,
+                ),
+            ]
+        )
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            async with Humanizer(
+                settings,
+                store,
+                adapter,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+                rng=DeterministicRandom(),
+            ) as humanizer:
+                app = create_asgi_app(settings, store, adapter=adapter, humanizer=humanizer)
+                ro_tok = mint_token(MCP_SECRET, "*", "ro")
+                dlg_tok = mint_dialog_token(MCP_SECRET, 101, mode="rw")
+
+                async with app.router.lifespan_context(app):
+                    async with (
+                        _open_mcp_session(app, "/mcp/ro", ro_tok) as sess_ro,
+                        _open_mcp_session(app, "/mcp/dialog", dlg_tok) as sess_dlg,
+                    ):
+                        # 1. Validation rejections on /mcp/dialog send_message
+                        for bad_args in (
+                            {"bubbles": []},
+                            {"bubbles": [{"text": "   "}]},
+                            {"bubbles": [{"text": "ok", "reply_to_msg_id": 0}]},
+                            {"bubbles": [{"text": "ok", "reply_to_msg_id": -2}]},
+                            {"text": "legacy field rejected"},
+                        ):
+                            assert (await sess_dlg.call_tool("send_message", bad_args)).is_error
+
+                        # 2. Valid multi-bubble send_message with per-bubble reply_to_msg_id
+                        queued = await sess_dlg.call_tool(
+                            "send_message",
+                            {
+                                "bubbles": [
+                                    {"text": "ans 1", "reply_to_msg_id": 10},
+                                    {"text": "extra note"},
+                                    {"text": "ans 2", "reply_to_msg_id": 12},
+                                ],
+                                "mark_read": False,
+                            },
+                        )
+                        assert not queued.is_error
+                        job_id = queued.structured_content["job_id"]
+
+                        # get_job_status & read_chat.active_outbound_job expose structured bubbles without top-level reply_to_msg_id
+                        status = await sess_dlg.call_tool("get_job_status", {"job_id": job_id})
+                        assert not status.is_error
+                        assert "reply_to_msg_id" not in status.structured_content
+                        assert status.structured_content["bubbles"] == [
+                            {"text": "ans 1", "reply_to_msg_id": 10},
+                            {"text": "extra note", "reply_to_msg_id": None},
+                            {"text": "ans 2", "reply_to_msg_id": 12},
+                        ]
+
+                        await clock.advance_until(lambda: len(fake_client.send_message_calls) == 3)
+                        assert [c["reply_to"] for c in fake_client.send_message_calls] == [10, None, 12]
+
+                        # 3. human_takeover_until on /mcp/ro and /mcp/dialog read_chat via UpdateDraftMessage
+                        r_idle_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_idle_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_idle_ro, r_idle_dlg):
+                            assert res.structured_content["human_active_in_chat_recently"] is False
+                            assert res.structured_content["human_takeover_until"] is None
+
+                        draft_ts = int(clock.wall_time())
+                        await adapter._on_draft_message(
+                            types.UpdateDraftMessage(
+                                peer=types.PeerUser(101),
+                                draft=types.DraftMessage(message="manual draft", date=None),
+                            )
+                        )
+                        r_act_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_act_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_act_ro, r_act_dlg):
+                            assert res.structured_content["human_active_in_chat_recently"] is True
+                            assert res.structured_content["human_takeover_until"] == draft_ts + 5
+
+                        # Write fails with [human_takeover_active] while fuse is active, then succeeds after 5s
+                        blocked = await sess_dlg.call_tool(
+                            "send_message", {"bubbles": [{"text": "blocked"}]}
+                        )
+                        assert blocked.is_error
+                        assert "[human_takeover_active]" in blocked.content[0].text
+
+                        await clock.advance(5.0)
+                        r_exp_ro = await sess_ro.call_tool("read_chat", {"chat_id": 101})
+                        r_exp_dlg = await sess_dlg.call_tool("read_chat", {})
+                        for res in (r_exp_ro, r_exp_dlg):
+                            assert res.structured_content["human_active_in_chat_recently"] is False
+                            assert res.structured_content["human_takeover_until"] is None

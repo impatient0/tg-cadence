@@ -22,6 +22,7 @@ from tg_cadence.models import (
     MessageRecord,
     MintedDialogTokenResponse,
     OutboundJobQueuedResponse,
+    OutboundBubble,
     OutboundJobRecord,
     PeerMessageWebhookPayload,
     PeerTypingWebhookPayload,
@@ -57,7 +58,7 @@ def test_default_settings_allow_offline_cli_use(monkeypatch: pytest.MonkeyPatch,
     assert settings.dialog_token_ttl_sec == 900
     assert settings.default_typing_patience == 0.85
     assert settings.owner_active_window_sec == 300
-    assert settings.human_takeover_cooldown_sec == 1200
+    assert settings.human_takeover_cooldown_sec == 5
 
     with pytest.raises(ValueError, match="MCP_SECRET"):
         settings.require_mcp_secret()
@@ -263,7 +264,7 @@ def test_patience_fields_and_outbound_job_models_validation() -> None:
         job_id="job-1",
         chat_id=101,
         job_type="send_message",
-        bubbles=["hi"],
+        bubbles=[OutboundBubble(text="hi", reply_to_msg_id=42)],
         payload={"custom": [1, 2]},
         patience=0.35,
         status="queued",
@@ -273,6 +274,19 @@ def test_patience_fields_and_outbound_job_models_validation() -> None:
     assert job.patience == 0.35
     assert job.payload == {"custom": [1, 2]}
     assert not hasattr(job, "abort_on_new_message")
+    assert "reply_to_msg_id" not in OutboundJobRecord.model_fields
+    assert job.model_dump(mode="json")["bubbles"] == [{"text": "hi", "reply_to_msg_id": 42}]
+
+    for bad_bubble in (
+        {"text": ""},
+        {"text": "   "},
+        {"text": "ok", "reply_to_msg_id": 0},
+        {"text": "ok", "reply_to_msg_id": -3},
+        {"text": "ok", "reply_to_msg_id": True},
+        {"text": "ok", "extra_field": 1},
+    ):
+        with pytest.raises(ValidationError):
+            OutboundBubble.model_validate(bad_bubble)
 
     for bad_val in (-0.1, 1.1, True, False, float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValidationError):
@@ -433,12 +447,14 @@ def test_webhook_payload_models_serialize_required_nullable_fields() -> None:
         chat_id=123456789,
         trigger_reason="outgoing_message",
         last_human_activity_at=1_795_975_900,
+        human_takeover_until=1_795_975_905,
     )
     assert takeover.model_dump(mode="json") == {
         "event": "human_takeover",
         "chat_id": 123456789,
         "trigger_reason": "outgoing_message",
         "last_human_activity_at": 1_795_975_900,
+        "human_takeover_until": 1_795_975_905,
     }
 
 
@@ -828,7 +844,7 @@ def test_v15_motor_telemetry_and_daemon_activity_webhook_models() -> None:
         job_id="job-1",
         chat_id=101,
         job_type="send_message",
-        bubbles=["hello"],
+        bubbles=[OutboundBubble(text="hello")],
         status="in_progress",
         sent_msg_ids=[],
         created_at=1_795_975_910,

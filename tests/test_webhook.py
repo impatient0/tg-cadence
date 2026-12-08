@@ -22,7 +22,7 @@ from telethon.tl import types
 from tg_cadence import cli
 from tg_cadence.config import Settings
 from tg_cadence.db import SqliteStore
-from tg_cadence.models import MediaMetadata, MessageRecord, OutboundJobRecord
+from tg_cadence.models import MediaMetadata, MessageRecord, OutboundBubble, OutboundJobRecord
 from tg_cadence.tg_client import DEFAULT_TYPING_TTL_SEC, TelegramAdapter
 from tg_cadence.webhook import (
     DEFAULT_HUMAN_TAKEOVER_THROTTLE_SEC,
@@ -446,7 +446,10 @@ async def test_webhook_peer_message_immediate_payload_signature_and_abort_recove
                     job_id="9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
                     chat_id=PEER_ID,
                     job_type="send_message",
-                    bubbles=["Sent bubble", "Thursday morning works!"],
+                    bubbles=[
+                        OutboundBubble(text="Sent bubble"),
+                        OutboundBubble(text="Thursday morning works!"),
+                    ],
                     status="aborted_new_message",
                     sent_msg_ids=[99],
                     created_at=1_795_392_550,
@@ -680,13 +683,21 @@ async def test_webhook_peer_typing_edge_throttle_cancel_and_suppression(
                 await dispatcher.wait_for_idle()
                 assert len(captured) == 4  # already expired -> no True -> False emit
 
-                # 7. Pre-flight suppression applies to peer_typing (human takeover cooldown and missing contact).
+                # 7. Cadence Protocol v1.6 §3: human_active_in_chat_recently MUST NOT suppress peer_typing;
+                # missing contact (PEER_ID_2) is still skipped.
                 captured.clear()
-                await store.record_human_activity(PEER_ID, int(clock.wall_time()) - 5)
+                await store.record_human_activity(PEER_ID, int(clock.wall_time()) - 1)
+                assert adapter.human_active_in_chat_recently(PEER_ID, int(clock.wall_time()) - 1) is True
                 await dispatcher.on_peer_typing(PEER_ID, True, 6.0)
                 await dispatcher.on_peer_typing(PEER_ID_2, True, 6.0)  # missing contact
                 await dispatcher.wait_for_idle()
-                assert captured == []
+                assert len(captured) == 1
+                assert captured[0][2] == {
+                    "event": "peer_typing",
+                    "chat_id": PEER_ID,
+                    "typing": True,
+                    "expires_in_sec": 6.0,
+                }
         finally:
             await adapter.close()
     await http_client.aclose()
@@ -813,6 +824,7 @@ async def test_webhook_human_takeover_coalescing_suppression_and_live_adapter_ev
                     "chat_id": PEER_ID,
                     "trigger_reason": "outgoing_message",
                     "last_human_activity_at": int(clock.wall_time()),
+                    "human_takeover_until": int(clock.wall_time()) + settings.human_takeover_cooldown_sec,
                 }
                 ts0 = req0.headers[WEBHOOK_TIMESTAMP_HEADER.lower()]
                 assert req0.headers[WEBHOOK_SIGNATURE_V2_HEADER.lower()] == sign_webhook_payload_v2(
@@ -851,6 +863,7 @@ async def test_webhook_human_takeover_coalescing_suppression_and_live_adapter_ev
                     "chat_id": PEER_ID,
                     "trigger_reason": "read_receipt",
                     "last_human_activity_at": int(clock.wall_time()),
+                    "human_takeover_until": int(clock.wall_time()) + settings.human_takeover_cooldown_sec,
                 }
 
                 # 4. Visible contact (PEER_ID_2) and missing contact (300303) both emit human_takeover.
@@ -886,7 +899,7 @@ async def test_webhook_inflight_concurrency_preflight_suppression_and_close_canc
             first_post_entered.set()
             await release_first_post.wait()
             return httpx.Response(200)
-        if post_count >= 3:
+        if post_count >= 4:
             first_post_entered.set()
             try:
                 await asyncio.sleep(30.0)
@@ -936,13 +949,17 @@ async def test_webhook_inflight_concurrency_preflight_suppression_and_close_canc
             await dispatcher.wait_for_idle()
             assert sorted(c[2]["message"]["msg_id"] for c in captured) == [1, 2]
 
-            # Pre-flight suppression checks on peer_message:
+            # Cadence Protocol v1.6 §3: human_active_in_chat_recently MUST NOT suppress peer_message;
+            # missing contact (PEER_ID_2) is still skipped.
             captured.clear()
-            await store.record_human_activity(PEER_ID, int(clock.wall_time()) - 10)
+            await store.record_human_activity(PEER_ID, int(clock.wall_time()) - 1)
+            assert adapter.human_active_in_chat_recently(PEER_ID, int(clock.wall_time()) - 1) is True
             await dispatcher.on_peer_message(PEER_ID, _peer_msg(PEER_ID, 6, text="Takeover active"))
             await dispatcher.on_peer_message(PEER_ID_2, _peer_msg(PEER_ID_2, 1, text="No contact"))
             await dispatcher.wait_for_idle()
-            assert captured == []
+            assert len(captured) == 1
+            assert captured[0][2]["chat_id"] == PEER_ID
+            assert captured[0][2]["message"]["msg_id"] == 6
 
             # Start an in-flight POST on a clear chat, then verify close() cancels it cleanly.
             await store.upsert_contact(PEER_ID_2, display_name="Bob")
@@ -1322,7 +1339,7 @@ async def test_webhook_peer_edit_provenance_and_adapter_wake_gate(tmp_path: Path
                 assert captured[1][2]["message"]["edited"] is True
                 assert captured[1][2]["message"]["previous_text"] == "settled edit 1"
 
-                # 3. Denylisted/outgoing guards and pre-flight suppression apply to on_peer_message_edited.
+                # 3. Denylisted/outgoing guards suppress on_peer_message_edited; human takeover does NOT (v1.6).
                 await dispatcher.on_peer_message_edited(
                     777000, _peer_msg(777000, 1, text="otp"), previous_text="old"
                 )
@@ -1338,7 +1355,9 @@ async def test_webhook_peer_edit_provenance_and_adapter_wake_gate(tmp_path: Path
                     previous_text="settled edit 2",
                 )
                 await dispatcher.wait_for_idle()
-                assert len(captured) == 2
+                assert len(captured) == 3
+                assert captured[2][2]["message"]["text"] == "takeover edit"
+                assert captured[2][2]["message"]["edited"] is True
         finally:
             await adapter.close()
     await http_client.aclose()
@@ -1774,7 +1793,7 @@ async def test_v15_daemon_activity_webhook_v2_signature_suppression_latest_msg_i
                     stall_mode = True
                     await humanizer.enqueue_send_message(
                         PEER_ID,
-                        "hello live monitor",
+                        [{"text": "hello live monitor"}],
                         mark_read=False,
                         hold_in_chat_sec=10.0,
                         offline_delay_sec=5.0,
@@ -1819,6 +1838,128 @@ async def test_v15_daemon_activity_webhook_v2_signature_suppression_latest_msg_i
                     assert len(captured) == 1  # single best-effort attempt, zero retries
             finally:
                 await humanizer.close()
+        finally:
+            await adapter.close()
+    await http_client.aclose()
+
+
+async def test_v16_draft_takeover_webhook_coalescing_upgrade_and_unsuppressed_peer_events(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock(start_mono=3000.0, start_wall=1_795_400_000.0)
+    alice = types.User(id=PEER_ID, first_name="Alice", username="alice_draft")
+    client = StubTelethonClient(entities={PEER_ID: alice})
+    captured: list[tuple[httpx.Request, bytes, dict[str, Any]]] = []
+
+    async def ok_handler(req: httpx.Request, body: bytes, parsed: dict[str, Any]) -> httpx.Response:
+        return httpx.Response(200)
+
+    http_client = _capture_transport(ok_handler, captured)
+    settings = _make_settings(tmp_path)
+    assert settings.human_takeover_cooldown_sec == 5
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(PEER_ID, display_name="Alice", username="alice_draft")
+        adapter = TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        )
+        await adapter.connect()
+        try:
+            async with WebhookDispatcher(
+                settings,
+                store,
+                adapter,
+                http_client=http_client,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+                human_takeover_throttle_sec=5.0,
+            ) as dispatcher:
+                # 1. Empty draft does not emit human_takeover.
+                await client.emit_update(
+                    types.UpdateDraftMessage(
+                        peer=types.PeerUser(PEER_ID),
+                        draft=types.DraftMessageEmpty(),
+                    )
+                )
+                await dispatcher.wait_for_idle()
+                assert captured == []
+
+                # 2. Non-empty draft emits human_takeover with trigger_reason="draft" and human_takeover_until.
+                t0 = int(clock.wall_time())
+                await client.emit_update(
+                    types.UpdateDraftMessage(
+                        peer=types.PeerUser(PEER_ID),
+                        draft=types.DraftMessage(message="on my way", date=None),
+                    )
+                )
+                await dispatcher.wait_for_idle()
+                assert len(captured) == 1
+                assert captured[0][2] == {
+                    "event": "human_takeover",
+                    "chat_id": PEER_ID,
+                    "trigger_reason": "draft",
+                    "last_human_activity_at": t0,
+                    "human_takeover_until": t0 + 5,
+                }
+
+                # 3. Rapid follow-up draft keystroke within 5s throttle is coalesced.
+                await clock.advance(1.5)
+                await client.emit_update(
+                    types.UpdateDraftMessage(
+                        peer=types.PeerUser(PEER_ID),
+                        draft=types.DraftMessage(message="on my way home", date=None),
+                    )
+                )
+                await dispatcher.wait_for_idle()
+                assert len(captured) == 1
+
+                # 4. peer_message and peer_typing during active takeover fuse are NOT suppressed.
+                await dispatcher.on_peer_typing(PEER_ID, True, 6.0)
+                await dispatcher.on_peer_message(PEER_ID, _peer_msg(PEER_ID, 200, text="still coming?"))
+                await dispatcher.wait_for_idle()
+                events_seen = [c[2]["event"] for c in captured]
+                assert events_seen == ["human_takeover", "peer_typing", "peer_message"]
+
+                # 5. Higher-tier outgoing_message within 5s upgrades past draft throttle.
+                await clock.advance(1.0)
+                t_out = int(clock.wall_time())
+                raw_out = SimpleNamespace(
+                    id=201,
+                    out=True,
+                    message="on my way home!",
+                    raw_text="on my way home!",
+                    date=datetime.fromtimestamp(t_out, tz=timezone.utc),
+                    sender_id=OWNER_ID,
+                    peer_id=types.PeerUser(PEER_ID),
+                    media=None,
+                    reply_to=None,
+                )
+                await client.emit_new_message(
+                    SimpleNamespace(
+                        is_private=True,
+                        is_group=False,
+                        is_channel=False,
+                        chat_id=PEER_ID,
+                        chat=alice,
+                        sender=None,
+                        message=raw_out,
+                    )
+                )
+                await dispatcher.wait_for_idle()
+                assert len(captured) == 4
+                assert captured[3][2] == {
+                    "event": "human_takeover",
+                    "chat_id": PEER_ID,
+                    "trigger_reason": "outgoing_message",
+                    "last_human_activity_at": t_out,
+                    "human_takeover_until": t_out + 5,
+                }
         finally:
             await adapter.close()
     await http_client.aclose()

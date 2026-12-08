@@ -62,6 +62,11 @@ DEFAULT_WEBHOOK_TIMEOUT_SEC = 10.0
 WEBHOOK_SIGNATURE_HEADER = "X-Tg-Cadence-Signature"
 WEBHOOK_TIMESTAMP_HEADER = "X-Webhook-Timestamp"
 WEBHOOK_SIGNATURE_V2_HEADER = "X-Webhook-Signature-V2"
+_TAKEOVER_TRIGGER_PRIORITY: dict[str, int] = {
+    "read_receipt": 1,
+    "draft": 2,
+    "outgoing_message": 3,
+}
 _UNSET = object()
 
 
@@ -220,9 +225,8 @@ class WebhookDispatcher:
             self._webhook_secret = None
 
         self._delivery_tasks: set[asyncio.Task[None]] = set()
-        self._takeover_seq: dict[int, int] = {}
         self._peer_typing_state: dict[int, _PeerTypingEmitState] = {}
-        self._last_takeover_sent_mono: dict[int, float] = {}
+        self._last_takeover_sent: dict[int, tuple[float, str]] = {}
         self._chat_locks: dict[int, asyncio.Lock] = {}
         self._daemon_activity_locks: dict[int, asyncio.Lock] = {}
         self._started = False
@@ -294,7 +298,7 @@ class WebhookDispatcher:
 
         self._delivery_tasks.clear()
         self._peer_typing_state.clear()
-        self._last_takeover_sent_mono.clear()
+        self._last_takeover_sent.clear()
         self._daemon_activity_locks.clear()
 
         if self._owns_http_client and self._http_client is not None:
@@ -315,12 +319,11 @@ class WebhookDispatcher:
         return not isinstance(chat_id, bool) and isinstance(chat_id, int) and chat_id > 0
 
     def _is_suppressed_contact(self, chat_id: int, contact: ContactRecord | None) -> bool:
-        """Evaluate pre-flight suppression for peer_message and peer_typing (ADR 0005 §1, ADR 0006 §4)."""
-        if contact is None:
-            return True
-        if self.adapter.human_active_in_chat_recently(chat_id, contact.last_human_activity_at):
-            return True
-        return False
+        """Evaluate pre-flight contact existence for peer_message and peer_typing (Cadence Protocol v1.6 §3).
+
+        Never suppresses on human_active_in_chat_recently: Envoy owns behavioral takeover blackouts.
+        """
+        return contact is None
 
     async def on_peer_message(self, chat_id: int, message: MessageRecord) -> None:
         """Emit an immediate peer_message webhook for a non-suppressed incoming peer message."""
@@ -362,13 +365,12 @@ class WebhookDispatcher:
         if message.chat_id != chat_id or message.is_outgoing or message.origin != "peer":
             return
 
-        takeover_seq_before = self._takeover_seq.get(chat_id, 0)
         try:
             contact = await self.store.get_contact(chat_id)
         except (DenylistedChatError, ChatNotAllowedError):
             return
 
-        if self._closing or self._takeover_seq.get(chat_id, 0) != takeover_seq_before:
+        if self._closing:
             return
         if self._is_suppressed_contact(chat_id, contact):
             return
@@ -378,7 +380,7 @@ class WebhookDispatcher:
             chat_id, read_inbox_max_id=contact.read_inbox_max_id
         )
         aborted_draft = await self.store.get_last_aborted_draft(chat_id)
-        if self._closing or self._takeover_seq.get(chat_id, 0) != takeover_seq_before:
+        if self._closing:
             return
 
         # Clear cached typing state so a peer's subsequent message typing starts a fresh False -> True edge.
@@ -451,13 +453,12 @@ class WebhookDispatcher:
         async with lock:
             if self._closing:
                 return
-            takeover_seq_before = self._takeover_seq.get(chat_id, 0)
             try:
                 contact = await self.store.get_contact(chat_id)
             except (DenylistedChatError, ChatNotAllowedError):
                 return
 
-            if self._closing or self._takeover_seq.get(chat_id, 0) != takeover_seq_before:
+            if self._closing:
                 return
             if self._is_suppressed_contact(chat_id, contact):
                 return
@@ -497,12 +498,9 @@ class WebhookDispatcher:
             self._spawn_delivery_task(chat_id, "peer_typing", raw_body)
 
     async def on_human_takeover(self, chat_id: int, trigger_reason: str) -> None:
-        """Emit coalesced/throttled human_takeover webhook for visible chats (ADR 0005 §1, ADR 0006 §4)."""
+        """Emit coalesced/throttled human_takeover webhook for visible chats (ADR 0005 §1, Cadence Protocol v1.6 §3.3)."""
         if not self._is_valid_peer_chat_id(chat_id):
             return
-
-        self._takeover_seq[chat_id] = self._takeover_seq.get(chat_id, 0) + 1
-        self._peer_typing_state.pop(chat_id, None)
 
         if self._closing or not self.is_enabled:
             return
@@ -527,27 +525,41 @@ class WebhookDispatcher:
 
             if self._closing:
                 return
-            # ADR 0006 §4 & Cadence Protocol v1.2 §3: Suppress human_takeover only on visibility blocks.
+            # ADR 0006 §4 & Cadence Protocol v1.6 §3: Suppress human_takeover only on visibility blocks.
 
             now_mono = self._monotonic()
-            last_sent_mono = self._last_takeover_sent_mono.get(chat_id)
-            if (
-                last_sent_mono is not None
-                and (now_mono - last_sent_mono) < self._human_takeover_throttle_sec
-            ):
-                return
-            self._last_takeover_sent_mono[chat_id] = now_mono
+            last_entry = self._last_takeover_sent.get(chat_id)
+            if last_entry is not None:
+                last_sent_mono, last_reason = last_entry
+                if (now_mono - last_sent_mono) < self._human_takeover_throttle_sec:
+                    # Coalesce rapid same-or-lower-tier takeover signals (e.g. draft keystrokes or
+                    # read_receipt after outgoing_message), while allowing higher-tier upgrades
+                    # (e.g. draft -> outgoing_message) so Envoy upgrades blackout tier and clears pause.
+                    prev_prio = _TAKEOVER_TRIGGER_PRIORITY.get(last_reason, 0)
+                    curr_prio = _TAKEOVER_TRIGGER_PRIORITY.get(trigger_reason, 0)
+                    if curr_prio <= prev_prio:
+                        return
+            self._last_takeover_sent[chat_id] = (now_mono, trigger_reason)
 
             last_human_activity_at = (
                 contact.last_human_activity_at
                 if contact is not None and contact.last_human_activity_at is not None
                 else int(self._wall_time())
             )
+            adapter_until = self.adapter.human_takeover_until(
+                chat_id, persisted_last_human_activity_at=last_human_activity_at
+            )
+            human_takeover_until = (
+                adapter_until
+                if adapter_until is not None
+                else int(last_human_activity_at + self.settings.human_takeover_cooldown_sec)
+            )
             payload = HumanTakeoverWebhookPayload(
                 event="human_takeover",
                 chat_id=chat_id,
                 trigger_reason=trigger_reason,
                 last_human_activity_at=last_human_activity_at,
+                human_takeover_until=human_takeover_until,
             )
             raw_body = payload.model_dump_json().encode("utf-8")
             self._spawn_delivery_task(chat_id, "human_takeover", raw_body)

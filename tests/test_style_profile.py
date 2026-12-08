@@ -27,6 +27,7 @@ from tg_cadence.models import (
     MediaMetadata,
     MessageOrigin,
     MessageRecord,
+    OutboundBubble,
     OutboundJobRecord,
 )
 from tg_cadence.tg_client import TelegramAdapter
@@ -202,7 +203,7 @@ async def test_style_profile_denylist_scoping_and_anti_collapse(tmp_path: Path) 
                 job_id="job-daemon-backfill",
                 chat_id=CHAT_ID,
                 job_type="send_message",
-                bubbles=["Backfilled daemon msg."],
+                bubbles=[OutboundBubble(text="Backfilled daemon msg.")],
                 status="sent",
                 sent_msg_ids=[3],
                 created_at=NOW - 800,

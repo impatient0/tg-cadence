@@ -17,6 +17,7 @@ from tg_cadence.models import (
     MediaMetadata,
     MessageReaction,
     MessageRecord,
+    OutboundBubble,
     OutboundJobRecord,
 )
 
@@ -396,7 +397,7 @@ async def test_unread_count_read_chat_pagination_and_outbound_draft_context() ->
             job_id="job-aborted",
             chat_id=101,
             job_type="send_message",
-            bubbles=["First bubble", "Second bubble", "Third bubble"],
+            bubbles=[OutboundBubble(text="First bubble"), OutboundBubble(text="Second bubble"), OutboundBubble(text="Third bubble")],
             status="aborted_new_message",
             sent_msg_ids=[9001],
             created_at=2000,
@@ -410,7 +411,7 @@ async def test_unread_count_read_chat_pagination_and_outbound_draft_context() ->
             job_id="job-queued",
             chat_id=101,
             job_type="send_message",
-            bubbles=["Retry bubble"],
+            bubbles=[OutboundBubble(text="Retry bubble")],
             status="queued",
             created_at=2006,
             updated_at=2006,
@@ -581,7 +582,7 @@ async def test_outbound_job_crud_and_fifo_ordering() -> None:
             job_id="j1",
             chat_id=101,
             job_type="send_message",
-            bubbles=["one", "two"],
+            bubbles=[OutboundBubble(text="one"), OutboundBubble(text="two")],
             status="queued",
             created_at=100,
             updated_at=100,
@@ -599,7 +600,7 @@ async def test_outbound_job_crud_and_fifo_ordering() -> None:
             job_id="j3",
             chat_id=202,
             job_type="send_message",
-            bubbles=["hi"],
+            bubbles=[OutboundBubble(text="hi")],
             status="queued",
             created_at=102,
             updated_at=102,
@@ -834,7 +835,7 @@ async def test_m1_schema_migration_preserves_rows_and_is_idempotent(tmp_path: Pa
         assert j0 is not None
         assert j0.patience == 0.0
         assert j0.payload is None
-        assert j0.bubbles == ["hello"]
+        assert j0.bubbles == [OutboundBubble(text="hello")]
         assert j1 is not None
         assert j1.patience is None
         assert j1.payload is None
@@ -878,7 +879,7 @@ async def test_outbound_job_patience_payload_and_cancel_active_outbound_jobs() -
             job_id="j1",
             chat_id=101,
             job_type="send_message",
-            bubbles=["one"],
+            bubbles=[OutboundBubble(text="one")],
             payload={"kind": "text", "attempt": 1},
             patience=0.25,
             status="queued",
@@ -899,7 +900,7 @@ async def test_outbound_job_patience_payload_and_cancel_active_outbound_jobs() -
             job_id="j3",
             chat_id=101,
             job_type="send_message",
-            bubbles=["already sent"],
+            bubbles=[OutboundBubble(text="already sent")],
             patience=1.0,
             status="sent",
             sent_msg_ids=[800],
@@ -910,7 +911,7 @@ async def test_outbound_job_patience_payload_and_cancel_active_outbound_jobs() -
             job_id="j4",
             chat_id=202,
             job_type="send_message",
-            bubbles=["other chat"],
+            bubbles=[OutboundBubble(text="other chat")],
             patience=0.9,
             status="queued",
             created_at=102,
@@ -1002,7 +1003,7 @@ async def test_get_unread_count_and_last_aborted_draft_helpers(tmp_path: Path) -
                 job_id="aborted-1",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["Part 1", "Part 2"],
+                bubbles=[OutboundBubble(text="Part 1"), OutboundBubble(text="Part 2")],
                 status="aborted_new_message",
                 sent_msg_ids=[12],
                 created_at=105,
@@ -1511,7 +1512,7 @@ async def test_style_profile_shape_session_gap_prompt_balance_and_max_samples() 
                 job_id="job-backfill-exclude",
                 chat_id=chat_id,
                 job_type="send_message",
-                bubbles=["daemon backfill leak"],
+                bubbles=[OutboundBubble(text="daemon backfill leak")],
                 status="sent",
                 sent_msg_ids=[9],
                 created_at=now - 800,
@@ -2118,7 +2119,7 @@ async def test_pacing_history_privacy_origins_questions_and_bounds(tmp_path: Pat
                 job_id="job_legacy_daemon",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["SECRET_LEGACY_DAEMON"],
+                bubbles=[OutboundBubble(text="SECRET_LEGACY_DAEMON")],
                 status="sent",
                 sent_msg_ids=[4],
                 created_at=1040,
@@ -2145,7 +2146,7 @@ async def test_pacing_history_privacy_origins_questions_and_bounds(tmp_path: Pat
                 job_id="job_carol_collision",
                 chat_id=103,
                 job_type="send_message",
-                bubbles=["hi"],
+                bubbles=[OutboundBubble(text="hi")],
                 status="sent",
                 sent_msg_ids=[4],
                 created_at=1049,
@@ -2321,7 +2322,7 @@ async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
                 job_id="other-chat-send",
                 chat_id=102,
                 job_type="send_message",
-                bubbles=["wrong chat"],
+                bubbles=[OutboundBubble(text="wrong chat")],
                 status="in_progress",
                 created_at=100,
                 updated_at=100,
@@ -2334,7 +2335,7 @@ async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
                 job_id="send-in-progress",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["hello"],
+                bubbles=[OutboundBubble(text="hello")],
                 status="in_progress",
                 created_at=200,
                 updated_at=205,
@@ -2379,7 +2380,7 @@ async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
                 job_id="send-queued-older",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["queued reply"],
+                bubbles=[OutboundBubble(text="queued reply")],
                 status="queued",
                 created_at=350,
                 updated_at=350,
@@ -2395,7 +2396,7 @@ async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
                 job_id="send-queued-same-ts-second",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["same ts second"],
+                bubbles=[OutboundBubble(text="same ts second")],
                 status="queued",
                 created_at=350,
                 updated_at=350,
@@ -2406,7 +2407,7 @@ async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
                 job_id="send-queued-newer-ts",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["newer ts"],
+                bubbles=[OutboundBubble(text="newer ts")],
                 status="queued",
                 created_at=360,
                 updated_at=360,
@@ -2417,7 +2418,7 @@ async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:
                 job_id="send-in-progress-newer",
                 chat_id=101,
                 job_type="send_message",
-                bubbles=["active now"],
+                bubbles=[OutboundBubble(text="active now")],
                 status="in_progress",
                 created_at=370,
                 updated_at=370,
@@ -2567,3 +2568,74 @@ async def test_get_inbox_status_volume_window_days() -> None:
         for bad_days in (0, -1, 91, True, False, 7.5, "7"):
             with pytest.raises(ValueError, match="volume_window_days"):
                 await store.get_inbox_status(volume_window_days=bad_days, now=now)  # type: ignore[arg-type]
+
+
+async def test_v16_default_5s_takeover_until_and_structured_or_legacy_bubbles() -> None:
+    async with SqliteStore(":memory:") as store:
+        assert store.human_takeover_cooldown_sec == 5
+        await store.upsert_contact(101, display_name="Alice", now=1000)
+
+        # No activity -> inactive, human_takeover_until is None
+        before = await store.read_chat(101, now=1000)
+        assert before.human_active_in_chat_recently is False
+        assert before.human_takeover_until is None
+
+        # Record human activity at t=1000 -> active until 1005
+        await store.record_human_activity(101, 1000, now=1000)
+        active = await store.read_chat(101, now=1004)
+        assert active.human_active_in_chat_recently is True
+        assert active.human_takeover_until == 1005
+
+        expired = await store.read_chat(101, now=1005)
+        assert expired.human_active_in_chat_recently is False
+        assert expired.human_takeover_until is None
+
+        # Structured per-bubble OutboundJobRecord round-trip
+        structured_job = OutboundJobRecord(
+            job_id="job-v16",
+            chat_id=101,
+            job_type="send_message",
+            bubbles=[
+                OutboundBubble(text="answer 1", reply_to_msg_id=10),
+                OutboundBubble(text="answer 2", reply_to_msg_id=None),
+                OutboundBubble(text="answer 3", reply_to_msg_id=12),
+            ],
+            status="aborted_new_message",
+            sent_msg_ids=[99],
+            created_at=1010,
+            updated_at=1011,
+        )
+        await store.create_outbound_job(structured_job)
+        fetched = await store.get_outbound_job("job-v16")
+        assert fetched is not None
+        assert fetched.bubbles == [
+            OutboundBubble(text="answer 1", reply_to_msg_id=10),
+            OutboundBubble(text="answer 2", reply_to_msg_id=None),
+            OutboundBubble(text="answer 3", reply_to_msg_id=12),
+        ]
+
+        # aborted_draft still returns plain list[str] summaries
+        aborted = await store.get_last_aborted_draft(101)
+        assert aborted is not None
+        assert aborted.sent_bubbles == ["answer 1"]
+        assert aborted.unsent_bubbles == ["answer 2", "answer 3"]
+
+        # Legacy pre-v1.6 SQLite row (list[str] + top-level reply_to_msg_id) upgrades cleanly
+        await store.connection.execute(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, bubbles_json, mark_read, reply_to_msg_id,
+                status, sent_msg_ids_json, created_at, updated_at
+            ) VALUES (
+                'job-legacy-v15', 101, 'send_message', '["legacy 1", "legacy 2"]', 1, 77,
+                'queued', '[]', 1020, 1020
+            )
+            """
+        )
+        await store.connection.commit()
+        legacy = await store.get_outbound_job("job-legacy-v15")
+        assert legacy is not None
+        assert legacy.bubbles == [
+            OutboundBubble(text="legacy 1", reply_to_msg_id=77),
+            OutboundBubble(text="legacy 2", reply_to_msg_id=None),
+        ]
