@@ -1,7 +1,7 @@
 # `tg-cadence`
 
 `tg-cadence` is a single-process, self-hosted Python 3.12+ (`asyncio`) Telegram DM daemon and Model Context Protocol (MCP) server built on MTProto (`telethon`) and SQLite (`WAL` + `FTS5`).
-It serves as the mechanical Cadence Protocol `v1.6` transport connector underneath Envoy—mirroring private Telegram conversations, executing humanized outbound MTProto cadence, and enforcing static safety fuses and capability-scoped token isolation.
+It serves as the mechanical Cadence Protocol `v1.7` transport connector underneath Envoy—mirroring private Telegram conversations, executing humanized outbound MTProto cadence, and enforcing static safety fuses and capability-scoped token isolation.
 
 ---
 
@@ -74,7 +74,7 @@ tg-cadence/
 ## Documentation
 
 - [`AGENTS.md`](AGENTS.md) — Engineering rules, domain invariants, and verification gates.
-- [`docs/cadence-protocol.md`](docs/cadence-protocol.md) — Vendored Cadence Protocol `v1` (currently `v1.6`) wire specification (canonical source owned by Envoy; `tg-cadence` is the `v1` reference connector implementation).
+- [`docs/cadence-protocol.md`](docs/cadence-protocol.md) — Vendored Cadence Protocol `v1` (currently `v1.7`) wire specification (canonical source owned by Envoy; `tg-cadence` is the `v1` reference connector implementation).
 - [`docs/adr/README.md`](docs/adr/README.md) — Architecture Decision Records covering the SQLite schema, dual MCP surfaces, HMAC tokens, humanizer state machine, raw webhooks, and static transport fuses.
 - [`docs/backlog.md`](docs/backlog.md) — Actionability-tiered engineering backlog.
 

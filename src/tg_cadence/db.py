@@ -39,8 +39,11 @@ from tg_cadence.models import (
     ReadChatResponse,
     SearchChatHistoryResponse,
     SearchMatch,
+    StyleCandidateKind,
+    StyleCandidateMessage,
+    StyleCandidateSnippet,
+    StyleMetrics,
     StyleProfile,
-    StyleSampleTurn,
     is_chat_visible,
     is_denylisted_chat_id,
 )
@@ -81,13 +84,17 @@ _KNOWN_ORIGINS: frozenset[str] = frozenset({"human", "daemon", "peer"})
 
 _STYLE_MAX_LOOKBACK_DAYS = 365
 _STYLE_SCAN_LIMIT = 300
+_STYLE_PRECEDING_BURST_LIMIT = 100
 _STYLE_TURN_GAP_SEC = 60
 _STYLE_SESSION_GAP_SEC = 3600
-_STYLE_PEER_PROMPT_MAX_CHARS = 80
 _STYLE_MIN_TURNS = 3
-_STYLE_MIN_SAMPLE_TURNS = 3
-_STYLE_MAX_SAMPLE_TURNS = 20
-_STYLE_DEFAULT_SAMPLE_TURNS = 8
+_STYLE_MIN_CANDIDATES = 1
+_STYLE_MAX_CANDIDATES = 100
+_STYLE_DEFAULT_CANDIDATES = 40
+_STYLE_MIN_PROMPT_GAP_SEC = 60
+_STYLE_MAX_PROMPT_GAP_SEC = 86400
+_STYLE_DEFAULT_PROMPT_GAP_SEC = 1800
+_STYLE_SHORT_REPLY_MAX_CHARS = 25
 
 _PACING_MAX_CHATS = 100
 _PACING_DEFAULT_MAX_CHATS = 25
@@ -279,319 +286,430 @@ def _truncate_preview(text: str, max_chars: int) -> str:
     return text[: max_chars - 3] + "..."
 
 
-def _truncate_peer_prompt(
-    text: str | None, max_chars: int = _STYLE_PEER_PROMPT_MAX_CHARS
-) -> str | None:
-    if text is None:
-        return None
-    cleaned = text.strip()
-    if not cleaned:
-        return None
-    if len(cleaned) <= max_chars:
-        return cleaned
-    if max_chars <= 3:
-        return cleaned[:max_chars]
-    cutoff = max_chars - 3
-    prefix = cleaned[:cutoff]
-    last_ws = max(prefix.rfind(" "), prefix.rfind("\n"), prefix.rfind("\t"))
-    if last_ws >= max_chars // 2:
-        prefix = prefix[:last_ws]
-    return prefix.rstrip() + "..."
-
-
 def _extract_emojis(text: str) -> list[str]:
     return _EMOJI_RE.findall(text)
 
 
 @dataclass(frozen=True, slots=True)
-class _SegmentedOwnerTurn:
-    """Internal segmented owner turn with boundary timestamps for session-gap clustering (ADR 0005 §3)."""
+class _SegmentedCandidateTurn:
+    """Segmented authentic owner turn with gap-bounded preceding peer burst (Cadence Protocol v1.7, ADR 0005 §3)."""
 
-    turn: StyleSampleTurn
+    kind: StyleCandidateKind
+    peer_messages: list[StyleCandidateMessage]
+    owner_messages: list[StyleCandidateMessage]
     start_ts: int
     end_ts: int
 
 
-def _turn_dedup_key(turn: StyleSampleTurn) -> str | None:
-    if len(turn.owner_bubbles) == 1:
-        return turn.owner_bubbles[0].strip().casefold()
+def _parse_sticker_emoji(raw_meta: str | None) -> str | None:
+    if not raw_meta:
+        return None
+    try:
+        parsed = json.loads(raw_meta)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    sticker_emoji = parsed.get("sticker_emoji")
+    return sticker_emoji if isinstance(sticker_emoji, str) and sticker_emoji else None
+
+
+def _parse_style_reactions(
+    raw_reactions: str | None,
+    *,
+    msg_id: int,
+    is_outgoing: bool,
+    daemon_reactions: set[tuple[int, str]],
+) -> list[MessageReaction]:
+    if not raw_reactions:
+        return []
+    try:
+        entries = json.loads(raw_reactions)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    reactions: list[MessageReaction] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        emoji = entry.get("emoji")
+        if not isinstance(emoji, str) or not emoji:
+            continue
+        raw_count = entry.get("count", 1)
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 1:
+            continue
+        chosen = entry.get("chosen") is True
+        # Cadence Protocol v1.7 §4.2: exclude completed daemon send_reaction markers from owner style evidence.
+        if not is_outgoing and chosen and (msg_id, emoji) in daemon_reactions:
+            if raw_count <= 1:
+                continue
+            reactions.append(MessageReaction(emoji=emoji, count=raw_count - 1, chosen=False))
+            continue
+        reactions.append(MessageReaction(emoji=emoji, count=raw_count, chosen=chosen))
+    return reactions
+
+
+def _row_to_style_candidate_message(
+    row: aiosqlite.Row,
+    *,
+    daemon_reactions: set[tuple[int, str]],
+) -> StyleCandidateMessage:
+    msg_id = int(row["msg_id"])
+    is_outgoing = bool(row["is_outgoing"])
+    raw_reply_to = row["reply_to_msg_id"]
+    reply_to_msg_id = (
+        int(raw_reply_to)
+        if raw_reply_to is not None and not isinstance(raw_reply_to, bool)
+        else None
+    )
+    return StyleCandidateMessage(
+        msg_id=msg_id,
+        role="owner" if is_outgoing else "peer",
+        timestamp=int(row["timestamp"]),
+        text=row["text"],
+        reply_to_msg_id=reply_to_msg_id,
+        media_type=row["media_type"],
+        sticker_emoji=_parse_sticker_emoji(row["media_meta_json"]),
+        reactions=_parse_style_reactions(
+            row["reactions_json"],
+            msg_id=msg_id,
+            is_outgoing=is_outgoing,
+            daemon_reactions=daemon_reactions,
+        ),
+    )
+
+
+def _classify_candidate_kind(
+    peer_messages: Sequence[StyleCandidateMessage],
+    owner_messages: Sequence[StyleCandidateMessage],
+) -> StyleCandidateKind:
+    """Classify candidate snippet kind per Cadence Protocol v1.7 §4.2 and Envoy ADR 0012 §2."""
+    if any(msg.reply_to_msg_id is not None for msg in owner_messages):
+        return "quote_reply"
+    if not peer_messages:
+        return "owner_initiated"
+    if len(owner_messages) == 1:
+        owner_text = (owner_messages[0].text or "").strip()
+        has_owner_reaction = any(
+            reaction.chosen for peer_msg in peer_messages for reaction in peer_msg.reactions
+        )
+        if len(owner_text) <= _STYLE_SHORT_REPLY_MAX_CHARS or has_owner_reaction:
+            return "reaction_or_short"
+    return "reply"
+
+
+def _candidate_dedup_key(turn: _SegmentedCandidateTurn) -> str | None:
+    if (
+        len(turn.owner_messages) == 1
+        and turn.owner_messages[0].reply_to_msg_id is None
+        and turn.owner_messages[0].media_type is None
+        and turn.owner_messages[0].text is not None
+    ):
+        return turn.owner_messages[0].text.strip().casefold()
     return None
 
 
-def _classify_turn_shape(turn: StyleSampleTurn) -> str:
-    """Classify turn into shape bucket for stratified StyleProfile sampling (ADR 0005 §3)."""
-    bubble_count = len(turn.owner_bubbles)
-    total_chars = sum(len(b) for b in turn.owner_bubbles)
-    max_bubble_chars = max((len(b) for b in turn.owner_bubbles), default=0)
-    # Check long_substantive before multi_bubble so multi-bubble turns > 150 chars classify as long_substantive.
-    if max_bubble_chars > 120 or total_chars > 150:
-        return "long_substantive"
-    if bubble_count >= 2:
-        return "multi_bubble"
-    if max_bubble_chars >= 26:
-        return "medium_single"
-    return "short_single"
+def _classify_candidate_bucket(turn: _SegmentedCandidateTurn) -> str:
+    """Classify candidate turn into shape/kind bucket for stratified sampling (Cadence Protocol v1.7, ADR 0005 §3)."""
+    if turn.kind == "quote_reply":
+        return "quote_reply"
+    if turn.kind == "owner_initiated":
+        return "owner_initiated_multi" if len(turn.owner_messages) >= 2 else "owner_initiated"
+    if len(turn.owner_messages) >= 2:
+        return "multi_bubble_reply"
+    if turn.kind == "reaction_or_short":
+        return "reaction_or_short"
+    return "reply_substantive"
 
 
-def _select_style_sample_turns(
-    segmented_turns: Sequence[_SegmentedOwnerTurn],
+def _select_style_candidates(
+    segmented_turns: Sequence[_SegmentedCandidateTurn],
     *,
-    max_samples: int = _STYLE_DEFAULT_SAMPLE_TURNS,
-) -> list[StyleSampleTurn]:
-    """Select shape- and session-gap-stratified turns in chronological order (ADR 0005 §3)."""
+    max_candidates: int = _STYLE_DEFAULT_CANDIDATES,
+) -> list[StyleCandidateSnippet]:
+    """Select recency-, session-, kind-, and shape-stratified snippets in chronological order (Cadence Protocol v1.7, ADR 0005 §3)."""
     total = len(segmented_turns)
-    target_count = min(max_samples, total)
+    target_count = min(max_candidates, total)
     if total <= target_count:
-        return [item.turn for item in segmented_turns]
-
-    # Cluster consecutive turns separated by >= 1h (3600s) gaps into conversation sessions (ADR 0005 §3).
-    session_ids: list[int] = [0]
-    for idx in range(1, total):
-        gap_sec = segmented_turns[idx].start_ts - segmented_turns[idx - 1].end_ts
-        prev_session = session_ids[-1]
-        session_ids.append(prev_session + 1 if gap_sec >= _STYLE_SESSION_GAP_SEC else prev_session)
-    num_sessions = session_ids[-1] + 1
-
-    # Partition recent (~1/3) vs older (~2/3) by sessions when multiple sessions exist so a single
-    # dense recent thread cannot crowd out older sessions; fall back to index split for 1 session.
-    if num_sessions >= 2:
-        recent_sessions = max(1, round(num_sessions / 3))
-        split_session = num_sessions - recent_sessions
-        older_indices = [idx for idx in range(total) if session_ids[idx] < split_session]
-        recent_indices = [idx for idx in range(total) if session_ids[idx] >= split_session]
-        per_session_cap: int | None = max(1, math.ceil(target_count / num_sessions))
+        chosen_indices = list(range(total))
     else:
-        recent_size = max(1, round(total / 3))
-        split_idx = total - recent_size
-        older_indices = list(range(0, split_idx))
-        recent_indices = list(range(split_idx, total))
-        per_session_cap = None
+        # Cluster consecutive turns separated by >= 1h (3600s) gaps into conversation sessions (ADR 0005 §3).
+        session_ids: list[int] = [0]
+        for idx in range(1, total):
+            gap_sec = segmented_turns[idx].start_ts - segmented_turns[idx - 1].end_ts
+            prev_session = session_ids[-1]
+            session_ids.append(
+                prev_session + 1 if gap_sec >= _STYLE_SESSION_GAP_SEC else prev_session
+            )
+        num_sessions = session_ids[-1] + 1
 
-    recent_target = min(len(recent_indices), round(target_count * 0.6))
-    older_target = target_count - recent_target
-    if older_target > len(older_indices):
-        older_target = len(older_indices)
-        recent_target = min(len(recent_indices), target_count - older_target)
+        # Partition recent (~1/3) vs older (~2/3) by sessions when multiple sessions exist so a single
+        # dense recent thread cannot crowd out older sessions; fall back to index split for 1 session.
+        if num_sessions >= 2:
+            recent_sessions = max(1, round(num_sessions / 3))
+            split_session = num_sessions - recent_sessions
+            older_indices = [idx for idx in range(total) if session_ids[idx] < split_session]
+            recent_indices = [idx for idx in range(total) if session_ids[idx] >= split_session]
+            per_session_cap: int | None = max(1, math.ceil(target_count / num_sessions))
+        else:
+            recent_size = max(1, round(total / 3))
+            split_idx = total - recent_size
+            older_indices = list(range(0, split_idx))
+            recent_indices = list(range(split_idx, total))
+            per_session_cap = None
 
-    shapes = [_classify_turn_shape(item.turn) for item in segmented_turns]
-    prompted_flags = [item.turn.peer_prompt is not None for item in segmented_turns]
-    dedup_keys = [_turn_dedup_key(item.turn) for item in segmented_turns]
+        recent_target = min(len(recent_indices), round(target_count * 0.6))
+        older_target = target_count - recent_target
+        if older_target > len(older_indices):
+            older_target = len(older_indices)
+            recent_target = min(len(recent_indices), target_count - older_target)
 
-    selected_set: set[int] = set()
-    used_keys: set[str] = set()
-    session_counts: Counter[int] = Counter()
-    shape_counts: Counter[str] = Counter()
-    prompted_counts: Counter[bool] = Counter()
-    recent_picked = 0
-    older_picked = 0
+        kinds = [turn.kind for turn in segmented_turns]
+        buckets = [_classify_candidate_bucket(turn) for turn in segmented_turns]
+        dedup_keys = [_candidate_dedup_key(turn) for turn in segmented_turns]
+        older_kinds = {kinds[idx] for idx in older_indices}
+        recent_kinds = {kinds[idx] for idx in recent_indices}
 
-    def _pick_from_pool(
-        pool: list[int],
-        limit: int,
-        *,
-        prefer_latest: bool,
-        session_cap: int | None,
-        allow_duplicates: bool,
-    ) -> int:
-        if limit <= 0 or not pool:
-            return 0
-        picked_positions = [pos for pos, idx in enumerate(pool) if idx in selected_set]
-        picked_here = 0
-        pool_len = len(pool)
+        selected_set: set[int] = set()
+        used_keys: set[str] = set()
+        session_counts: Counter[int] = Counter()
+        kind_counts: Counter[str] = Counter()
+        bucket_counts: Counter[str] = Counter()
+        recent_picked = 0
+        older_picked = 0
 
-        while picked_here < limit:
-            best_pos: int | None = None
-            best_score: tuple[int, int, int, int, int, int] | None = None
-            for pos, idx in enumerate(pool):
-                if idx in selected_set:
-                    continue
-                sess_id = session_ids[idx]
-                if session_cap is not None and session_counts[sess_id] >= session_cap:
-                    continue
-                dkey = dedup_keys[idx]
-                if not allow_duplicates and dkey is not None and dkey in used_keys:
-                    continue
+        def _pick_from_pool(
+            pool: list[int],
+            limit: int,
+            *,
+            other_pool_kinds: set[str],
+            prefer_latest: bool,
+            session_cap: int | None,
+            allow_duplicates: bool,
+        ) -> int:
+            if limit <= 0 or not pool:
+                return 0
+            picked_positions = [pos for pos, idx in enumerate(pool) if idx in selected_set]
+            picked_here = 0
+            pool_len = len(pool)
 
-                shape = shapes[idx]
-                prompted = prompted_flags[idx]
-                if not picked_positions:
-                    spacing_score = pos if prefer_latest else -abs(pos - (pool_len // 2))
-                else:
-                    spacing_score = min(abs(pos - p) for p in picked_positions)
+            while picked_here < limit:
+                best_pos: int | None = None
+                best_score: tuple[int, int, int, int, int, int, int, int] | None = None
+                for pos, idx in enumerate(pool):
+                    if idx in selected_set:
+                        continue
+                    sess_id = session_ids[idx]
+                    if session_cap is not None and session_counts[sess_id] >= session_cap:
+                        continue
+                    dkey = dedup_keys[idx]
+                    if not allow_duplicates and dkey is not None and dkey in used_keys:
+                        continue
 
-                score = (
-                    1 if shape_counts[shape] == 0 else 0,
-                    -session_counts[sess_id],
-                    -prompted_counts[prompted],
-                    -shape_counts[shape],
-                    spacing_score,
-                    pos,
-                )
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best_pos = pos
+                    kind = kinds[idx]
+                    bucket = buckets[idx]
+                    if not picked_positions:
+                        spacing_score = pos if prefer_latest else -abs(pos - (pool_len // 2))
+                    else:
+                        spacing_score = min(abs(pos - p) for p in picked_positions)
 
-            if best_pos is None:
+                    unseen_kind = 1 if kind_counts[kind] == 0 else 0
+                    pool_exclusive_unseen_kind = (
+                        1 if unseen_kind and kind not in other_pool_kinds else 0
+                    )
+                    score = (
+                        unseen_kind,
+                        pool_exclusive_unseen_kind,
+                        1 if bucket_counts[bucket] == 0 else 0,
+                        -session_counts[sess_id],
+                        -kind_counts[kind],
+                        -bucket_counts[bucket],
+                        spacing_score,
+                        pos,
+                    )
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_pos = pos
+
+                if best_pos is None:
+                    break
+
+                chosen_idx = pool[best_pos]
+                selected_set.add(chosen_idx)
+                picked_positions.append(best_pos)
+                picked_here += 1
+                session_counts[session_ids[chosen_idx]] += 1
+                kind_counts[kinds[chosen_idx]] += 1
+                bucket_counts[buckets[chosen_idx]] += 1
+                dkey = dedup_keys[chosen_idx]
+                if dkey is not None:
+                    used_keys.add(dkey)
+
+            return picked_here
+
+        for session_cap, allow_duplicates, respect_targets in (
+            (per_session_cap, False, True),
+            (None, False, True),
+            (None, False, False),
+            (per_session_cap, True, True),
+            (None, True, False),
+        ):
+            if len(selected_set) >= target_count:
                 break
+            recent_need = (
+                max(0, recent_target - recent_picked)
+                if respect_targets
+                else target_count - len(selected_set)
+            )
+            recent_picked += _pick_from_pool(
+                recent_indices,
+                recent_need,
+                other_pool_kinds=older_kinds,
+                prefer_latest=True,
+                session_cap=session_cap,
+                allow_duplicates=allow_duplicates,
+            )
+            older_need = (
+                max(0, older_target - older_picked)
+                if respect_targets
+                else target_count - len(selected_set)
+            )
+            older_picked += _pick_from_pool(
+                older_indices,
+                older_need,
+                other_pool_kinds=recent_kinds,
+                prefer_latest=False,
+                session_cap=session_cap,
+                allow_duplicates=allow_duplicates,
+            )
 
-            chosen_idx = pool[best_pos]
-            selected_set.add(chosen_idx)
-            picked_positions.append(best_pos)
-            picked_here += 1
-            session_counts[session_ids[chosen_idx]] += 1
-            shape_counts[shapes[chosen_idx]] += 1
-            prompted_counts[prompted_flags[chosen_idx]] += 1
-            dkey = dedup_keys[chosen_idx]
-            if dkey is not None:
-                used_keys.add(dkey)
+        chosen_indices = sorted(selected_set)
 
-        return picked_here
-
-    # Multi-pass selection: (1) capped unique per-pool, (2) uncapped unique per-pool spillover,
-    # (3) cross-pool unique spillover, (4) capped duplicate fallback, (5) uncapped duplicate fallback.
-    for session_cap, allow_duplicates, respect_targets in (
-        (per_session_cap, False, True),
-        (None, False, True),
-        (None, False, False),
-        (per_session_cap, True, True),
-        (None, True, False),
-    ):
-        if len(selected_set) >= target_count:
-            break
-        recent_need = (
-            max(0, recent_target - recent_picked)
-            if respect_targets
-            else target_count - len(selected_set)
+    return [
+        StyleCandidateSnippet(
+            snippet_id=f"s{seq_num}",
+            kind=segmented_turns[turn_idx].kind,
+            messages=[
+                *segmented_turns[turn_idx].peer_messages,
+                *segmented_turns[turn_idx].owner_messages,
+            ],
         )
-        recent_picked += _pick_from_pool(
-            recent_indices,
-            recent_need,
-            prefer_latest=True,
-            session_cap=session_cap,
-            allow_duplicates=allow_duplicates,
-        )
-        older_need = (
-            max(0, older_target - older_picked)
-            if respect_targets
-            else target_count - len(selected_set)
-        )
-        older_picked += _pick_from_pool(
-            older_indices,
-            older_need,
-            prefer_latest=False,
-            session_cap=session_cap,
-            allow_duplicates=allow_duplicates,
-        )
-
-    return [segmented_turns[idx].turn for idx in sorted(selected_set)]
+        for seq_num, turn_idx in enumerate(chosen_indices, start=1)
+    ]
 
 
-def _segment_owner_turns(
+def _segment_candidate_turns(
     dialog_rows: Sequence[aiosqlite.Row],
-    prev_row: aiosqlite.Row | None,
     authentic_owner_text_ids: set[int],
-) -> list[_SegmentedOwnerTurn]:
-    """Group <60s consecutive authentic owner text bubbles into turns paired with peer_prompt."""
-    turns: list[_SegmentedOwnerTurn] = []
-    current_bubbles: list[str] = []
-    current_prompt: str | None = None
-    first_owner_text_ts: int | None = None
-    last_owner_text_ts: int | None = None
-    prev_dialog_row: aiosqlite.Row | None = prev_row
+    *,
+    daemon_sent_msg_ids: set[int],
+    daemon_reactions: set[tuple[int, str]],
+    max_prompt_gap_sec: int,
+) -> list[_SegmentedCandidateTurn]:
+    """Group <60s consecutive authentic owner bubbles into turns with <= max_prompt_gap_sec peer bursts (Cadence Protocol v1.7, Envoy ADR 0012 §2)."""
+    turns: list[_SegmentedCandidateTurn] = []
+    pending_peer_burst: list[StyleCandidateMessage] = []
+    current_peer_burst: list[StyleCandidateMessage] = []
+    current_owner_msgs: list[StyleCandidateMessage] = []
+    first_owner_ts: int | None = None
+    last_owner_ts: int | None = None
 
     def _flush() -> None:
-        nonlocal current_bubbles, current_prompt, first_owner_text_ts, last_owner_text_ts
-        if current_bubbles:
-            assert first_owner_text_ts is not None and last_owner_text_ts is not None
+        nonlocal current_peer_burst, current_owner_msgs, first_owner_ts, last_owner_ts
+        if current_owner_msgs:
+            assert first_owner_ts is not None and last_owner_ts is not None
             turns.append(
-                _SegmentedOwnerTurn(
-                    turn=StyleSampleTurn(peer_prompt=current_prompt, owner_bubbles=current_bubbles),
-                    start_ts=first_owner_text_ts,
-                    end_ts=last_owner_text_ts,
+                _SegmentedCandidateTurn(
+                    kind=_classify_candidate_kind(current_peer_burst, current_owner_msgs),
+                    peer_messages=current_peer_burst,
+                    owner_messages=current_owner_msgs,
+                    start_ts=first_owner_ts,
+                    end_ts=last_owner_ts,
                 )
             )
-        current_bubbles = []
-        current_prompt = None
-        first_owner_text_ts = None
-        last_owner_text_ts = None
+        current_peer_burst = []
+        current_owner_msgs = []
+        first_owner_ts = None
+        last_owner_ts = None
 
     for row in dialog_rows:
         msg_id = int(row["msg_id"])
-        if msg_id in authentic_owner_text_ids:
-            bubble = (row["text"] or "").strip()
-            ts = int(row["timestamp"])
+        ts = int(row["timestamp"])
+        is_outgoing = bool(row["is_outgoing"])
+        if not is_outgoing:
+            _flush()
+            peer_msg = _row_to_style_candidate_message(row, daemon_reactions=daemon_reactions)
             if (
-                current_bubbles
-                and last_owner_text_ts is not None
-                and (ts - last_owner_text_ts) < _STYLE_TURN_GAP_SEC
+                pending_peer_burst
+                and (ts - pending_peer_burst[-1].timestamp) > max_prompt_gap_sec
             ):
-                current_bubbles.append(bubble)
+                pending_peer_burst = [peer_msg]
+            else:
+                pending_peer_burst.append(peer_msg)
+        elif msg_id in authentic_owner_text_ids:
+            owner_msg = _row_to_style_candidate_message(row, daemon_reactions=daemon_reactions)
+            if (
+                current_owner_msgs
+                and last_owner_ts is not None
+                and (ts - last_owner_ts) < _STYLE_TURN_GAP_SEC
+            ):
+                current_owner_msgs.append(owner_msg)
             else:
                 _flush()
-                if prev_dialog_row is not None and not bool(prev_dialog_row["is_outgoing"]):
-                    current_prompt = _truncate_peer_prompt(prev_dialog_row["text"])
+                # Cadence Protocol v1.7 §4.2: attach preceding peer burst ONLY when gap <= max_prompt_gap_sec.
+                if (
+                    pending_peer_burst
+                    and (ts - pending_peer_burst[-1].timestamp) <= max_prompt_gap_sec
+                ):
+                    current_peer_burst = list(pending_peer_burst)
                 else:
-                    current_prompt = None
-                current_bubbles = [bubble]
-                first_owner_text_ts = ts
-            last_owner_text_ts = ts
+                    current_peer_burst = []
+                pending_peer_burst = []
+                current_owner_msgs = [owner_msg]
+                first_owner_ts = ts
+            last_owner_ts = ts
         else:
-            if not bool(row["is_outgoing"]) or row["origin"] == "daemon":
+            # Daemon messages or outgoing messages outside the window terminate any pending peer burst.
+            pending_peer_burst = []
+            if row["origin"] == "daemon" or msg_id in daemon_sent_msg_ids:
                 _flush()
-        prev_dialog_row = row
 
     _flush()
     return turns
 
 
-def _build_style_descriptors(
-    turns: Sequence[StyleSampleTurn],
+def _compute_style_metrics(
+    turns: Sequence[_SegmentedCandidateTurn],
     *,
     sticker_count: int,
     total_owner_messages: int,
-    reaction_rate: float | None,
-    top_reactions: Sequence[str],
-) -> tuple[list[str], list[str]]:
-    """Map active-window owner habits to deterministic qualitative descriptors (ADR 0002 §4)."""
-    all_bubbles = [bubble for turn in turns for bubble in turn.owner_bubbles]
-    descriptors: list[str] = []
-
-    mean_bubbles = len(all_bubbles) / len(turns)
-    if mean_bubbles < 1.25:
-        descriptors.append("Usually sends single-message replies rather than multi-bubble bursts.")
-    elif mean_bubbles < 1.9:
-        descriptors.append("Occasionally splits replies into two sequential bubbles.")
-    else:
-        descriptors.append("Frequently sends multi-bubble bursts in rapid sequence.")
-
-    median_len = statistics.median(len(b) for b in all_bubbles)
-    if median_len < 30:
-        descriptors.append("Message bubbles are very brief and punchy.")
-    elif median_len <= 90:
-        descriptors.append("Message bubbles are concise and conversational.")
-    else:
-        descriptors.append("Message bubbles tend to be detailed and paragraph-style.")
+    reaction_rate: float,
+) -> tuple[StyleMetrics, list[str]]:
+    """Compute deterministic numeric StyleMetrics and top_emojis (Cadence Protocol v1.7 §5)."""
+    all_bubbles = [
+        (msg.text or "").strip()
+        for turn in turns
+        for msg in turn.owner_messages
+        if isinstance(msg.text, str) and msg.text.strip()
+    ]
+    mean_bubbles = round(len(all_bubbles) / len(turns), 4)
+    raw_median = statistics.median(len(b) for b in all_bubbles)
+    median_bubble_chars: int | float = (
+        int(raw_median) if raw_median == int(raw_median) else round(float(raw_median), 2)
+    )
 
     alpha_bubbles = [b for b in all_bubbles if b[0].isalpha()]
-    if alpha_bubbles:
-        lowercase_frac = sum(1 for b in alpha_bubbles if b[0].islower()) / len(alpha_bubbles)
-        if lowercase_frac >= 0.7:
-            descriptors.append("Starts most messages in lowercase.")
-        elif lowercase_frac <= 0.2:
-            descriptors.append("Uses standard sentence capitalization.")
-        else:
-            descriptors.append("Uses mixed capitalization.")
-
-    period_frac = (
-        sum(1 for b in all_bubbles if b.endswith(".") and not b.endswith("..."))
-        / len(all_bubbles)
+    lowercase_frac = (
+        round(sum(1 for b in alpha_bubbles if b[0].islower()) / len(alpha_bubbles), 4)
+        if alpha_bubbles
+        else 0.0
     )
-    if period_frac >= 0.6:
-        descriptors.append("Usually ends messages with periods.")
-    elif period_frac <= 0.15:
-        descriptors.append("Rarely uses trailing periods at the end of messages.")
-    else:
-        descriptors.append("Occasionally uses trailing periods.")
+    trailing_period_frac = round(
+        sum(1 for b in all_bubbles if b.endswith(".") and not b.endswith("..."))
+        / len(all_bubbles),
+        4,
+    )
 
     emoji_counts: Counter[str] = Counter()
     bubbles_with_emoji = 0
@@ -601,41 +719,24 @@ def _build_style_descriptors(
             bubbles_with_emoji += 1
             emoji_counts.update(emojis)
     top_emojis = [emoji for emoji, count in emoji_counts.most_common() if count >= 2][:5]
-    emoji_rate = bubbles_with_emoji / len(all_bubbles)
-    fav_emoji_suffix = f" (favorites: {' '.join(top_emojis)})" if top_emojis else ""
-    if emoji_rate < 0.05:
-        if top_emojis:
-            descriptors.append(f"Rarely uses emojis in messages{fav_emoji_suffix}.")
-        else:
-            descriptors.append("Rarely or never uses emojis in messages.")
-    elif emoji_rate <= 0.35:
-        descriptors.append(f"Occasionally uses emojis in messages{fav_emoji_suffix}.")
-    else:
-        descriptors.append(f"Frequently uses emojis in messages{fav_emoji_suffix}.")
+    emoji_rate = round(bubbles_with_emoji / len(all_bubbles), 4)
 
-    sticker_share = (
-        sticker_count / total_owner_messages if total_owner_messages > 0 else 0.0
+    sticker_share = round(
+        sticker_count / total_owner_messages if total_owner_messages > 0 else 0.0,
+        4,
     )
-    if sticker_count == 0 or sticker_share < 0.03:
-        descriptors.append("Rarely or never sends stickers.")
-    elif sticker_share <= 0.15:
-        descriptors.append("Occasionally sends stickers.")
-    else:
-        descriptors.append("Frequently sends stickers.")
-
-    if reaction_rate is not None:
-        fav_reaction_suffix = f" (favorites: {' '.join(top_reactions)})" if top_reactions else ""
-        if reaction_rate < 0.05:
-            if top_reactions:
-                descriptors.append(f"Rarely reacts to peer messages{fav_reaction_suffix}.")
-            else:
-                descriptors.append("Rarely or never reacts to peer messages.")
-        elif reaction_rate <= 0.25:
-            descriptors.append(f"Occasionally reacts to peer messages{fav_reaction_suffix}.")
-        else:
-            descriptors.append(f"Frequently reacts to peer messages{fav_reaction_suffix}.")
-
-    return descriptors, top_emojis
+    return (
+        StyleMetrics(
+            mean_bubbles=mean_bubbles,
+            median_bubble_chars=median_bubble_chars,
+            lowercase_frac=lowercase_frac,
+            trailing_period_frac=trailing_period_frac,
+            emoji_rate=emoji_rate,
+            sticker_share=sticker_share,
+            reaction_rate=round(reaction_rate, 4),
+        ),
+        top_emojis,
+    )
 
 
 def _encode_inbox_cursor(has_msg: int, last_message_at: int, chat_id: int) -> str:
@@ -2349,35 +2450,68 @@ class SqliteStore:
     async def get_style_profile(
         self,
         chat_id: int,
-        lookback_days: int = 180,
+        lookback_days: int | None = 180,
         *,
         now: int | None = None,
-        max_samples: int | None = None,
+        max_candidates: int | None = _STYLE_DEFAULT_CANDIDATES,
+        max_prompt_gap_sec: int | None = _STYLE_DEFAULT_PROMPT_GAP_SEC,
     ) -> StyleProfile | None:
-        """Build per-dialog authentic owner StyleProfile or return None on cold start (ADR 0002 §4, ADR 0005 §3)."""
+        """Build per-dialog mechanical StyleProfile or return None on cold start (Cadence Protocol v1.7 §4.2, ADR 0005 §3)."""
         conn = self.connection
         target_chat_id = self._require_allowed_chat_id(chat_id)
-        validated_days = _validate_int(lookback_days, "lookback_days")
-        if validated_days < 1 or validated_days > _STYLE_MAX_LOOKBACK_DAYS:
-            raise ValueError(f"lookback_days must be between 1 and {_STYLE_MAX_LOOKBACK_DAYS}")
-        if max_samples is None:
-            effective_max_samples = _STYLE_DEFAULT_SAMPLE_TURNS
+        if lookback_days is None:
+            validated_days = 180
         else:
-            effective_max_samples = _validate_int(max_samples, "max_samples")
+            validated_days = _validate_int(lookback_days, "lookback_days")
+            if validated_days < 1 or validated_days > _STYLE_MAX_LOOKBACK_DAYS:
+                raise ValueError(
+                    f"lookback_days must be between 1 and {_STYLE_MAX_LOOKBACK_DAYS}"
+                )
+
+        if max_candidates is None:
+            effective_max_candidates = _STYLE_DEFAULT_CANDIDATES
+        else:
+            effective_max_candidates = _validate_int(max_candidates, "max_candidates")
             if (
-                effective_max_samples < _STYLE_MIN_SAMPLE_TURNS
-                or effective_max_samples > _STYLE_MAX_SAMPLE_TURNS
+                effective_max_candidates < _STYLE_MIN_CANDIDATES
+                or effective_max_candidates > _STYLE_MAX_CANDIDATES
             ):
                 raise ValueError(
-                    f"max_samples must be between {_STYLE_MIN_SAMPLE_TURNS} and {_STYLE_MAX_SAMPLE_TURNS}"
+                    f"max_candidates must be between {_STYLE_MIN_CANDIDATES} and {_STYLE_MAX_CANDIDATES}"
                 )
+
+        if max_prompt_gap_sec is None:
+            effective_max_prompt_gap_sec = _STYLE_DEFAULT_PROMPT_GAP_SEC
+        else:
+            effective_max_prompt_gap_sec = _validate_int(
+                max_prompt_gap_sec, "max_prompt_gap_sec"
+            )
+            if (
+                effective_max_prompt_gap_sec < _STYLE_MIN_PROMPT_GAP_SEC
+                or effective_max_prompt_gap_sec > _STYLE_MAX_PROMPT_GAP_SEC
+            ):
+                raise ValueError(
+                    f"max_prompt_gap_sec must be between {_STYLE_MIN_PROMPT_GAP_SEC} and {_STYLE_MAX_PROMPT_GAP_SEC}"
+                )
+
         current_now = _resolve_now(now)
 
         async with conn.execute("PRAGMA table_info(messages)") as cur:
             message_cols = {row["name"] for row in await cur.fetchall()}
         has_deleted_at = "deleted_at" in message_cols
         has_reactions_json = "reactions_json" in message_cols
+        has_media_meta_json = "media_meta_json" in message_cols
+        has_reply_to_msg_id = "reply_to_msg_id" in message_cols
         deleted_clause = "AND deleted_at IS NULL" if has_deleted_at else ""
+        media_meta_col = (
+            "media_meta_json" if has_media_meta_json else "NULL AS media_meta_json"
+        )
+        reply_to_col = (
+            "reply_to_msg_id" if has_reply_to_msg_id else "NULL AS reply_to_msg_id"
+        )
+        reactions_col = (
+            "reactions_json" if has_reactions_json else "NULL AS reactions_json"
+        )
 
         daemon_sent_msg_ids: set[int] = set()
         async with conn.execute(
@@ -2396,10 +2530,43 @@ class SqliteStore:
                         daemon_sent_msg_ids.add(mid)
         daemon_ids_json = json.dumps(sorted(daemon_sent_msg_ids))
 
+        daemon_reactions: set[tuple[int, str]] = set()
+        if has_reactions_json:
+            async with conn.execute(
+                """
+                SELECT payload_json, reply_to_msg_id
+                FROM outbound_jobs
+                WHERE chat_id = ? AND job_type = 'send_reaction' AND status = 'completed'
+                """,
+                (target_chat_id,),
+            ) as cur:
+                reaction_job_rows = await cur.fetchall()
+            for job_row in reaction_job_rows:
+                raw_payload = job_row["payload_json"]
+                if not raw_payload:
+                    continue
+                try:
+                    payload_obj = json.loads(raw_payload)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(payload_obj, dict):
+                    continue
+                target_mid = payload_obj.get("msg_id")
+                if target_mid is None:
+                    target_mid = job_row["reply_to_msg_id"]
+                emoji = payload_obj.get("emoji")
+                if (
+                    isinstance(target_mid, int)
+                    and not isinstance(target_mid, bool)
+                    and isinstance(emoji, str)
+                    and emoji
+                ):
+                    daemon_reactions.add((target_mid, emoji))
+
         async def _load_window(
             cutoff_ts: int,
-        ) -> tuple[list[_SegmentedOwnerTurn], list[aiosqlite.Row]]:
-            # ADR 0002 §4: Authentic owner history excludes origin='daemon' and outbound_jobs.sent_msg_ids_json.
+        ) -> tuple[list[_SegmentedCandidateTurn], list[aiosqlite.Row]]:
+            # ADR 0002 §4 & Cadence Protocol v1.7 §4.2: exclude origin='daemon' and outbound_jobs.sent_msg_ids_json.
             async with conn.execute(
                 f"""
                 SELECT msg_id, is_outgoing, origin, text, media_type, timestamp
@@ -2445,21 +2612,29 @@ class SqliteStore:
 
             async with conn.execute(
                 f"""
-                SELECT msg_id, is_outgoing, origin, text, media_type, timestamp
+                SELECT msg_id, is_outgoing, origin, text, media_type,
+                       {media_meta_col}, {reply_to_col}, timestamp, {reactions_col}
                 FROM messages
                 WHERE chat_id = ?
                   {deleted_clause}
                   AND (timestamp < ? OR (timestamp = ? AND msg_id < ?))
                 ORDER BY timestamp DESC, msg_id DESC
-                LIMIT 1
+                LIMIT ?
                 """,
-                (target_chat_id, min_ts, min_ts, min_msg_id),
+                (
+                    target_chat_id,
+                    min_ts,
+                    min_ts,
+                    min_msg_id,
+                    _STYLE_PRECEDING_BURST_LIMIT,
+                ),
             ) as cur:
-                prev_row = await cur.fetchone()
+                leading_rows_desc = await cur.fetchall()
 
             async with conn.execute(
                 f"""
-                SELECT msg_id, is_outgoing, origin, text, media_type, timestamp
+                SELECT msg_id, is_outgoing, origin, text, media_type,
+                       {media_meta_col}, {reply_to_col}, timestamp, {reactions_col}
                 FROM messages
                 WHERE chat_id = ?
                   {deleted_clause}
@@ -2469,9 +2644,16 @@ class SqliteStore:
                 """,
                 (target_chat_id, min_ts, min_ts, min_msg_id, max_ts, max_ts, max_msg_id),
             ) as cur:
-                dialog_rows = await cur.fetchall()
+                window_dialog_rows = await cur.fetchall()
 
-            turns = _segment_owner_turns(dialog_rows, prev_row, authentic_owner_text_ids)
+            dialog_rows = [*reversed(leading_rows_desc), *window_dialog_rows]
+            turns = _segment_candidate_turns(
+                dialog_rows,
+                authentic_owner_text_ids,
+                daemon_sent_msg_ids=daemon_sent_msg_ids,
+                daemon_reactions=daemon_reactions,
+                max_prompt_gap_sec=effective_max_prompt_gap_sec,
+            )
             return turns, owner_rows
 
         primary_cutoff_ts = current_now - (validated_days * 86400)
@@ -2486,45 +2668,14 @@ class SqliteStore:
         if len(segmented_turns) < _STYLE_MIN_TURNS:
             return None
 
-        turns = [item.turn for item in segmented_turns]
-
+        latest_owner_msg_id = (
+            max(int(row["msg_id"]) for row in owner_rows) if owner_rows else None
+        )
         sticker_count = sum(1 for row in owner_rows if row["media_type"] == "sticker")
 
-        reaction_rate: float | None = None
+        reaction_rate = 0.0
         top_reactions: list[str] = []
         if has_reactions_json:
-            daemon_reactions: set[tuple[int, str]] = set()
-            async with conn.execute(
-                """
-                SELECT payload_json, reply_to_msg_id
-                FROM outbound_jobs
-                WHERE chat_id = ? AND job_type = 'send_reaction' AND status = 'completed'
-                """,
-                (target_chat_id,),
-            ) as cur:
-                reaction_job_rows = await cur.fetchall()
-            for job_row in reaction_job_rows:
-                raw_payload = job_row["payload_json"]
-                if not raw_payload:
-                    continue
-                try:
-                    payload_obj = json.loads(raw_payload)
-                except (TypeError, json.JSONDecodeError):
-                    continue
-                if not isinstance(payload_obj, dict):
-                    continue
-                target_mid = payload_obj.get("msg_id")
-                if target_mid is None:
-                    target_mid = job_row["reply_to_msg_id"]
-                emoji = payload_obj.get("emoji")
-                if (
-                    isinstance(target_mid, int)
-                    and not isinstance(target_mid, bool)
-                    and isinstance(emoji, str)
-                    and emoji
-                ):
-                    daemon_reactions.add((target_mid, emoji))
-
             async with conn.execute(
                 f"""
                 SELECT msg_id, reactions_json
@@ -2574,23 +2725,23 @@ class SqliteStore:
                     emoji for emoji, count in reaction_counts.most_common() if count >= 2
                 ][:5]
 
-        descriptors, top_emojis = _build_style_descriptors(
-            turns,
+        metrics, top_emojis = _compute_style_metrics(
+            segmented_turns,
             sticker_count=sticker_count,
             total_owner_messages=len(owner_rows),
             reaction_rate=reaction_rate,
-            top_reactions=top_reactions,
         )
-        sample_turns = _select_style_sample_turns(
+        candidates = _select_style_candidates(
             segmented_turns,
-            max_samples=effective_max_samples,
+            max_candidates=effective_max_candidates,
         )
         return StyleProfile(
-            sample_size_turns=len(turns),
-            descriptors=descriptors,
+            sample_size_turns=len(segmented_turns),
+            latest_owner_msg_id=latest_owner_msg_id,
             top_emojis=top_emojis,
             top_reactions=top_reactions,
-            sample_turns=sample_turns,
+            metrics=metrics,
+            candidates=candidates,
         )
 
     async def get_pacing_history(

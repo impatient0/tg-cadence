@@ -532,17 +532,24 @@ class _McpServiceContext:
         self,
         target_chat_id: int,
         *,
-        max_samples: int | None = None,
+        lookback_days: int | None = None,
+        max_candidates: int | None = None,
+        max_prompt_gap_sec: int | None = None,
     ) -> StyleProfile | None:
-        # ADR 0005 §3: fall back to STYLE_SAMPLE_TURNS when MCP max_samples is omitted.
-        effective_max_samples = (
-            max_samples if max_samples is not None else self.settings.style_sample_turns
+        # Cadence Protocol v1.7 §4.2: fall back to STYLE_LOOKBACK_DAYS (default 180) when lookback_days is omitted.
+        effective_lookback_days = (
+            lookback_days if lookback_days is not None else self.settings.style_lookback_days
+        )
+        effective_max_candidates = max_candidates if max_candidates is not None else 40
+        effective_max_prompt_gap_sec = (
+            max_prompt_gap_sec if max_prompt_gap_sec is not None else 1800
         )
         try:
             return await self.store.get_style_profile(
                 target_chat_id,
-                lookback_days=self.settings.style_lookback_days,
-                max_samples=effective_max_samples,
+                lookback_days=effective_lookback_days,
+                max_candidates=effective_max_candidates,
+                max_prompt_gap_sec=effective_max_prompt_gap_sec,
             )
         except DenylistedChatError as exc:
             raise ToolError(f"[denylisted_chat] {exc}") from exc
@@ -1327,12 +1334,19 @@ def _register_multi_chat_read_tools(server: MCPServer, service: _McpServiceConte
     @server.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def get_style_profile(
         chat_id: StrictInt,
-        max_samples: StrictInt | None = None,
+        lookback_days: StrictInt | None = None,
+        max_candidates: StrictInt | None = 40,
+        max_prompt_gap_sec: StrictInt | None = 1800,
     ) -> StyleProfile | None:
-        """Return per-dialog authentic owner StyleProfile for chat_id, or null on cold start."""
-        # ADR 0003 §2, ADR 0005 §3: Registered only on /mcp and /mcp/ro; omitted from /mcp/dialog and read_chat.
+        """Return per-dialog mechanical StyleProfile for chat_id, or null on cold start."""
+        # Cadence Protocol v1.7 §4.2 & ADR 0003 §2: Registered only on /mcp and /mcp/ro; omitted from /mcp/dialog and read_chat.
         target_chat_id = service.authorize_multi_chat(chat_id)
-        return await service.get_style_profile(target_chat_id, max_samples=max_samples)
+        return await service.get_style_profile(
+            target_chat_id,
+            lookback_days=lookback_days,
+            max_candidates=max_candidates,
+            max_prompt_gap_sec=max_prompt_gap_sec,
+        )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def get_message_media(

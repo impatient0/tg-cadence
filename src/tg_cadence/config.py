@@ -50,8 +50,6 @@ class Settings(BaseSettings):
     startup_sync_dialogs: int = Field(default=50, ge=1)
     startup_sync_messages: int = Field(default=30, ge=1)
     style_lookback_days: int = Field(default=180, ge=1, le=365)
-    # ADR 0005 §3: configurable target count for stratified StyleProfile sample_turns.
-    style_sample_turns: int = Field(default=8, ge=3, le=20)
 
     # MCPServer HTTP server & HMAC tokens (ADR 0003)
     mcp_host: str = "127.0.0.1"
@@ -218,7 +216,6 @@ class Settings(BaseSettings):
 
     @field_validator(
         "style_lookback_days",
-        "style_sample_turns",
         "media_max_bytes",
         "media_mcp_max_bytes",
         "media_download_concurrency",

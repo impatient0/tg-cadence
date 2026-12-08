@@ -400,11 +400,41 @@ class SearchChatHistoryResponse(BaseModel):
     matches: list[SearchMatch] = Field(default_factory=list)
 
 
-class StyleSampleTurn(BaseModel):
-    """Asymmetrical micro-pair grounding one authentic owner reply turn (ADR 0002 §4)."""
+StyleCandidateKind = Literal["reply", "owner_initiated", "quote_reply", "reaction_or_short"]
+StyleMessageRole = Literal["peer", "owner"]
 
-    peer_prompt: str | None = None
-    owner_bubbles: list[str]
+
+class StyleMetrics(BaseModel):
+    """Deterministic numeric summary of authentic owner style habits (Cadence Protocol v1.7 §5)."""
+
+    mean_bubbles: float
+    median_bubble_chars: int | float
+    lowercase_frac: float
+    trailing_period_frac: float
+    emoji_rate: float
+    sticker_share: float
+    reaction_rate: float
+
+
+class StyleCandidateMessage(BaseModel):
+    """Single verbatim message inside a StyleProfile candidate snippet (Cadence Protocol v1.7 §5)."""
+
+    msg_id: int
+    role: StyleMessageRole
+    timestamp: int
+    text: str | None = None
+    reply_to_msg_id: int | None = None
+    media_type: str | None = None
+    sticker_emoji: str | None = None
+    reactions: list[MessageReaction] = Field(default_factory=list)
+
+
+class StyleCandidateSnippet(BaseModel):
+    """Gap-bounded multi-turn conversation snippet for style grounding (Cadence Protocol v1.7 §5)."""
+
+    snippet_id: str
+    kind: StyleCandidateKind
+    messages: list[StyleCandidateMessage] = Field(default_factory=list)
 
 
 class MintedDialogTokenResponse(BaseModel):
@@ -418,13 +448,14 @@ class MintedDialogTokenResponse(BaseModel):
 
 
 class StyleProfile(BaseModel):
-    """Per-dialog authentic owner style profile for persona grounding (ADR 0002 §4, ADR 0003 §2)."""
+    """Per-dialog authentic owner style profile for persona grounding (Cadence Protocol v1.7 §5, ADR 0003 §2)."""
 
     sample_size_turns: int
-    descriptors: list[str]
+    latest_owner_msg_id: int | None = None
     top_emojis: list[str] = Field(default_factory=list)
     top_reactions: list[str] = Field(default_factory=list)
-    sample_turns: list[StyleSampleTurn] = Field(default_factory=list)
+    metrics: StyleMetrics
+    candidates: list[StyleCandidateSnippet] = Field(default_factory=list)
 
 
 class PacingHistoryMessage(BaseModel):

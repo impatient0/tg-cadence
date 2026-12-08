@@ -28,8 +28,10 @@ from tg_cadence.models import (
     PeerTypingWebhookPayload,
     ReadChatResponse,
     SendHumanMessageResponse,
+    StyleCandidateMessage,
+    StyleCandidateSnippet,
+    StyleMetrics,
     StyleProfile,
-    StyleSampleTurn,
     TokenClaims,
     WebhookPeerMessage,
     is_chat_visible,
@@ -565,22 +567,92 @@ def test_style_lookback_days_and_style_profile_models(
 
     assert "style_profile" not in ReadChatResponse.model_fields
     assert "style_profile" not in PeerMessageWebhookPayload.model_fields
+    assert "style_sample_turns" not in Settings.model_fields
+    assert "descriptors" not in StyleProfile.model_fields
+    assert "sample_turns" not in StyleProfile.model_fields
+
+    import tg_cadence.models as models_mod
+
+    assert not hasattr(models_mod, "StyleSampleTurn")
 
     profile = StyleProfile(
         sample_size_turns=12,
-        descriptors=["Usually sends single-message replies rather than multi-bubble bursts."],
+        latest_owner_msg_id=405,
         top_emojis=["🔥"],
         top_reactions=["👍"],
-        sample_turns=[
-            StyleSampleTurn(peer_prompt="How are you?", owner_bubbles=["doing great", "you?"])
+        metrics=StyleMetrics(
+            mean_bubbles=2.0,
+            median_bubble_chars=24,
+            lowercase_frac=0.5,
+            trailing_period_frac=0.0,
+            emoji_rate=0.25,
+            sticker_share=0.0,
+            reaction_rate=0.1,
+        ),
+        candidates=[
+            StyleCandidateSnippet(
+                snippet_id="s1",
+                kind="quote_reply",
+                messages=[
+                    StyleCandidateMessage(
+                        msg_id=404,
+                        role="peer",
+                        timestamp=1796677100,
+                        text="How are you?",
+                    ),
+                    StyleCandidateMessage(
+                        msg_id=405,
+                        role="owner",
+                        timestamp=1796677110,
+                        text="doing great",
+                        reply_to_msg_id=404,
+                    ),
+                ],
+            )
         ],
     )
     assert profile.model_dump(mode="json") == {
         "sample_size_turns": 12,
-        "descriptors": ["Usually sends single-message replies rather than multi-bubble bursts."],
+        "latest_owner_msg_id": 405,
         "top_emojis": ["🔥"],
         "top_reactions": ["👍"],
-        "sample_turns": [{"peer_prompt": "How are you?", "owner_bubbles": ["doing great", "you?"]}],
+        "metrics": {
+            "mean_bubbles": 2.0,
+            "median_bubble_chars": 24,
+            "lowercase_frac": 0.5,
+            "trailing_period_frac": 0.0,
+            "emoji_rate": 0.25,
+            "sticker_share": 0.0,
+            "reaction_rate": 0.1,
+        },
+        "candidates": [
+            {
+                "snippet_id": "s1",
+                "kind": "quote_reply",
+                "messages": [
+                    {
+                        "msg_id": 404,
+                        "role": "peer",
+                        "timestamp": 1796677100,
+                        "text": "How are you?",
+                        "reply_to_msg_id": None,
+                        "media_type": None,
+                        "sticker_emoji": None,
+                        "reactions": [],
+                    },
+                    {
+                        "msg_id": 405,
+                        "role": "owner",
+                        "timestamp": 1796677110,
+                        "text": "doing great",
+                        "reply_to_msg_id": 404,
+                        "media_type": None,
+                        "sticker_emoji": None,
+                        "reactions": [],
+                    },
+                ],
+            }
+        ],
     }
 
 

@@ -3086,38 +3086,16 @@ async def test_mcp_v15_read_chat_exposes_live_motor_telemetry_on_ro_and_dialog(
                             assert res.structured_content["viewport_hold_remaining_sec"] is None
 
 
-async def test_style_sample_turns_settings_and_mcp_get_style_profile_max_samples(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_mcp_get_style_profile_v17_args_validation_and_surfaces(
     tmp_path: Path,
 ) -> None:
-    from pydantic import ValidationError
-
-    monkeypatch.delenv("STYLE_SAMPLE_TURNS", raising=False)
-    defaults = Settings(_env_file=None)
-    assert defaults.style_sample_turns == 8
-    assert Settings(_env_file=None, style_sample_turns=3).style_sample_turns == 3
-    assert Settings(_env_file=None, style_sample_turns=20).style_sample_turns == 20
-    for bad_samples in (2, 21, True, False):
-        with pytest.raises(ValidationError):
-            Settings(_env_file=None, style_sample_turns=bad_samples)  # type: ignore[arg-type]
-
-    toml_file = tmp_path / "config.toml"
-    toml_file.write_text("style_sample_turns = 11\n", encoding="utf-8")
-    env_file = tmp_path / ".env"
-    env_file.write_text("STYLE_SAMPLE_TURNS=6\n", encoding="utf-8")
-    assert load_settings(env_file=None, toml_file=toml_file).style_sample_turns == 11
-    assert load_settings(env_file=env_file, toml_file=toml_file).style_sample_turns == 6
-    monkeypatch.setenv("STYLE_SAMPLE_TURNS", "5")
-    assert load_settings(env_file=env_file, toml_file=toml_file).style_sample_turns == 5
-
     settings = Settings(
         _env_file=None,
-        db_path=tmp_path / "mcp_max_samples.db",
+        db_path=tmp_path / "mcp_v17_style.db",
         session_path=tmp_path / "telegram.session",
         owner_user_id=OWNER_ID,
         mcp_secret=MCP_SECRET,
         style_lookback_days=180,
-        style_sample_turns=5,
     )
     now_ts = int(datetime.now(tz=timezone.utc).timestamp())
     async with SqliteStore.from_settings(settings) as store:
@@ -3152,6 +3130,51 @@ async def test_style_sample_turns_settings_and_mcp_get_style_profile_max_samples
                 )
             )
             mid += 1
+        # Add older turns at 60d ago so lookback_days=30 vs 180 changes sample_size_turns
+        for old_idx in range(3):
+            old_ts = now_ts - (60 + old_idx) * 86400
+            msgs.append(
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=mid,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="human",
+                    text=f"older opener {old_idx}",
+                    timestamp=old_ts,
+                    ingested_at=old_ts,
+                )
+            )
+            mid += 1
+        # Add a recent turn 120s after peer prompt so max_prompt_gap_sec=60 vs 1800 changes attachment
+        gap_peer_id = mid
+        msgs.append(
+            MessageRecord(
+                chat_id=101,
+                msg_id=gap_peer_id,
+                sender_id=101,
+                is_outgoing=False,
+                origin="peer",
+                text="delayed prompt",
+                timestamp=now_ts - 200,
+                ingested_at=now_ts - 200,
+            )
+        )
+        mid += 1
+        msgs.append(
+            MessageRecord(
+                chat_id=101,
+                msg_id=mid,
+                sender_id=OWNER_ID,
+                is_outgoing=True,
+                origin="human",
+                text="delayed reply",
+                timestamp=now_ts - 80,
+                ingested_at=now_ts - 80,
+            )
+        )
+        last_human_id = mid
+        mid += 1
         msgs.append(
             MessageRecord(
                 chat_id=101,
@@ -3174,32 +3197,57 @@ async def test_style_sample_turns_settings_and_mcp_get_style_profile_max_samples
             for surface in ("/mcp", "/mcp/ro"):
                 async with _open_mcp_session(app, surface, wild_ro) as sess:
                     tools = {t.name: t for t in (await sess.list_tools()).tools}
-                    assert "max_samples" in tools["get_style_profile"].input_schema["properties"]
+                    props = tools["get_style_profile"].input_schema["properties"]
+                    assert {"chat_id", "lookback_days", "max_candidates", "max_prompt_gap_sec"} <= set(props)
+                    assert "max_samples" not in props
 
                     default_res = await sess.call_tool("get_style_profile", {"chat_id": 101})
                     assert not default_res.is_error
                     assert default_res.structured_content is not None
                     default_profile = default_res.structured_content["result"]
-                    assert default_profile["sample_size_turns"] == 15
-                    assert len(default_profile["sample_turns"]) == 5
+                    assert default_profile["sample_size_turns"] == 19
+                    assert default_profile["latest_owner_msg_id"] == last_human_id
+                    assert len(default_profile["candidates"]) == 19
+                    assert "descriptors" not in default_profile
+                    assert "sample_turns" not in default_profile
+                    assert "metrics" in default_profile
 
-                    res_3 = await sess.call_tool(
-                        "get_style_profile", {"chat_id": 101, "max_samples": 3}
+                    res_30d = await sess.call_tool(
+                        "get_style_profile",
+                        {"chat_id": 101, "lookback_days": 30, "max_candidates": 5, "max_prompt_gap_sec": 60},
                     )
-                    assert not res_3.is_error
-                    assert len(res_3.structured_content["result"]["sample_turns"]) == 3
+                    assert not res_30d.is_error
+                    p30 = res_30d.structured_content["result"]
+                    assert p30["sample_size_turns"] == 16
+                    assert len(p30["candidates"]) == 5
 
-                    res_12 = await sess.call_tool(
-                        "get_style_profile", {"chat_id": 101, "max_samples": 12}
+                    # Explicit null optional parameters fall back cleanly to defaults
+                    res_nulls = await sess.call_tool(
+                        "get_style_profile",
+                        {
+                            "chat_id": 101,
+                            "lookback_days": None,
+                            "max_candidates": None,
+                            "max_prompt_gap_sec": None,
+                        },
                     )
-                    assert not res_12.is_error
-                    assert len(res_12.structured_content["result"]["sample_turns"]) == 12
+                    assert not res_nulls.is_error
+                    assert res_nulls.structured_content["result"]["sample_size_turns"] == 19
 
-                    for bad_val in (2, 21, True):
-                        err_res = await sess.call_tool(
-                            "get_style_profile", {"chat_id": 101, "max_samples": bad_val}
-                        )
-                        assert err_res.is_error
+                    # Validation bounds enforcement (including bool rejection)
+                    for bad_args in (
+                        {"chat_id": 101, "lookback_days": 0},
+                        {"chat_id": 101, "lookback_days": 366},
+                        {"chat_id": 101, "lookback_days": True},
+                        {"chat_id": 101, "max_candidates": 0},
+                        {"chat_id": 101, "max_candidates": 101},
+                        {"chat_id": 101, "max_candidates": True},
+                        {"chat_id": 101, "max_prompt_gap_sec": 59},
+                        {"chat_id": 101, "max_prompt_gap_sec": 86401},
+                        {"chat_id": 101, "max_prompt_gap_sec": False},
+                    ):
+                        err_res = await sess.call_tool("get_style_profile", bad_args)
+                        assert err_res.is_error, f"Expected error for {bad_args}"
 
             async with _open_mcp_session(app, "/mcp/dialog", dialog_rw) as sess_dlg:
                 dlg_tools = {t.name for t in (await sess_dlg.list_tools()).tools}
