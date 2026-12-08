@@ -6,7 +6,7 @@ description: Defines the per-chat humanized outbound state machine, human-takeov
 
 ## Status
 
-Accepted (noticing delay, unconditional reading pause, fixed offline teardown, and sliding-window `incoming_burst` debounce in §3–4 superseded by [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md); per-contact `typing_patience`, `allow_write`, `ignored`, `autonomy_paused`, and `pause_autonomy` superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md)).
+Accepted (noticing delay, unconditional reading pause, fixed offline teardown, and sliding-window `incoming_burst` debounce in §3–4 superseded by [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md); per-contact `typing_patience`, `allow_write`, `ignored`, `autonomy_paused`, and `pause_autonomy` superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md); `HUMAN_TAKEOVER_COOLDOWN_SEC` `5s` mechanical fuse default, `UpdateDraftMessage` takeover detection, structured per-bubble `bubbles`, and `daemon_activity` telemetry refined in [`docs/cadence-protocol.md`](../cadence-protocol.md) `v1.5`–`v1.6`).
 
 ## Context
 

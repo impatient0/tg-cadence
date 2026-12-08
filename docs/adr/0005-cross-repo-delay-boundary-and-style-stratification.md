@@ -6,7 +6,7 @@ description: Moves burst debouncing and presence lifecycle out of tg-cadence int
 
 ## Status
 
-Accepted (supersedes the sliding-window debounce webhook and hardcoded noticing/reading/offline-teardown sections of [ADR 0004](0004-humanizer-cadence-and-debounced-webhooks.md) and refines `StyleProfile` sampling from [ADR 0002](0002-domain-boundary-and-contact-model.md) and [ADR 0003](0003-dual-mcp-surfaces-and-hmac-tokens.md); `v1.1` webhook policy/token fields, `pause_autonomy` hold preemption, and `"admin"` token mode in §1–2 superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md)).
+Accepted (supersedes the sliding-window debounce webhook and hardcoded noticing/reading/offline-teardown sections of [ADR 0004](0004-humanizer-cadence-and-debounced-webhooks.md) and refines `StyleProfile` sampling from [ADR 0002](0002-domain-boundary-and-contact-model.md) and [ADR 0003](0003-dual-mcp-surfaces-and-hmac-tokens.md); `v1.1` webhook policy/token fields, `pause_autonomy` hold preemption, and `"admin"` token mode in §1–2 superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md); `human_active_in_chat_recently` suppression of `peer_message` and `peer_typing` superseded by [`docs/cadence-protocol.md`](../cadence-protocol.md) `v1.6`).
 
 ## Context
 

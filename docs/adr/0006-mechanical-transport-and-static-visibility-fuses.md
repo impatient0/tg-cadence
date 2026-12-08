@@ -6,7 +6,7 @@ description: Removes mutable per-contact policy columns and contact-admin surfac
 
 ## Status
 
-Accepted (supersedes the mutable per-contact `tags`, `external_peer_id`, `ignored`, `allow_write`, `autonomy_paused`, `typing_patience`, `update_contact`, `pause_autonomy`, `WEBHOOK_ONLY_ALLOW_WRITE`, `v1.1` webhook token/policy fields, and `"admin"` token-mode sections of [ADR 0002](0002-domain-boundary-and-contact-model.md), [ADR 0003](0003-dual-mcp-surfaces-and-hmac-tokens.md), [ADR 0004](0004-humanizer-cadence-and-debounced-webhooks.md), and [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md)).
+Accepted (supersedes the mutable per-contact `tags`, `external_peer_id`, `ignored`, `allow_write`, `autonomy_paused`, `typing_patience`, `update_contact`, `pause_autonomy`, `WEBHOOK_ONLY_ALLOW_WRITE`, `v1.1` webhook token/policy fields, and `"admin"` token-mode sections of [ADR 0002](0002-domain-boundary-and-contact-model.md), [ADR 0003](0003-dual-mcp-surfaces-and-hmac-tokens.md), [ADR 0004](0004-humanizer-cadence-and-debounced-webhooks.md), and [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md); `human_active_in_chat_recently` suppression of `peer_message`/`peer_typing` and `human_takeover` fields in §4 superseded by [`docs/cadence-protocol.md`](../cadence-protocol.md) `v1.6`).
 
 ## Context
 

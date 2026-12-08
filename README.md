@@ -15,7 +15,7 @@ It serves as the mechanical Cadence Protocol `v1.6` transport connector undernea
   - `/mcp` and read-only `/mcp/ro`:
     Multi-chat surfaces for Envoy's connector—`/mcp` exposes `mint_dialog_token(chat_id, mode="ro"|"rw", ttl_sec=...)`, `cancel_outbound_jobs`, the synchronous owner-initiated `send_human_message`, and `chat_id`-addressed read/write tools, while `/mcp/ro` exposes strictly read-only tools (`get_inbox_status` with opt-in `volume_window_days`, `read_chat`, `search_chat_history`, `get_job_status`, `get_style_profile`, `get_message_media`, plus the `/mcp/ro`-only plaintext-free `get_pacing_history`).
   - `/mcp/dialog`:
-    Single-dialog surface for isolated per-chat Envoy dialog actors—`get_inbox_status`, `get_style_profile`, and `mint_dialog_token` are omitted, no tool accepts a `chat_id` argument, and `chat_id` + capability `mode` (`ro` vs. `rw`) are bound server-side from a short-lived HMAC Bearer token.
+    Single-dialog surface for isolated per-chat Envoy dialog actors—`get_inbox_status`, `get_style_profile`, `get_pacing_history`, `mint_dialog_token`, and `send_human_message` are omitted, no tool accepts a `chat_id` argument, and `chat_id` + capability `mode` (`ro` vs. `rw`) are bound server-side from a short-lived HMAC Bearer token.
   - `/media/{chat_id}/{msg_id}` and `/media/dialog/{msg_id}` (plus `get_message_media` MCP tool):
     On-demand, zero-read-receipt media byte and thumbnail retrieval backed by a bounded private disk cache and hard size ceilings (`MEDIA_MAX_BYTES` / `MEDIA_MCP_MAX_BYTES`) ([ADR 0002](docs/adr/0002-domain-boundary-and-contact-model.md), [ADR 0003](docs/adr/0003-dual-mcp-surfaces-and-hmac-tokens.md)).
 - **Immutable OTP Guard & Static Transport Safety Fuses:**
@@ -54,7 +54,7 @@ tg-cadence/
 │       ├── db.py           # Async SQLite (WAL + trigram FTS5) store & queries
 │       ├── tg_client.py    # Telethon lifecycle, 777000/bot/self filter, backfill & trackers
 │       ├── humanizer.py    # Per-chat FIFO outbound queues, typing cadence & abort state machine
-│       ├── webhook.py      # Raw inbound webhook dispatcher (peer_message, peer_typing, human_takeover)
+│       ├── webhook.py      # Raw inbound webhook dispatcher (peer_message, peer_typing, human_takeover, daemon_activity)
 │       ├── mcp_server.py   # Dual MCPServer surfaces (/mcp, /mcp/ro, /mcp/dialog) & /media routes
 │       └── cli.py          # CLI entrypoints: auth, serve, backfill, contact, token
 ├── data/                   # Git-ignored runtime state: telegram.session (0600), messages.db

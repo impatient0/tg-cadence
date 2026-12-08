@@ -6,7 +6,7 @@ description: Specifies the dual multi-chat (/mcp, /mcp/ro) and chat_id-free sing
 
 ## Status
 
-Accepted (`get_style_profile` `max_samples`, viewport-hold parameters, and `leave_chat` refined by [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md); `"admin"` token mode, webhook-embedded dialog tokens, `update_contact`, `pause_autonomy`, and per-contact policy fields superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md)).
+Accepted (`get_style_profile` `max_samples`, viewport-hold parameters, and `leave_chat` refined by [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md); `"admin"` token mode, webhook-embedded dialog tokens, `update_contact`, `pause_autonomy`, and per-contact policy fields superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md); `/mcp/ro` `get_pacing_history` and `volume_window_days`, `/mcp` `send_human_message`, and structured per-bubble `send_message(bubbles=...)` refined in [`docs/cadence-protocol.md`](../cadence-protocol.md) `v1.4`–`v1.6`).
 
 ## Context
 
