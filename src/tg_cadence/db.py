@@ -30,6 +30,7 @@ from tg_cadence.models import (
     MessageOrigin,
     MessageReaction,
     MessageRecord,
+    OutboundBubble,
     OutboundJobRecord,
     OutboundJobStatus,
     PacingHistoryChat,
@@ -744,9 +745,40 @@ def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
     )
 
 
+def _deserialize_outbound_bubbles(
+    raw_bubbles: str | None,
+    legacy_reply_to_msg_id: int | None = None,
+) -> list[OutboundBubble] | None:
+    """Deserialize outbound_jobs.bubbles_json, upgrading legacy list[str] rows gracefully (Cadence Protocol v1.6)."""
+    if raw_bubbles is None:
+        return None
+    parsed = json.loads(raw_bubbles)
+    if not isinstance(parsed, list):
+        raise ValueError("outbound_jobs.bubbles_json must be a JSON list")
+    result: list[OutboundBubble] = []
+    for idx, item in enumerate(parsed):
+        if isinstance(item, str):
+            reply_to = (
+                legacy_reply_to_msg_id
+                if idx == 0
+                and isinstance(legacy_reply_to_msg_id, int)
+                and not isinstance(legacy_reply_to_msg_id, bool)
+                and legacy_reply_to_msg_id > 0
+                else None
+            )
+            result.append(OutboundBubble(text=item, reply_to_msg_id=reply_to))
+        elif isinstance(item, dict):
+            result.append(OutboundBubble.model_validate(item))
+        else:
+            raise ValueError(
+                f"Unsupported bubble entry at index {idx}: {type(item).__name__}"
+            )
+    return result
+
+
 def _row_to_outbound_job(row: aiosqlite.Row) -> OutboundJobRecord:
     raw_bubbles = row["bubbles_json"]
-    bubbles = json.loads(raw_bubbles) if raw_bubbles is not None else None
+    bubbles = _deserialize_outbound_bubbles(raw_bubbles, row["reply_to_msg_id"])
     raw_payload = row["payload_json"]
     payload = json.loads(raw_payload) if raw_payload is not None else None
     sent_msg_ids = json.loads(row["sent_msg_ids_json"])
@@ -759,7 +791,6 @@ def _row_to_outbound_job(row: aiosqlite.Row) -> OutboundJobRecord:
         up_to_msg_id=row["up_to_msg_id"],
         mark_read=bool(row["mark_read"]),
         patience=row["patience"],
-        reply_to_msg_id=row["reply_to_msg_id"],
         status=row["status"],
         sent_msg_ids=sent_msg_ids,
         error=row["error"],
@@ -776,7 +807,7 @@ class SqliteStore:
         db_path: str | Path,
         *,
         owner_user_id: int | None = None,
-        human_takeover_cooldown_sec: int = 1200,
+        human_takeover_cooldown_sec: int = 5,
         denylisted_chat_ids: Sequence[int] = (),
         allowed_chat_ids: Sequence[int] | None = None,
     ) -> None:
@@ -1060,6 +1091,14 @@ class SqliteStore:
         if last_human_activity_at is None:
             return False
         return (current_now - last_human_activity_at) < self.human_takeover_cooldown_sec
+
+    def _human_takeover_until(
+        self, last_human_activity_at: int | None, current_now: int
+    ) -> int | None:
+        if not self._is_human_active_recently(last_human_activity_at, current_now):
+            return None
+        assert last_human_activity_at is not None
+        return int(last_human_activity_at + self.human_takeover_cooldown_sec)
 
     async def _fetch_contact_row(
         self, conn: aiosqlite.Connection, chat_id: int
@@ -1578,7 +1617,7 @@ class SqliteStore:
             if any(int(row["msg_id"]) not in excluded_msg_ids for row in later_outgoing_rows):
                 return None
 
-        bubbles = latest_job.bubbles or []
+        bubbles = [bubble.text for bubble in (latest_job.bubbles or [])]
         sent_count = len(latest_job.sent_msg_ids)
         return AbortedDraftSummary(
             job_id=latest_job.job_id,
@@ -1730,16 +1769,19 @@ class SqliteStore:
 
         last_aborted_draft = await self._compute_last_aborted_draft(conn, target_chat_id)
 
+        human_takeover_until = (
+            self._human_takeover_until(contact.last_human_activity_at, current_now)
+            if contact is not None
+            else None
+        )
+
         return ReadChatResponse(
             chat_id=target_chat_id,
             display_name=contact.display_name if contact is not None else str(target_chat_id),
             username=contact.username if contact is not None else None,
             unread_count=unread_count,
-            human_active_in_chat_recently=(
-                self._is_human_active_recently(contact.last_human_activity_at, current_now)
-                if contact is not None
-                else False
-            ),
+            human_active_in_chat_recently=(human_takeover_until is not None),
+            human_takeover_until=human_takeover_until,
             last_human_message_at=(
                 contact.last_human_message_at if contact is not None else None
             ),
@@ -2100,7 +2142,11 @@ class SqliteStore:
         """Persist a new OutboundJobRecord after verifying chat_id is not denylisted."""
         conn = self.connection
         self._require_allowed_chat_id(job.chat_id)
-        bubbles_json = json.dumps(job.bubbles, ensure_ascii=False) if job.bubbles is not None else None
+        bubbles_json = (
+            json.dumps([b.model_dump() for b in job.bubbles], ensure_ascii=False)
+            if job.bubbles is not None
+            else None
+        )
         payload_json = json.dumps(job.payload, ensure_ascii=False) if job.payload is not None else None
         sent_msg_ids_json = json.dumps(job.sent_msg_ids)
 
@@ -2122,7 +2168,7 @@ class SqliteStore:
                     job.up_to_msg_id,
                     int(job.mark_read),
                     job.patience,
-                    job.reply_to_msg_id,
+                    None,
                     job.status,
                     sent_msg_ids_json,
                     job.error,

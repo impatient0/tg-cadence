@@ -59,12 +59,12 @@ class Settings(BaseSettings):
     mcp_secret: SecretStr | None = None
     dialog_token_ttl_sec: int = Field(default=900, ge=1)
 
-    # Humanizer & takeover windows (ADR 0004)
+    # Humanizer & takeover windows (ADR 0004, Cadence Protocol v1.6 §6)
     default_typing_patience: PatienceFloat = 0.85
     typing_cpm_min: float = Field(default=380.0, gt=0.0, allow_inf_nan=False)
     typing_cpm_max: float = Field(default=520.0, gt=0.0, allow_inf_nan=False)
     owner_active_window_sec: int = Field(default=300, ge=1)
-    human_takeover_cooldown_sec: int = Field(default=1200, ge=1)
+    human_takeover_cooldown_sec: int = Field(default=5, ge=1)
     daemon_mutation_window_sec: int = Field(default=300, ge=1)
 
     # Raw inbound webhooks (ADR 0005 §1, ADR 0006 §4)

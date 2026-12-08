@@ -328,13 +328,13 @@ async def test_connect_fail_closed_owner_reconciliation_and_permissions(tmp_path
             assert store.owner_user_id == 999_000
             assert adapter_ok.owner_user_id == 999_000
             assert adapter_ok.owner_status == "recently"
-            assert len(ok_client.handlers) == 7
+            assert len(ok_client.handlers) == 8
             with pytest.raises(DenylistedChatError):
                 await store.get_contact(999_000)
 
         # close() unregisters all handlers and disconnects cleanly.
         assert ok_client.handlers == []
-        assert len(ok_client.removed_handlers) == 7
+        assert len(ok_client.removed_handlers) == 8
         assert ok_client.disconnected_count == 1
 
 
@@ -2391,3 +2391,89 @@ async def test_v15_send_human_message_echo_suppression_and_mark_read(tmp_path: P
             assert c102 is not None
             assert c102.last_human_activity_at == sent2.timestamp
             assert c102.last_human_message_at == sent2.timestamp
+
+
+async def test_v16_update_draft_message_takeover_signal_and_5s_fuse(tmp_path: Path) -> None:
+    clock = FakeClock(mono=500.0, wall=1_795_900_000.0)
+    alice = types.User(id=101, first_name="Alice")
+    client = FakeTelethonClient(entities={101: alice})
+    takeover_events: list[tuple[int, str]] = []
+    settings = _settings(
+        tmp_path,
+        owner_user_id=999_000,
+        denylisted_chat_ids=[555],
+    )
+    assert settings.human_takeover_cooldown_sec == 5
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=int(clock.wall_time()))
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            adapter.on_human_takeover(lambda cid, reason: takeover_events.append((cid, reason)))
+
+            # 1. Empty or blank drafts MUST NOT emit "draft" or activate fuse.
+            await client.emit(
+                events.Raw,
+                types.UpdateDraftMessage(peer=types.PeerUser(101), draft=types.DraftMessageEmpty()),
+            )
+            await client.emit(
+                events.Raw,
+                types.UpdateDraftMessage(
+                    peer=types.PeerUser(101),
+                    draft=types.DraftMessage(message="   \n\t ", date=None),
+                ),
+            )
+            assert takeover_events == []
+            assert adapter.human_active_in_chat_recently(101) is False
+            assert adapter.human_takeover_until(101) is None
+
+            # 2. Denylisted and non-private peers MUST NOT emit "draft".
+            await client.emit(
+                events.Raw,
+                types.UpdateDraftMessage(
+                    peer=types.PeerUser(555),
+                    draft=types.DraftMessage(message="secret", date=None),
+                ),
+            )
+            await client.emit(
+                events.Raw,
+                types.UpdateDraftMessage(
+                    peer=types.PeerChannel(channel_id=101),
+                    draft=types.DraftMessage(message="group draft", date=None),
+                ),
+            )
+            assert takeover_events == []
+
+            # 3. Non-empty private draft fires "draft", activates 5s fuse, and sets human_takeover_until.
+            draft_ts = int(clock.wall_time())
+            await client.emit(
+                events.Raw,
+                types.UpdateDraftMessage(
+                    peer=types.PeerUser(101),
+                    draft=types.DraftMessage(message="typing a manual reply", date=None),
+                ),
+            )
+            assert takeover_events == [(101, "draft")]
+            assert adapter.human_active_in_chat_recently(101) is True
+            assert adapter.human_takeover_until(101) == draft_ts + 5
+            c101 = await store.get_contact(101)
+            assert c101 is not None
+            assert c101.last_human_activity_at == draft_ts
+            assert c101.last_human_message_at is None
+
+            # 4. Fuse expires after 5s; clearing draft afterwards does NOT re-trigger.
+            clock.advance(5.0)
+            assert adapter.human_active_in_chat_recently(101) is False
+            assert adapter.human_takeover_until(101) is None
+            await client.emit(
+                events.Raw,
+                types.UpdateDraftMessage(peer=types.PeerUser(101), draft=types.DraftMessageEmpty()),
+            )
+            assert takeover_events == [(101, "draft")]
+            assert adapter.human_active_in_chat_recently(101) is False

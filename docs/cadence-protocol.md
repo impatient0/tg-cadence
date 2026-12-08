@@ -9,18 +9,18 @@ description: Canonical Cadence Protocol v1 wire specification between Envoy and 
 > messenger transport servers (with `tg-cadence` as the `v1` reference implementation) implement it.
 > Copies vendored into connector repositories should mirror Envoy's copy verbatim and track the source commit via the header comment below.
 
-<!-- cadence-protocol-version: 1.5 -->
+<!-- cadence-protocol-version: 1.6 -->
 <!-- canonical-source: envoy -->
-<!-- synced-from: envoy@e125010 -->
+<!-- synced-from: envoy@69fa678 -->
 
 ## 1. Overview & Roles
 
 The **Cadence Protocol** defines the wire contract between **Envoy** (the LLM runtime, policy engine, per-chat contact-settings/pause store, unified probabilistic `focus` pacing engine, memory synchronizer, and mission runner) and a **Cadence-compatible messenger transport connector** (such as `tg-cadence`).
 
 - **Connector responsibilities:**
-  own the native messenger session/protocol, mirror visible private 1-to-1 conversation history, enforce immutable system denylists plus static config-only visibility and write fuses (`DENYLISTED_CHAT_IDS`, optional `ALLOWED_CHAT_IDS`, `READ_ONLY_MODE`), enforce daemon-only mutation and real-time human-takeover firewalls, enforce the global single-focus viewport lock (`len(open_chats) <= 1`), emit immediate V2-signed raw inbound webhooks (`peer_message`, `peer_typing`, `human_takeover`, `daemon_activity`), execute low-level motor cadence (sticky typing, inter-bubble pauses, `1.0s` motor-commit inertia, mid-typing peer-collision aborts, reactive `0.1–0.3s` live-viewport read acks, and Envoy-parameterized post-action viewport hold / offline teardown), support explicit control-surface `origin = "human"` manual sends, and serve authenticated Streamable HTTP MCP and binary media endpoints.
+  own the native messenger session/protocol, mirror visible private 1-to-1 conversation history, enforce immutable system denylists plus static config-only visibility and write fuses (`DENYLISTED_CHAT_IDS`, optional `ALLOWED_CHAT_IDS`, `READ_ONLY_MODE`), enforce daemon-only mutation and a short mechanical real-time human-takeover write-collision fuse (`~5s` default in `v1.6`), enforce the global single-focus viewport lock (`len(open_chats) <= 1`), emit immediate V2-signed raw inbound webhooks (`peer_message`, `peer_typing`, `human_takeover`, `daemon_activity`) without suppressing `peer_message` or `peer_typing` during takeover cooldowns, execute low-level motor cadence (sticky typing, inter-bubble pauses, `1.0s` motor-commit inertia, mid-typing peer-collision aborts, reactive `0.1–0.3s` live-viewport read acks, and Envoy-parameterized post-action viewport hold / offline teardown), support explicit control-surface `origin = "human"` manual sends, and serve authenticated Streamable HTTP MCP and binary media endpoints.
 - **Envoy responsibilities:**
-  own all mutable per-chat settings (`tags`, `mode_override`, `external_peer_id`, `typing_patience`) and `autonomy_paused` circuit-breaker state, receive signed raw webhooks (short-circuiting `ignore`, `observe_only`, and paused chats at ingress while optionally tracking observability-only `peer_typing` and `daemon_activity` state), mint scoped `"ro"` / `"rw"` single-chat tokens via `/mcp` `mint_dialog_token`, own typing-aware burst settling and continuous probabilistic `focus` attention/presence scheduling, resolve 3-tier behavioral policies (including policy-gated `early_read_before_llm` after pre-LLM media checks), run per-dialog LLM turns over isolated single-chat MCP sessions, process media metadata-first, synchronize long-term memory, and orchestrate owner escalations, brief manual Dashboard takeovers, and missions.
+  own all mutable per-chat settings (`tags`, `mode_override`, `external_peer_id`, `typing_patience`), `autonomy_paused` circuit-breaker state, and 3-tier behavioral takeover blackout windows (`takeover_cooldown.*`), receive signed raw webhooks (short-circuiting `ignore`, `observe_only`, and paused chats at ingress while optionally tracking observability-only `peer_typing` and `daemon_activity` state), mint scoped `"ro"` / `"rw"` single-chat tokens via `/mcp` `mint_dialog_token`, own typing-aware burst settling and continuous probabilistic `focus` attention/presence scheduling, resolve 3-tier behavioral policies (including policy-gated `early_read_before_llm` after pre-LLM media checks), run per-dialog LLM turns over isolated single-chat MCP sessions, process media metadata-first, synchronize long-term memory, and orchestrate owner escalations, brief manual Dashboard takeovers, and missions.
 - **Zero shared signing secret:**
   Envoy never holds the connector's token-signing secret;
   it uses static scoped Bearer tokens for `/mcp` (`mode: "control"` for token minting, cross-chat job cancellation, and explicit `origin = "human"` manual sends) and `/mcp/ro` (`mode: "ro"` for inbox polling with optional rolling volume sums, passive history sync, cold-start `StyleProfile` lookup, and privacy-safe pacing-history sampling), plus short-lived single-chat Bearer tokens minted via `mint_dialog_token`.
@@ -78,9 +78,10 @@ Envoy owns all burst settling, ingress policy filtering, and pickup timing.
 
 ### Pre-Flight Connector Suppression
 
-Before emitting `peer_message` or `peer_typing`, the connector MUST suppress events for denylisted chats (immutable denylist plus `DENYLISTED_CHAT_IDS`), chats outside `ALLOWED_CHAT_IDS` (when configured), or `human_active_in_chat_recently == true`.
-`human_takeover` and `daemon_activity` (`v1.5`) are suppressed only for denylisted chats or chats outside `ALLOWED_CHAT_IDS`;
-`human_takeover` is coalesced/throttled per chat so rapid manual owner replies do not cause webhook storms, and `daemon_activity` is emitted best-effort on state transitions without blocking motor execution.
+Before emitting `peer_message`, `peer_typing`, `human_takeover`, or `daemon_activity`, the connector MUST suppress events strictly for denylisted chats (immutable denylist plus `DENYLISTED_CHAT_IDS`) or chats outside `ALLOWED_CHAT_IDS` (when configured).
+In `v1.6`, the connector MUST NOT suppress `peer_message` or `peer_typing` on `human_active_in_chat_recently`:
+Envoy owns behavioral takeover blackout clamping, so delivering peer events during takeover keeps Envoy's Live Monitor current and allows Envoy to schedule post-blackout wakes.
+`human_takeover` is coalesced/throttled per chat so rapid manual owner replies or draft keystrokes do not cause webhook storms, and `daemon_activity` is emitted best-effort on state transitions without blocking motor execution.
 
 ### 3.1 `peer_message` Event
 
@@ -140,17 +141,21 @@ Edge-triggered and throttled typing signal emitted when a non-suppressed peer st
 
 ### 3.3 `human_takeover` Event
 
-Coalesced push emitted when manual owner activity (non-daemon outgoing message or non-daemon read receipt) triggers human takeover in `chat_id`, allowing Envoy to immediately zero `focus`, cancel pending burst-settling or scheduled wake timers, and clear `autonomy_paused` on `"outgoing_message"` without waiting for a write failure.
+Coalesced push emitted when manual owner activity (non-daemon outgoing message, non-daemon read receipt, or in `v1.6` a non-empty MTProto `UpdateDraftMessage`) triggers human takeover in `chat_id`, allowing Envoy to immediately zero `focus`, cancel pending burst-settling, pre-takeover `incoming_burst` wakes, and in-flight pre-commit turns, activate Envoy's 3-tier behavioral blackout window, and clear `autonomy_paused` strictly on `"outgoing_message"` without waiting for a write failure.
+Empty/cleared draft updates MUST NOT emit `trigger_reason: "draft"`.
 
 - **Required fields:**
-  `event` (`"human_takeover"`), `chat_id` (positive integer), `trigger_reason` (string: `"outgoing_message"` or `"read_receipt"`), `last_human_activity_at` (Unix epoch seconds).
+  `event` (`"human_takeover"`), `chat_id` (positive integer), `trigger_reason` (string: `"outgoing_message"`, `"read_receipt"`, or `"draft"` in `v1.6`), `last_human_activity_at` (Unix epoch seconds).
+- **Optional / nullable fields (`v1.6`):**
+  `human_takeover_until` (Unix epoch seconds when the connector's short mechanical write-collision fuse expires, e.g., `last_human_activity_at + 5`, or `null`).
 
 ```json
 {
   "event": "human_takeover",
   "chat_id": 1001,
   "trigger_reason": "outgoing_message",
-  "last_human_activity_at": 1795975900
+  "last_human_activity_at": 1795975900,
+  "human_takeover_until": 1795975905
 }
 ```
 
@@ -178,12 +183,13 @@ because delivery is best-effort, Envoy reconciles authoritative connector state 
     "job_id": "job_8f9a2c1d",
     "chat_id": 1001,
     "job_type": "send_message",
-    "bubbles": ["sec, checking on my laptop"],
+    "bubbles": [
+      { "text": "sec, checking on my laptop", "reply_to_msg_id": null }
+    ],
     "payload": null,
     "up_to_msg_id": null,
     "mark_read": true,
     "patience": 0.65,
-    "reply_to_msg_id": null,
     "status": "in_progress",
     "sent_msg_ids": [],
     "error": null,
@@ -265,7 +271,7 @@ Presence timing parameters (`hold_in_chat_sec`, `offline_delay_sec`, `patience`,
 | :--- | :--- | :--- | :--- |
 | `read_chat` | `limit` (int, default `30`), `before_msg_id` (int, opt), `around_msg_id` (int, opt), `after_msg_id` (int, opt) | `ReadChatResponse` | Exposed |
 | `search_chat_history` | `query` (str, req), `limit` (int, default `10`) | `SearchChatHistoryResponse` | Exposed |
-| `send_message` | `text` (`str \| list[str]`, req), `mark_read` (bool, default `true`), `patience` (float `[0,1]`, opt, runner-injected), `reply_to_msg_id` (int, opt), `hold_in_chat_sec` (float `>= 0`, opt, runner-injected), `offline_delay_sec` (float `>= 0`, opt, runner-injected), `typing_credit_sec` (float `>= 0`, opt, runner-injected) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only; text/reply_to/mark_read only) |
+| `send_message` | `bubbles` (`list[{ text: str, reply_to_msg_id?: int \| null }]`, req, non-empty, `v1.6`), `mark_read` (bool, default `true`), `patience` (float `[0,1]`, opt, runner-injected), `hold_in_chat_sec` (float `>= 0`, opt, runner-injected), `offline_delay_sec` (float `>= 0`, opt, runner-injected), `typing_credit_sec` (float `>= 0`, opt, runner-injected) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only; `bubbles` and `mark_read` only) |
 | `send_reaction` | `msg_id` (int, req), `emoji` (`str \| null`, req), `mark_read` (bool, default `true`), `patience` (float `[0,1]`, opt, runner-injected), `hold_in_chat_sec` (float `>= 0`, opt, runner-injected), `offline_delay_sec` (float `>= 0`, opt, runner-injected) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only; msg_id/emoji/mark_read only) |
 | `edit_message` | `msg_id` (int, req), `text` (str, req) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only) |
 | `delete_message` | `msg_id` (int, req) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only) |
@@ -353,6 +359,7 @@ Messages are returned in chronological order;
   "is_typing": false,
   "unread_count": 2,
   "human_active_in_chat_recently": false,
+  "human_takeover_until": null,
   "last_human_message_at": 1795974000,
   "daemon_in_chat": false,
   "last_daemon_in_chat_at": 1795975100,
@@ -485,12 +492,13 @@ Runner-internal `get_job_status(job_id)` returns the persisted job state (used b
   "job_id": "job_8f9a2c1d",
   "chat_id": 1001,
   "job_type": "send_message",
-  "bubbles": ["sec, checking on my laptop"],
+  "bubbles": [
+    { "text": "sec, checking on my laptop", "reply_to_msg_id": 401 }
+  ],
   "payload": null,
   "up_to_msg_id": null,
   "mark_read": true,
   "patience": 0.65,
-  "reply_to_msg_id": null,
   "status": "sent",
   "sent_msg_ids": [403],
   "error": null,
@@ -550,6 +558,11 @@ When a write tool fails a mechanical or safety check, the connector MUST return 
   - When `send_message` includes `typing_credit_sec > 0` (runner-injected elapsed in-chat LLM time), the connector credits that duration against the first bubble's computed typing duration down to a bounded motor floor (`0.3s`), leaving subsequent bubbles untouched.
   - When `hold_in_chat_sec > 0` is passed on `send_message`, `send_reaction`, or `mark_as_read`, the connector keeps `in_chat` open (with reactive `0.1–0.3s` live-viewport read acks) starting at exact job completion, bounded by a connector safety ceiling (e.g., `300s`), paused/extended while the peer is actively typing, and preempted immediately by `human_takeover`, `cancel_outbound_jobs`, another chat acquiring viewport focus, or `leave_chat`.
   - When `in_chat` closes and no jobs remain active/queued, offline teardown uses Envoy's `offline_delay_sec` (defaulting to a bounded safety fallback if omitted) and still honors `!owner_active_recently`.
+  - **Per-bubble quote-replies (`v1.6`):**
+    `send_message` accepts `bubbles: list[{ text: str, reply_to_msg_id?: int | null }]` and sends each bubble `i` as a native quote-reply to `bubbles[i].reply_to_msg_id` when non-null (positive integer), rejecting blank `text` or non-positive `reply_to_msg_id` values;
+    `OutboundJobRecord.bubbles` mirrors this structured list while `aborted_draft.sent_bubbles` and `aborted_draft.unsent_bubbles` remain plain `list[str]` text summaries.
+  - **Mechanical write-collision fuse (`v1.6`):**
+    the connector's `human_active_in_chat_recently` fuse defaults to `~5s` (`human_takeover_cooldown_sec`), guards against simultaneous motor-write collisions, aborts mid-typing immediately, and reports its expiry via optional `human_takeover_until` on `human_takeover` and `ReadChatResponse`, while Envoy owns behavioral takeover blackouts (`15m` / `2m` / `3m` defaults).
   - **Live motor-phase telemetry (`v1.5`):**
     connectors report `daemon_typing` (`boolean`), `motor_phase` (`"idle" | "reading_pause" | "pre_typing_delay" | "typing" | "inter_bubble_pause" | "yielding_to_peer_typing" | "viewport_hold" | "offline_teardown"`), and `viewport_hold_remaining_sec` (`float >= 0` while `daemon_in_chat == true` under an active hold, else `null`) both on `ReadChatResponse` (for initial load and reconnect reconciliation) and on `daemon_activity` webhooks whenever phase, typing, viewport hold, active outbound job, or newly delivered outbound `latest_msg_id` transitions.
 - **Takeover race invariant:**
@@ -608,6 +621,6 @@ To support one Envoy instance serving multiple heterogeneous messengers concurre
 - **Opaque string identifiers:**
   `chat_id` and `msg_id` as strings rather than positive integers, plus opaque sync cursors instead of assuming monotonic integer `msg_id` ordering.
 - **Explicit connector / channel identity:**
-  `channel` / `connector_id` scoping so one Envoy instance routes webhooks, policies, external memory scopes (`<channel>_dm_<chat_id>`), and missions across multiple connectors without ID collisions.
+  `channel` / `connector_id` scoping so one Envoy instance routes webhooks, policies, Honcho scopes (`<channel>_dm_<chat_id>`), and missions across multiple connectors without ID collisions.
 - **Messenger-neutral HTTP surface:**
   generic webhook path (`POST /webhooks/cadence/{connector_id}`), generic media headers (`X-Cadence-Media-Type`, `X-Cadence-Thumb`), and connector-advertised optional capability flags (for example, synchronous send without `get_job_status` polling, or optional `send_reaction` / `edit_message` / `get_style_profile`).

@@ -51,7 +51,7 @@ from tg_cadence.humanizer import (
     normalize_bubbles,
     resolve_effective_patience,
 )
-from tg_cadence.models import MessageReaction, MessageRecord, OutboundJobRecord
+from tg_cadence.models import MessageReaction, MessageRecord, OutboundBubble, OutboundJobRecord
 from tg_cadence.tg_client import TelegramAdapter
 
 OWNER_ID = 999001
@@ -489,9 +489,21 @@ async def _emit_human_outgoing(
 
 
 def test_pure_timing_and_patience_helpers() -> None:
-    assert normalize_bubbles("hello") == ["hello"]
-    assert normalize_bubbles(["one", "two"]) == ["one", "two"]
-    for bad in ("", "   ", [], ["ok", "  "], 123):
+    assert normalize_bubbles([{"text": "hello"}]) == [OutboundBubble(text="hello", reply_to_msg_id=None)]
+    assert normalize_bubbles([{"text": "one", "reply_to_msg_id": 10}, OutboundBubble(text="two")]) == [
+        OutboundBubble(text="one", reply_to_msg_id=10),
+        OutboundBubble(text="two", reply_to_msg_id=None),
+    ]
+    for bad in (
+        "",
+        "   ",
+        [],
+        [{"text": "ok"}, {"text": "  "}],
+        [{"text": "ok", "reply_to_msg_id": 0}],
+        [{"text": "ok", "reply_to_msg_id": -1}],
+        ["plain string"],
+        123,
+    ):
         with pytest.raises(ValueError):
             normalize_bubbles(bad)  # type: ignore[arg-type]
 
@@ -557,7 +569,7 @@ async def test_startup_cancels_orphans_and_lifecycle_guards() -> None:
                 job_id="orphan-queued",
                 chat_id=PEER_ID,
                 job_type="send_message",
-                bubbles=["stale 1"],
+                bubbles=[OutboundBubble(text="stale 1")],
                 status="queued",
                 created_at=now_ts - 60,
                 updated_at=now_ts - 60,
@@ -568,7 +580,7 @@ async def test_startup_cancels_orphans_and_lifecycle_guards() -> None:
                 job_id="orphan-in-progress",
                 chat_id=PEER_ID,
                 job_type="send_message",
-                bubbles=["stale 2"],
+                bubbles=[OutboundBubble(text="stale 2")],
                 status="in_progress",
                 created_at=now_ts - 30,
                 updated_at=now_ts - 30,
@@ -579,7 +591,7 @@ async def test_startup_cancels_orphans_and_lifecycle_guards() -> None:
                 job_id="already-sent",
                 chat_id=PEER_ID,
                 job_type="send_message",
-                bubbles=["done"],
+                bubbles=[OutboundBubble(text="done")],
                 status="sent",
                 sent_msg_ids=[10],
                 created_at=now_ts - 90,
@@ -588,7 +600,7 @@ async def test_startup_cancels_orphans_and_lifecycle_guards() -> None:
         )
 
         with pytest.raises(HumanizerLifecycleError):
-            await humanizer.enqueue_send_message(PEER_ID, "before start")
+            await humanizer.enqueue_send_message(PEER_ID, [{"text": "before start"}])
 
         cancelled = await humanizer.start()
         assert [j.job_id for j in cancelled] == ["orphan-queued", "orphan-in-progress"]
@@ -599,7 +611,7 @@ async def test_startup_cancels_orphans_and_lifecycle_guards() -> None:
 
         await humanizer.close()
         with pytest.raises(HumanizerLifecycleError):
-            await humanizer.enqueue_send_message(PEER_ID, "after close")
+            await humanizer.enqueue_send_message(PEER_ID, [{"text": "after close"}])
     finally:
         await adapter.close()
         await store.close()
@@ -613,25 +625,25 @@ async def test_write_firewall_fails_closed_at_enqueue_and_pre_execution() -> Non
         # Denylisted chats
         for blocked in (777000, 42777, OWNER_ID, -100123):
             with pytest.raises(WritePolicyError) as exc_info:
-                await humanizer.enqueue_send_message(blocked, "nope")
+                await humanizer.enqueue_send_message(blocked, [{"text": "nope"}])
             assert exc_info.value.reason == "denylisted_chat"
 
         # Unknown contact fails closed
         with pytest.raises(WritePolicyError) as exc_info:
-            await humanizer.enqueue_send_message(PEER_ID, "nope")
+            await humanizer.enqueue_send_message(PEER_ID, [{"text": "nope"}])
         assert exc_info.value.reason == "contact_not_found"
 
         # READ_ONLY_MODE fails closed
         await _seed_contact(store, clock, PEER_ID)
         humanizer.settings = humanizer.settings.model_copy(update={"read_only_mode": True})
         with pytest.raises(WritePolicyError) as exc_info:
-            await humanizer.enqueue_send_message(PEER_ID, "nope")
+            await humanizer.enqueue_send_message(PEER_ID, [{"text": "nope"}])
         assert exc_info.value.reason == "read_only_mode"
 
         # Pre-execution re-check: job 2 waits behind job 1 while READ_ONLY_MODE is enabled.
         humanizer.settings = humanizer.settings.model_copy(update={"read_only_mode": False})
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "first", mark_read=False)
-        r2 = await humanizer.enqueue_send_message(PEER_ID, "second", mark_read=False)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "first"}], mark_read=False)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "second"}], mark_read=False)
         assert r1.queue_position == 1
         assert r2.queue_position == 2
 
@@ -667,9 +679,11 @@ async def test_send_message_full_cadence_multi_bubble_and_provenance() -> None:
 
         receipt = await humanizer.enqueue_send_message(
             PEER_ID,
-            ["ок", "давай созвонимся завтра в 11"],
+            [
+                {"text": "ок", "reply_to_msg_id": 10},
+                {"text": "давай созвонимся завтра в 11"},
+            ],
             mark_read=True,
-            reply_to_msg_id=10,
         )
         assert receipt.status == "queued"
         assert receipt.queue_position == 1
@@ -764,9 +778,9 @@ async def test_fifo_per_chat_and_parallel_across_chats() -> None:
         await _seed_contact(store, clock, PEER_ID_2)
         await humanizer.start()
 
-        a1 = await humanizer.enqueue_send_message(PEER_ID, "a1", mark_read=False)
-        a2 = await humanizer.enqueue_send_message(PEER_ID, "a2", mark_read=False)
-        b1 = await humanizer.enqueue_send_message(PEER_ID_2, "b1", mark_read=False)
+        a1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a1"}], mark_read=False)
+        a2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a2"}], mark_read=False)
+        b1 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "b1"}], mark_read=False)
         assert (a1.queue_position, a2.queue_position, b1.queue_position) == (1, 2, 1)
 
         await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=40.0)
@@ -788,7 +802,7 @@ async def test_peer_typing_yield_decay_and_no_reroll_across_bubbles() -> None:
         await humanizer.start()
         adapter.ephemeral.mark_typing(PEER_ID)
 
-        r = await humanizer.enqueue_send_message(PEER_ID, ["ok", "sure"], mark_read=False)
+        r = await humanizer.enqueue_send_message(PEER_ID, [{"text": "ok"}, {"text": "sure"}], mark_read=False)
         # Keep refreshing peer typing every 3s across the 12s cap (zero noticing/reading delay).
         for _ in range(4):
             await clock.advance(3.0)
@@ -819,7 +833,7 @@ async def test_peer_typing_yield_decay_and_no_reroll_across_bubbles() -> None:
         await humanizer2.start()
         adapter2.ephemeral.mark_typing(PEER_ID)
 
-        await humanizer2.enqueue_send_message(PEER_ID, "hey", mark_read=False)
+        await humanizer2.enqueue_send_message(PEER_ID, [{"text": "hey"}], mark_read=False)
         await clock2.advance_until(lambda: len(client2.sent_messages) == 1, max_time=10.0)
 
         # Total elapsed from start: 2.25s (1 yield tick) + 0.6s (typing) = 2.85s (zero noticing/reading delay).
@@ -836,7 +850,7 @@ async def test_peer_typing_yield_decay_and_no_reroll_across_bubbles() -> None:
         await humanizer3.start()
         adapter3.ephemeral.mark_typing(PEER_ID)
 
-        await humanizer3.enqueue_send_message(PEER_ID, "now", mark_read=False)
+        await humanizer3.enqueue_send_message(PEER_ID, [{"text": "now"}], mark_read=False)
         await clock3.advance_until(lambda: len(client3.sent_messages) == 1, max_time=10.0)
         # Typing (0.6s) only, with zero yield/noticing/reading delay.
         assert (client3.sent_messages[0]["mono"] - 1000.0) == pytest.approx(0.6, abs=0.1)
@@ -853,7 +867,7 @@ async def test_motor_commit_inertia_and_probabilistic_peer_abort() -> None:
         await _seed_contact(store, clock, PEER_ID)
         await humanizer.start()
         # 25 chars at 450 cpm (7.5 chars/s) => 3.333s typing (2.333s interruptible + 1.0s motor commit).
-        r = await humanizer.enqueue_send_message(PEER_ID, ["x" * 25, "second bubble"], mark_read=False)
+        r = await humanizer.enqueue_send_message(PEER_ID, [{"text": "x" * 25}, {"text": "second bubble"}], mark_read=False)
 
         # Zero noticing/reading delay (unread_chars == 0); advance 0.75s into typing (> 1.0s commit left).
         await clock.advance(0.75)
@@ -884,7 +898,7 @@ async def test_motor_commit_inertia_and_probabilistic_peer_abort() -> None:
         await _seed_contact(store2, clock2, PEER_ID)
         await humanizer2.start()
         r2 = await humanizer2.enqueue_send_message(
-            PEER_ID, ["y" * 25, "unsent bubble"], mark_read=False
+            PEER_ID, [{"text": "y" * 25}, {"text": "unsent bubble"}], mark_read=False
         )
         # 2.833s into 3.333s typing (0.5s left -> inside 1.0s motor-commit window!).
         await clock2.advance(2.83)
@@ -911,7 +925,7 @@ async def test_motor_commit_inertia_and_probabilistic_peer_abort() -> None:
     try:
         await _seed_contact(store3, clock3, PEER_ID)
         await humanizer3.start()
-        r3 = await humanizer3.enqueue_send_message(PEER_ID, "z" * 25, mark_read=False)
+        r3 = await humanizer3.enqueue_send_message(PEER_ID, [{"text": "z" * 25}], mark_read=False)
         await clock3.advance(2.83)
         await _emit_peer_message(adapter3, clock3, PEER_ID, 202, "late follow-up")
         await clock3.advance(2.0)
@@ -937,7 +951,7 @@ async def test_consecutive_peer_abort_decay_allows_breakthrough_and_resets_on_se
         await humanizer.start()
 
         # Job 1 aborts on peer message.
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=False)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a" * 25}], mark_read=False)
         await clock.advance(0.75)
         await _emit_peer_message(adapter, clock, PEER_ID, 301, "msg 1")
         await clock.flush()
@@ -945,7 +959,7 @@ async def test_consecutive_peer_abort_decay_allows_breakthrough_and_resets_on_se
         assert j1 is not None and j1.status == "aborted_new_message"
 
         # Job 2 survives peer message due to consecutive abort decay and sends!
-        r2 = await humanizer.enqueue_send_message(PEER_ID, "b" * 25, mark_read=False)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "b" * 25}], mark_read=False)
         await clock.advance(0.75)
         await _emit_peer_message(adapter, clock, PEER_ID, 302, "msg 2")
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=15.0)
@@ -953,7 +967,7 @@ async def test_consecutive_peer_abort_decay_allows_breakthrough_and_resets_on_se
         assert j2 is not None and j2.status == "sent"
 
         # Job 3: counter was reset when Job 2 sent, so 0.65 < 0.85 aborts again.
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "c" * 25, mark_read=False)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "c" * 25}], mark_read=False)
         await clock.advance(0.75)
         await _emit_peer_message(adapter, clock, PEER_ID, 303, "msg 3")
         await clock.flush()
@@ -974,8 +988,8 @@ async def test_human_takeover_unconditionally_aborts_even_in_motor_commit_and_dr
         await _seed_contact(store, clock, PEER_ID)
         await humanizer.start()
 
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "m" * 25, mark_read=False)
-        r2 = await humanizer.enqueue_send_message(PEER_ID, "queued follow-up", mark_read=False)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "m" * 25}], mark_read=False)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "queued follow-up"}], mark_read=False)
 
         # Advance into final 0.5s motor-commit window of job 1 (2.833s into 3.333s typing).
         await clock.advance(2.83)
@@ -989,12 +1003,12 @@ async def test_human_takeover_unconditionally_aborts_even_in_motor_commit_and_dr
 
         # Write firewall blocks during cooldown.
         with pytest.raises(WritePolicyError) as exc_info:
-            await humanizer.enqueue_send_message(PEER_ID, "still blocked", mark_read=False)
+            await humanizer.enqueue_send_message(PEER_ID, [{"text": "still blocked"}], mark_read=False)
         assert exc_info.value.reason == "human_takeover_active"
 
         # After cooldown elapses, autonomous loop recovers automatically.
         await clock.advance(61.0)
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "back online", mark_read=False)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "back online"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=15.0)
         j3 = await store.get_outbound_job(r3.job_id)
         assert j3 is not None and j3.status == "sent"
@@ -1011,8 +1025,8 @@ async def test_cancel_outbound_jobs_cancels_active_and_queued_jobs_without_block
         await _seed_contact(store, clock, PEER_ID)
         await humanizer.start()
 
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "p" * 25, mark_read=False)
-        r2 = await humanizer.enqueue_send_message(PEER_ID, "queued", mark_read=False)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "p" * 25}], mark_read=False)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "queued"}], mark_read=False)
         await clock.advance(3.0)
 
         res = await humanizer.cancel_outbound_jobs(PEER_ID, "needs owner review")
@@ -1027,7 +1041,7 @@ async def test_cancel_outbound_jobs_cancels_active_and_queued_jobs_without_block
         assert client.sent_messages == []
 
         # Mechanical cancellation must NOT persist any pause flag blocking subsequent writes.
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "after cancel", mark_read=False)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "after cancel"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
         j3 = await store.get_outbound_job(r3.job_id)
         assert j3 is not None and j3.status == "sent"
@@ -1045,7 +1059,7 @@ async def test_conditional_offline_teardown_fires_supersedes_and_respects_owner_
         await humanizer.start()
 
         # 1. Idle teardown fires after 15–40s (midpoint 27.5s) when owner is inactive.
-        await humanizer.enqueue_send_message(PEER_ID, "hi", mark_read=False)
+        await humanizer.enqueue_send_message(PEER_ID, [{"text": "hi"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
         done_t = client.sent_messages[0]["mono"]
         assert [s[0] for s in client.status_calls] == [False]
@@ -1055,7 +1069,7 @@ async def test_conditional_offline_teardown_fires_supersedes_and_respects_owner_
         assert len(client.status_calls) == 1
 
         # Enqueue another job on PEER_ID_2 -> cancels pending teardown!
-        await humanizer.enqueue_send_message(PEER_ID_2, "second chat", mark_read=False)
+        await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "second chat"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=10.0)
         assert all(offline is False for offline, _ in client.status_calls)
 
@@ -1068,7 +1082,7 @@ async def test_conditional_offline_teardown_fires_supersedes_and_respects_owner_
         assert offline_calls[0] > done_t
 
         # 2. If owner becomes active before teardown fires, offline=True MUST be suppressed.
-        await humanizer.enqueue_send_message(PEER_ID, "third", mark_read=False)
+        await humanizer.enqueue_send_message(PEER_ID, [{"text": "third"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=10.0)
         adapter.ephemeral.record_human_activity(PEER_ID_2, wall_ts=int(clock.wall_time()))
         await clock.advance(OFFLINE_TEARDOWN_MAX_SEC + 5.0)
@@ -1088,14 +1102,14 @@ async def test_flood_wait_retry_exhaustion_and_custom_handler_spi() -> None:
 
         # 1. Transient FloodWaitError retries and succeeds.
         client.send_message_errors = [_make_flood_wait(5)]
-        r_ok = await humanizer.enqueue_send_message(PEER_ID, "retry ok", mark_read=False)
+        r_ok = await humanizer.enqueue_send_message(PEER_ID, [{"text": "retry ok"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=30.0)
         j_ok = await store.get_outbound_job(r_ok.job_id)
         assert j_ok is not None and j_ok.status == "sent"
 
         # 2. Three consecutive FloodWaitErrors exhaust retries and mark job failed cleanly.
         client.send_message_errors = [_make_flood_wait(2), _make_flood_wait(2), _make_flood_wait(2)]
-        r_fail = await humanizer.enqueue_send_message(PEER_ID, "too many floods", mark_read=False)
+        r_fail = await humanizer.enqueue_send_message(PEER_ID, [{"text": "too many floods"}], mark_read=False)
         await clock.advance(40.0)
         j_fail = await store.get_outbound_job(r_fail.job_id)
         assert j_fail is not None
@@ -1122,7 +1136,7 @@ async def test_flood_wait_retry_exhaustion_and_custom_handler_spi() -> None:
 
         # 4. Transient FloodWaitError on typing action entry also retries cleanly.
         client.typing_enter_errors = [_make_flood_wait(2)]
-        r_typing_retry = await humanizer.enqueue_send_message(PEER_ID, "after typing wait", mark_read=False)
+        r_typing_retry = await humanizer.enqueue_send_message(PEER_ID, [{"text": "after typing wait"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=20.0)
         j_typing_retry = await store.get_outbound_job(r_typing_retry.job_id)
         assert j_typing_retry is not None and j_typing_retry.status == "sent"
@@ -1141,7 +1155,7 @@ async def test_surviving_peer_message_rearms_typing_yield_on_next_bubble() -> No
         await _seed_contact(store, clock, PEER_ID)
         await humanizer.start()
 
-        r = await humanizer.enqueue_send_message(PEER_ID, ["ok", "second"], mark_read=False)
+        r = await humanizer.enqueue_send_message(PEER_ID, [{"text": "ok"}, {"text": "second"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
         b1_time = client.sent_messages[0]["mono"]
 
@@ -1169,7 +1183,7 @@ async def test_manual_read_receipt_takeover_and_graceful_close_cancellation() ->
         await _seed_contact(store, clock, PEER_ID, unread_texts=[(15, "ping")])
         await humanizer.start()
 
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "r" * 25, mark_read=False)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "r" * 25}], mark_read=False)
         await clock.advance(3.0)
         await adapter._on_read_history_inbox(
             SimpleNamespace(peer=types.PeerUser(user_id=PEER_ID), max_id=15)
@@ -1190,8 +1204,8 @@ async def test_manual_read_receipt_takeover_and_graceful_close_cancellation() ->
         await _seed_contact(store2, clock2, PEER_ID)
         await humanizer2.start()
 
-        ra = await humanizer2.enqueue_send_message(PEER_ID, "active" * 5, mark_read=False)
-        rb = await humanizer2.enqueue_send_message(PEER_ID, "queued", mark_read=False)
+        ra = await humanizer2.enqueue_send_message(PEER_ID, [{"text": "active" * 5}], mark_read=False)
+        rb = await humanizer2.enqueue_send_message(PEER_ID, [{"text": "queued"}], mark_read=False)
         await clock2.advance(3.0)
         await humanizer2.close()
 
@@ -1231,7 +1245,7 @@ async def test_humanizer_interrupts_on_on_screen_peer_edit_and_ignores_noop_or_o
         await humanizer.start()
 
         # 1. No-op edit (identical text/media_type) and off-screen old edit do NOT interrupt active job.
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=False)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a" * 25}], mark_read=False)
         await clock.advance(3.0)
         await _emit_peer_edit(adapter, clock, PEER_ID, 11, "recent", orig_ts=base_wall)
         await _emit_peer_edit(
@@ -1247,7 +1261,7 @@ async def test_humanizer_interrupts_on_on_screen_peer_edit_and_ignores_noop_or_o
         assert j1 is not None and j1.status == "sent"
 
         # 2. On-screen content edit to msg 11 aborts active job with aborted_new_message.
-        r2 = await humanizer.enqueue_send_message(PEER_ID, "b" * 25, mark_read=False)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "b" * 25}], mark_read=False)
         await clock.advance(3.0)
         await _emit_peer_edit(
             adapter,
@@ -1275,7 +1289,7 @@ async def test_in_chat_focus_lifecycle_open_chats_and_teardown() -> None:
         await humanizer.start()
 
         # Chat 1 enters open_chats -> transitions empty -> non-empty -> online=True, in_chat=True, acks msg 10 immediately.
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "ok", mark_read=True)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "ok"}], mark_read=True)
         await clock.advance(0.5)
         assert humanizer.open_chats == {PEER_ID}
         assert humanizer._chats[PEER_ID].in_chat is True
@@ -1283,7 +1297,7 @@ async def test_in_chat_focus_lifecycle_open_chats_and_teardown() -> None:
         assert [(cid, mid) for cid, mid, _ in client.read_acks] == [(PEER_ID, 10)]
 
         # Chat 2 waits for global viewport focus while Chat 1 holds open_chats (single-focus invariant).
-        r2 = await humanizer.enqueue_send_message(PEER_ID_2, "sure", mark_read=False)
+        r2 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "sure"}], mark_read=False)
         await clock.advance(0.1)
         assert humanizer.open_chats == {PEER_ID}
         assert humanizer._chats[PEER_ID_2].in_chat is False
@@ -1316,8 +1330,8 @@ async def test_in_chat_focus_lifecycle_open_chats_and_teardown() -> None:
         assert j2 is not None and j2.status == "sent"
 
         # Two jobs queued in the same chat keep in_chat open (and unread_chars == 0 skips reading pause).
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "queued 1", mark_read=False)
-        r4 = await humanizer.enqueue_send_message(PEER_ID, "queued 2", mark_read=False)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "queued 1"}], mark_read=False)
+        r4 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "queued 2"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=10.0)
         assert humanizer._chats[PEER_ID].in_chat is True
         assert PEER_ID in humanizer.open_chats
@@ -1346,7 +1360,7 @@ async def test_reactive_in_chat_read_ack_on_continuation_and_abort_and_no_idle_a
         await _seed_contact(store, clock, PEER_ID, unread_texts=[(40, "hello")])
         await humanizer.start()
 
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=True)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a" * 25}], mark_read=True)
         # Immediately in live viewport (in_chat=True); initial ack on msg 40 fired.
         await clock.advance(0.5)
         assert humanizer._chats[PEER_ID].in_chat is True
@@ -1378,7 +1392,7 @@ async def test_reactive_in_chat_read_ack_on_continuation_and_abort_and_no_idle_a
 
         # C. aborted_new_message flushes reactive read ack BEFORE closing viewport & sends cancel typing.
         humanizer.settings = humanizer.settings.model_copy(update={"default_typing_patience": 1.0})
-        r2 = await humanizer.enqueue_send_message(PEER_ID, "b" * 25, mark_read=True)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "b" * 25}], mark_read=True)
         # ~2.5s reading (for "after exit") + 0.5s typing = ~3.0s -> mid-typing!
         await clock.advance(3.0)
         assert humanizer._chats[PEER_ID].in_chat is True
@@ -1398,7 +1412,7 @@ async def test_reactive_in_chat_read_ack_on_continuation_and_abort_and_no_idle_a
 
         # D. mark_read=False never emits reactive read acks mid-turn.
         ack_count_before = len(client.read_acks)
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "c" * 25, mark_read=False)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "c" * 25}], mark_read=False)
         await clock.advance(0.5)
         await _emit_peer_message(adapter, clock, PEER_ID, 65, "unread interrupt")
         await clock.flush()
@@ -1420,7 +1434,7 @@ async def test_no_reactive_read_ack_on_human_takeover_pause_or_shutdown() -> Non
         await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi")])
         await humanizer.start()
 
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=True)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a" * 25}], mark_read=True)
         await clock.advance(3.0)  # in_chat=True, mid-typing; initial ack for 10 already sent.
         assert [(cid, mid) for cid, mid, _ in client.read_acks] == [(PEER_ID, 10)]
 
@@ -1445,7 +1459,7 @@ async def test_no_reactive_read_ack_on_human_takeover_pause_or_shutdown() -> Non
         await _seed_contact(store2, clock2, PEER_ID, unread_texts=[(10, "hi")])
         await humanizer2.start()
 
-        r2 = await humanizer2.enqueue_send_message(PEER_ID, "b" * 25, mark_read=True)
+        r2 = await humanizer2.enqueue_send_message(PEER_ID, [{"text": "b" * 25}], mark_read=True)
         await clock2.advance(3.0)
         await _emit_peer_message(adapter2, clock2, PEER_ID, 30, "new peer msg")
         await clock2.advance(0.05)
@@ -1468,7 +1482,7 @@ async def test_no_reactive_read_ack_on_human_takeover_pause_or_shutdown() -> Non
         await _seed_contact(store3, clock3, PEER_ID, unread_texts=[(10, "hi")])
         await humanizer3.start()
 
-        r3 = await humanizer3.enqueue_send_message(PEER_ID, "c" * 25, mark_read=True)
+        r3 = await humanizer3.enqueue_send_message(PEER_ID, [{"text": "c" * 25}], mark_read=True)
         await clock3.advance(3.0)
         await _emit_peer_message(adapter3, clock3, PEER_ID, 40, "new peer msg")
         await clock3.advance(0.05)
@@ -1496,7 +1510,7 @@ async def test_sticky_typing_periodic_refresh_cancel_only_on_abort_and_custom_cp
         await _seed_contact(store, clock, PEER_ID)
         await humanizer.start()
 
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "x" * 50, mark_read=False)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "x" * 50}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=25.0)
         j1 = await store.get_outbound_job(r1.job_id)
         assert j1 is not None and j1.status == "sent"
@@ -1509,7 +1523,7 @@ async def test_sticky_typing_periodic_refresh_cancel_only_on_abort_and_custom_cp
 
         # B. Multi-bubble normal completion emits zero SendMessageCancelAction across inter-bubble pause.
         client.typing_events.clear()
-        r2 = await humanizer.enqueue_send_message(PEER_ID, ["ok", "sure"], mark_read=False)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "ok"}, {"text": "sure"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=20.0)
         j2 = await store.get_outbound_job(r2.job_id)
         assert j2 is not None and j2.status == "sent"
@@ -1517,7 +1531,7 @@ async def test_sticky_typing_periodic_refresh_cancel_only_on_abort_and_custom_cp
 
         # C. RPCError during SendMessageCancelAction cleanup does not mask aborted_new_message persistence.
         client.typing_events.clear()
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "y" * 25, mark_read=False)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "y" * 25}], mark_read=False)
         await clock.advance(0.5)
         assert len(client.typing_events) == 1
         client.typing_enter_errors = [errors.RPCError(request=None, message="CANCEL_FAILED")]
@@ -1528,7 +1542,7 @@ async def test_sticky_typing_periodic_refresh_cancel_only_on_abort_and_custom_cp
 
         # D. Abort during reading pause (unread_chars > 0, before typing started) emits ZERO SetTypingRequest calls.
         client.typing_events.clear()
-        r4 = await humanizer.enqueue_send_message(PEER_ID, "z" * 25, mark_read=False)
+        r4 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "z" * 25}], mark_read=False)
         await clock.advance(0.5)  # In reading pause (msg 70 is unread -> ~2.45s reading pause)
         await _emit_peer_message(adapter, clock, PEER_ID, 71, "early interrupt")
         await clock.flush()
@@ -1617,7 +1631,7 @@ async def test_send_reaction_lifecycle_zero_typing_clear_swap_aborts_and_firewal
         assert client.typing_events == []
 
         # 4. Human takeover drains queued reaction job -> aborted_human_takeover regardless of patience=0.0.
-        await humanizer.enqueue_send_message(PEER_ID, "holding queue " * 2, mark_read=False, patience=0.0)
+        await humanizer.enqueue_send_message(PEER_ID, [{"text": "holding queue " * 2}], mark_read=False, patience=0.0)
         r_takeover = await humanizer.enqueue_send_reaction(
             PEER_ID, 10, "❤️", mark_read=False, patience=0.0
         )
@@ -1708,7 +1722,7 @@ async def test_snapshot_unread_excludes_soft_deleted_messages() -> None:
         # End-to-end verification: Humanizer acks msg_id=10 (not deleted 11),
         # uses unread_chars=5 (not 605) for reading pause, and skips deleted acks in PEER_ID_2.
         await humanizer.start()
-        j1 = await humanizer.enqueue_send_message(PEER_ID, "hi", mark_read=True)
+        j1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "hi"}], mark_read=True)
         await clock.advance(15.0)
         expected_read_pause = compute_reading_pause(5, ScriptedRandom())
         inflated_read_pause = compute_reading_pause(605, ScriptedRandom())
@@ -1716,7 +1730,7 @@ async def test_snapshot_unread_excludes_soft_deleted_messages() -> None:
         assert any(abs(delay - expected_read_pause) < 1e-6 for delay in clock.sleep_calls)
         assert not any(abs(delay - inflated_read_pause) < 1e-6 for delay in clock.sleep_calls)
 
-        j2 = await humanizer.enqueue_send_message(PEER_ID_2, "hey", mark_read=True)
+        j2 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "hey"}], mark_read=True)
         await clock.advance(15.0)
 
         done1 = await store.get_outbound_job(j1.job_id)
@@ -1749,9 +1763,9 @@ async def test_global_single_focus_serializes_typing_and_open_chats_across_chats
         await humanizer.start()
 
         # Enqueue A1, B1, and A2 concurrently across two chats.
-        r_a1 = await humanizer.enqueue_send_message(PEER_ID, "first chat msg", mark_read=True)
-        r_b1 = await humanizer.enqueue_send_message(PEER_ID_2, "second chat msg", mark_read=True)
-        r_a2 = await humanizer.enqueue_send_message(PEER_ID, "third chat msg", mark_read=False)
+        r_a1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "first chat msg"}], mark_read=True)
+        r_b1 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "second chat msg"}], mark_read=True)
+        r_a2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "third chat msg"}], mark_read=False)
 
         await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=60.0)
         assert max(observed_open_counts) == 1
@@ -1795,10 +1809,10 @@ async def test_waiting_chat_aborts_immediately_on_takeover_pause_shutdown_or_pol
         await _seed_contact(store, clock, PEER_ID_2)
         await humanizer.start()
 
-        r_a = await humanizer.enqueue_send_message(PEER_ID, "a" * 30, mark_read=False)
+        r_a = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a" * 30}], mark_read=False)
         await clock.advance(0.5)
-        r_b1 = await humanizer.enqueue_send_message(PEER_ID_2, "waiting 1", mark_read=False)
-        r_b2 = await humanizer.enqueue_send_message(PEER_ID_2, "waiting 2", mark_read=False)
+        r_b1 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "waiting 1"}], mark_read=False)
+        r_b2 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "waiting 2"}], mark_read=False)
         await clock.flush()
 
         # Chat A holds focus; Chat B is queued/waiting for the focus lock.
@@ -1835,9 +1849,9 @@ async def test_waiting_chat_aborts_immediately_on_takeover_pause_shutdown_or_pol
         await _seed_contact(store2, clock2, PEER_ID_2)
         await humanizer2.start()
 
-        r_a2 = await humanizer2.enqueue_send_message(PEER_ID, "a" * 30, mark_read=False)
+        r_a2 = await humanizer2.enqueue_send_message(PEER_ID, [{"text": "a" * 30}], mark_read=False)
         await clock2.advance(0.5)
-        r_b_pause = await humanizer2.enqueue_send_message(PEER_ID_2, "cancelled while waiting", mark_read=False)
+        r_b_pause = await humanizer2.enqueue_send_message(PEER_ID_2, [{"text": "cancelled while waiting"}], mark_read=False)
         await clock2.flush()
 
         cancel_res = await humanizer2.cancel_outbound_jobs(PEER_ID_2, "manual hold")
@@ -1860,9 +1874,9 @@ async def test_waiting_chat_aborts_immediately_on_takeover_pause_shutdown_or_pol
         await _seed_contact(store3, clock3, PEER_ID_2, unread_texts=[(25, "unread in B")])
         await humanizer3.start()
 
-        r_a3 = await humanizer3.enqueue_send_message(PEER_ID, "ok", mark_read=False)
+        r_a3 = await humanizer3.enqueue_send_message(PEER_ID, [{"text": "ok"}], mark_read=False)
         await clock3.advance(0.5)
-        r_b_disabled = await humanizer3.enqueue_send_message(PEER_ID_2, "should not send", mark_read=True)
+        r_b_disabled = await humanizer3.enqueue_send_message(PEER_ID_2, [{"text": "should not send"}], mark_read=True)
         await clock3.flush()
 
         # Enable READ_ONLY_MODE while Chat B is waiting for focus behind Chat A.
@@ -1896,9 +1910,9 @@ async def test_waiting_chat_aborts_immediately_on_takeover_pause_shutdown_or_pol
         await _seed_contact(store4, clock4, PEER_ID_2)
         await humanizer4.start()
 
-        r_a4 = await humanizer4.enqueue_send_message(PEER_ID, "a" * 30, mark_read=False)
+        r_a4 = await humanizer4.enqueue_send_message(PEER_ID, [{"text": "a" * 30}], mark_read=False)
         await clock4.advance(0.5)
-        r_b4 = await humanizer4.enqueue_send_message(PEER_ID_2, "b" * 30, mark_read=False)
+        r_b4 = await humanizer4.enqueue_send_message(PEER_ID_2, [{"text": "b" * 30}], mark_read=False)
         await clock4.flush()
 
         await humanizer4.close()
@@ -1928,7 +1942,7 @@ async def test_daemon_chat_focus_state_transitions_and_abort_guards() -> None:
         assert PEER_ID not in humanizer._chats
 
         # 2. send_message: enters in_chat immediately (no noticing delay; ADR 0005 §2), then (False, exit_ts) on exit.
-        r_send = await humanizer.enqueue_send_message(PEER_ID, "hello there", mark_read=True)
+        r_send = await humanizer.enqueue_send_message(PEER_ID, [{"text": "hello there"}], mark_read=True)
         await clock.advance(0.5)  # inside reading pause -> in_chat is already True
         assert humanizer.get_daemon_chat_focus(PEER_ID) == (True, None)
 
@@ -1963,9 +1977,9 @@ async def test_daemon_chat_focus_state_transitions_and_abort_guards() -> None:
         assert humanizer.get_daemon_chat_focus(PEER_ID) == (False, read_exit_ts)
 
         # 5. Job cancelled while waiting on another chat's global focus lock must NOT stamp last_daemon_in_chat_at.
-        r_hold = await humanizer.enqueue_send_message(PEER_ID, "holding focus", mark_read=False)
+        r_hold = await humanizer.enqueue_send_message(PEER_ID, [{"text": "holding focus"}], mark_read=False)
         await clock.advance(0.5)
-        r_wait = await humanizer.enqueue_send_message(peer_id_3, "waiting for focus", mark_read=False)
+        r_wait = await humanizer.enqueue_send_message(peer_id_3, [{"text": "waiting for focus"}], mark_read=False)
         await clock.flush()
         await humanizer.cancel_outbound_jobs(peer_id_3, "cancel while queued")
         j_wait = await store.get_outbound_job(r_wait.job_id)
@@ -1980,8 +1994,8 @@ async def test_daemon_chat_focus_state_transitions_and_abort_guards() -> None:
         # 6. Back-to-back queued jobs: Job 1 keeps in_chat=True for queued Job 2, then Job 2 fails
         # check_write_policy before entering ctx.in_chat() -> _execute_job finally still stamps last_in_chat_at.
         await clock.advance(5.0)
-        r_b1 = await humanizer.enqueue_send_message(PEER_ID_2, "first", mark_read=False)
-        r_b2 = await humanizer.enqueue_send_message(PEER_ID_2, "second", mark_read=False)
+        r_b1 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "first"}], mark_read=False)
+        r_b2 = await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "second"}], mark_read=False)
         await clock.advance(0.5)  # Job 1 is already in_chat=True
         assert humanizer.get_daemon_chat_focus(PEER_ID_2) == (True, None)
         # Enable READ_ONLY_MODE while Job 1 is finishing so Job 2 fails policy after Job 1 leaves in_chat=True.
@@ -2029,7 +2043,7 @@ async def test_early_read_hold_skips_reading_pause_and_supports_reactive_ack() -
         # 3. send_message arrives with unread_chars == 0 -> skips reading pause and starts typing immediately!
         send_enqueued_t = clock.now_mono
         r_send = await humanizer.enqueue_send_message(
-            PEER_ID, "ок", mark_read=True, hold_in_chat_sec=10.0, offline_delay_sec=3.0
+            PEER_ID, [{"text": "ок"}], mark_read=True, hold_in_chat_sec=10.0, offline_delay_sec=3.0
         )
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=5.0)
         j_send = await store.get_outbound_job(r_send.job_id)
@@ -2066,7 +2080,7 @@ async def test_viewport_hold_extends_while_peer_typing_and_respects_safety_cap()
 
         # 1. Pass hold_in_chat_sec above MAX_HOLD_IN_CHAT_SEC -> clamped to 300.0s.
         await humanizer.enqueue_send_message(
-            PEER_ID, "clamped", mark_read=False, hold_in_chat_sec=999.0, offline_delay_sec=2.0
+            PEER_ID, [{"text": "clamped"}], mark_read=False, hold_in_chat_sec=999.0, offline_delay_sec=2.0
         )
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=5.0)
         assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
@@ -2080,7 +2094,7 @@ async def test_viewport_hold_extends_while_peer_typing_and_respects_safety_cap()
         # 2. Peer typing extends a shorter hold past hold_in_chat_sec, bounded by MAX_HOLD_IN_CHAT_SEC.
         client.status_calls.clear()
         await humanizer.enqueue_send_message(
-            PEER_ID, "hey", mark_read=False, hold_in_chat_sec=10.0, offline_delay_sec=2.0
+            PEER_ID, [{"text": "hey"}], mark_read=False, hold_in_chat_sec=10.0, offline_delay_sec=2.0
         )
         await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=5.0)
         assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
@@ -2123,7 +2137,7 @@ async def test_viewport_hold_preempted_by_other_chat_takeover_and_pause() -> Non
         await clock.advance(0.1)
         assert humanizer.open_chats == {PEER_ID}
 
-        await humanizer.enqueue_send_message(PEER_ID_2, "urgent", mark_read=False, hold_in_chat_sec=30.0)
+        await humanizer.enqueue_send_message(PEER_ID_2, [{"text": "urgent"}], mark_read=False, hold_in_chat_sec=30.0)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=5.0)
         assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is False
         assert humanizer.get_daemon_chat_focus(PEER_ID_2)[0] is True
@@ -2136,7 +2150,7 @@ async def test_viewport_hold_preempted_by_other_chat_takeover_and_pause() -> Non
         assert humanizer.open_chats == set()
 
         # 3. cancel_outbound_jobs on Chat A immediately closes an idle viewport hold.
-        await humanizer.enqueue_send_message(PEER_ID, "ok", mark_read=True, hold_in_chat_sec=60.0)
+        await humanizer.enqueue_send_message(PEER_ID, [{"text": "ok"}], mark_read=True, hold_in_chat_sec=60.0)
         await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=5.0)
         assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
         await humanizer.cancel_outbound_jobs(PEER_ID, "escalated")
@@ -2176,7 +2190,7 @@ async def test_leave_chat_immediate_delayed_and_noop() -> None:
 
         # 3. Delayed leave_chat(after_sec=4.0, offline_delay_sec=1.0) reschedules active hold.
         client.status_calls.clear()
-        await humanizer.enqueue_send_message(PEER_ID, "bye", mark_read=False, hold_in_chat_sec=60.0)
+        await humanizer.enqueue_send_message(PEER_ID, [{"text": "bye"}], mark_read=False, hold_in_chat_sec=60.0)
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=5.0)
         sched_resp = await humanizer.leave_chat(PEER_ID, after_sec=4.0, offline_delay_sec=1.0)
         assert sched_resp.status == "scheduled"
@@ -2267,7 +2281,7 @@ async def test_send_message_typing_credit_overlaps_bubble0_without_cancel_flicke
         send_started = clock.now_mono
         receipt = await humanizer.enqueue_send_message(
             PEER_ID,
-            ["x" * 40, "second bubble here!"],
+            [{"text": "x" * 40}, {"text": "second bubble here!"}],
             mark_read=False,
             hold_in_chat_sec=10.0,
             typing_credit_sec=5.0,
@@ -2341,7 +2355,7 @@ async def test_adr0006_humanizer_static_fuses_and_read_only_mode() -> None:
             await humanizer.check_write_policy(PEER_ID)
         assert exc_ro.value.reason == "read_only_mode"
         with pytest.raises(WritePolicyError) as exc_send_ro:
-            await humanizer.enqueue_send_message(PEER_ID, "blocked")
+            await humanizer.enqueue_send_message(PEER_ID, [{"text": "blocked"}])
         assert exc_send_ro.value.reason == "read_only_mode"
 
         # cancel_outbound_jobs works even in READ_ONLY_MODE, and rejects hidden chats.
@@ -2368,8 +2382,8 @@ async def test_adr0006_humanizer_cancel_outbound_jobs_drains_aborts_and_closes_v
         await humanizer.start()
 
         # 1. Active + queued jobs are aborted/drained, returning accurate count without mutating contact mirror.
-        j1 = await humanizer.enqueue_send_message(PEER_ID, "first message that takes a moment")
-        j2 = await humanizer.enqueue_send_message(PEER_ID, "second queued message")
+        j1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "first message that takes a moment"}])
+        j2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "second queued message"}])
         await clock.advance(0.2)
         assert PEER_ID in humanizer.open_chats
 
@@ -2496,7 +2510,7 @@ async def test_mark_as_read_early_send_message_cancels_pending_typing_delay_with
 
         # Early send_message arrives before 2.5s elapses.
         receipt = await humanizer.enqueue_send_message(
-            PEER_ID, "on it", mark_read=False, hold_in_chat_sec=1.0
+            PEER_ID, [{"text": "on it"}], mark_read=False, hold_in_chat_sec=1.0
         )
         await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=5.0)
         job = await store.get_outbound_job(receipt.job_id)
@@ -2585,7 +2599,7 @@ async def test_leave_chat_does_not_clobber_active_send_message_or_send_reaction_
         # 1. Active send_message protects its hold_in_chat_sec=20.0 from leave_chat(after_sec=0.0).
         await humanizer.enqueue_send_message(
             PEER_ID,
-            "x" * 25,
+            [{"text": "x" * 25}],
             mark_read=False,
             hold_in_chat_sec=20.0,
             offline_delay_sec=5.0,
@@ -2663,7 +2677,7 @@ async def test_leave_chat_does_not_clobber_queued_send_when_mark_as_read_active_
         )
         await clock.advance_until(ack_entered.is_set, max_time=2.0)
         await humanizer.enqueue_send_message(
-            PEER_ID, "on my way", mark_read=False, hold_in_chat_sec=12.0
+            PEER_ID, [{"text": "on my way"}], mark_read=False, hold_in_chat_sec=12.0
         )
 
         leave_resp = await humanizer.leave_chat(PEER_ID, after_sec=0.0, offline_delay_sec=1.0)
@@ -2809,14 +2823,14 @@ async def test_queued_send_message_aborts_deterministically_on_peer_message() ->
 
         # Job 1: 25 chars at 450 cpm => 3.333s typing, patience=0.0 so Job 1 will complete normally.
         r1 = await humanizer.enqueue_send_message(
-            PEER_ID, "a" * 25, mark_read=False, patience=0.0
+            PEER_ID, [{"text": "a" * 25}], mark_read=False, patience=0.0
         )
         await clock.advance(0.75)
         assert len(client.typing_events) == 1
 
         # Job 2 queued behind active Job 1.
         r2 = await humanizer.enqueue_send_message(
-            PEER_ID, ["queued bubble 1", "queued bubble 2"], mark_read=False, patience=0.0
+            PEER_ID, [{"text": "queued bubble 1"}, {"text": "queued bubble 2"}], mark_read=False, patience=0.0
         )
         assert r2.queue_position == 2
 
@@ -2863,7 +2877,7 @@ async def test_queued_send_message_aborts_deterministically_on_peer_message() ->
         assert read_resp.last_aborted_draft == draft_after
 
         # A subsequent send_message job completing after the abort supersedes last_aborted_draft cleanly.
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "fresh reply", mark_read=False)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "fresh reply"}], mark_read=False)
         await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=10.0)
         await clock.flush()
         j3 = await store.get_outbound_job(r3.job_id)
@@ -2886,7 +2900,7 @@ async def test_queued_send_message_dequeue_guard_and_in_progress_patience_regres
         # Enqueue Job 1 (mark_as_read) and Job 2 (send_message).
         r1 = await humanizer.enqueue_mark_as_read(PEER_ID, 10)
         r2 = await humanizer.enqueue_send_message(
-            PEER_ID, ["stale queued"], mark_read=False, patience=0.0
+            PEER_ID, [{"text": "stale queued"}], mark_read=False, patience=0.0
         )
         # Simulate peer_msg_seq advancing directly while Job 2 sits in state.queue.
         humanizer._chats[PEER_ID].record_peer_message()
@@ -2921,7 +2935,7 @@ async def test_queued_send_message_dequeue_guard_and_in_progress_patience_regres
         await humanizer2.start()
 
         r_active = await humanizer2.enqueue_send_message(
-            PEER_ID, "a" * 25, mark_read=False, patience=0.85
+            PEER_ID, [{"text": "a" * 25}], mark_read=False, patience=0.85
         )
         await clock2.advance(0.75)
         await _emit_peer_message(adapter2, clock2, PEER_ID, 201, "minor interjection")
@@ -2946,13 +2960,13 @@ async def test_send_message_suspended_in_acquire_focus_or_write_policy_aborts_on
         await humanizer.start()
 
         # Chat 1 acquires global viewport focus and starts typing.
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=False, patience=0.0)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a" * 25}], mark_read=False, patience=0.0)
         await clock.advance(0.5)
         assert humanizer.open_chats == {PEER_ID}
 
         # Chat 2 enqueues send_message; worker pops it and suspends in _acquire_focus (still 'queued').
         r2 = await humanizer.enqueue_send_message(
-            PEER_ID_2, ["waiting behind chat 1"], mark_read=False, patience=0.0
+            PEER_ID_2, [{"text": "waiting behind chat 1"}], mark_read=False, patience=0.0
         )
         await clock.flush()
         assert any(cid == PEER_ID_2 for cid, _ in humanizer._focus_waiters)
@@ -3007,7 +3021,7 @@ async def test_send_message_suspended_in_acquire_focus_or_write_policy_aborts_on
 
         humanizer2.check_write_policy = _check_with_mid_peer_msg  # type: ignore[method-assign]
         r_policy = await humanizer2.enqueue_send_message(
-            PEER_ID, ["stale after policy check"], mark_read=False, patience=0.0
+            PEER_ID, [{"text": "stale after policy check"}], mark_read=False, patience=0.0
         )
         await clock2.flush()
 
@@ -3031,10 +3045,10 @@ async def test_stale_queued_abort_loop_leaves_no_orphaned_queued_jobs_on_takeove
         await humanizer.start()
 
         # Job 1 holds active execution; Job 2 and Job 3 are queued behind it.
-        r1 = await humanizer.enqueue_send_message(PEER_ID, "a" * 25, mark_read=False, patience=0.0)
+        r1 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "a" * 25}], mark_read=False, patience=0.0)
         await clock.advance(0.5)
-        r2 = await humanizer.enqueue_send_message(PEER_ID, "queued 2", mark_read=False, patience=0.0)
-        r3 = await humanizer.enqueue_send_message(PEER_ID, "queued 3", mark_read=False, patience=0.0)
+        r2 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "queued 2"}], mark_read=False, patience=0.0)
+        r3 = await humanizer.enqueue_send_message(PEER_ID, [{"text": "queued 3"}], mark_read=False, patience=0.0)
 
         orig_update = store.update_outbound_job
         takeover_fired = False
@@ -3165,7 +3179,7 @@ async def test_v15_live_motor_telemetry_all_phases_and_daemon_activity_callbacks
         events.clear()
         r_send = await humanizer.enqueue_send_message(
             PEER_ID,
-            ["first bubble reply", "second bubble reply"],
+            [{"text": "first bubble reply"}, {"text": "second bubble reply"}],
             mark_read=True,
             patience=1.0,
             hold_in_chat_sec=0.0,
@@ -3234,6 +3248,93 @@ async def test_v15_live_motor_telemetry_all_phases_and_daemon_activity_callbacks
         assert events[-1].active_outbound_job is None
         assert events[-1].motor_phase == "idle"
         assert r_mark.job_id != r_send.job_id
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_v16_per_bubble_reply_targets_and_draft_preemption() -> None:
+    clock, client, store, adapter, humanizer = await _build_stack(
+        human_takeover_cooldown_sec=5,
+        default_typing_patience=0.0,
+    )
+    try:
+        await _seed_contact(store, clock, PEER_ID)
+        await humanizer.start()
+
+        # 1. Per-bubble reply_to_msg_id delivery (bubble 0 -> 10, bubble 1 -> None, bubble 2 -> 12).
+        r1 = await humanizer.enqueue_send_message(
+            PEER_ID,
+            [
+                {"text": "first answer", "reply_to_msg_id": 10},
+                {"text": "middle thought"},
+                {"text": "second answer", "reply_to_msg_id": 12},
+            ],
+            mark_read=False,
+            hold_in_chat_sec=30.0,
+        )
+        await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=30.0)
+        assert [m["reply_to"] for m in client.sent_messages] == [10, None, 12]
+        assert [m["text"] for m in client.sent_messages] == [
+            "first answer",
+            "middle thought",
+            "second answer",
+        ]
+        job1 = await store.get_outbound_job(r1.job_id)
+        assert job1 is not None and job1.status == "sent"
+        assert job1.bubbles == [
+            OutboundBubble(text="first answer", reply_to_msg_id=10),
+            OutboundBubble(text="middle thought", reply_to_msg_id=None),
+            OutboundBubble(text="second answer", reply_to_msg_id=12),
+        ]
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "viewport_hold"
+
+        # 2. Empty draft does NOT close viewport hold or activate takeover fuse.
+        await adapter._on_draft_message(
+            types.UpdateDraftMessage(
+                peer=types.PeerUser(PEER_ID),
+                draft=types.DraftMessageEmpty(),
+            )
+        )
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "viewport_hold"
+        assert adapter.human_active_in_chat_recently(PEER_ID) is False
+
+        # 3. Non-empty UpdateDraftMessage immediately closes active viewport hold and activates 5s fuse.
+        await adapter._on_draft_message(
+            types.UpdateDraftMessage(
+                peer=types.PeerUser(PEER_ID),
+                draft=types.DraftMessage(message="owner starts typing", date=None),
+            )
+        )
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).daemon_in_chat is False
+        assert adapter.human_active_in_chat_recently(PEER_ID) is True
+        with pytest.raises(WritePolicyError) as exc_info:
+            await humanizer.enqueue_send_message(PEER_ID, [{"text": "blocked"}])
+        assert exc_info.value.reason == "human_takeover_active"
+
+        # 4. After 5s fuse expires, enqueue a long message, then preempt mid-typing with non-empty draft!
+        await clock.advance(5.0)
+        assert adapter.human_active_in_chat_recently(PEER_ID) is False
+        r2 = await humanizer.enqueue_send_message(
+            PEER_ID,
+            [{"text": "x" * 60}],
+            mark_read=False,
+        )
+        await clock.advance(0.5)
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "typing"
+
+        await adapter._on_draft_message(
+            types.UpdateDraftMessage(
+                peer=types.PeerUser(PEER_ID),
+                draft=types.DraftMessage(message="nvm I will reply", date=None),
+            )
+        )
+        await clock.advance(0.1)
+        job2 = await store.get_outbound_job(r2.job_id)
+        assert job2 is not None
+        assert job2.status == "aborted_human_takeover"
+        assert len(client.sent_messages) == 3  # mid-typing message was NOT sent
     finally:
         await humanizer.close()
         await adapter.close()

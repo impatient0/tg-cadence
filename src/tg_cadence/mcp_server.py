@@ -10,7 +10,7 @@ import logging
 import time
 import urllib.parse
 from collections.abc import AsyncIterator
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.lowlevel.server import StreamableHTTPASGIApp
 from mcp.server.mcpserver import MCPServer
@@ -24,7 +24,7 @@ from mcp.types import (
     TextContent,
     ToolAnnotations,
 )
-from pydantic import StrictInt
+from pydantic import Field, StrictInt
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.middleware import Middleware
@@ -54,6 +54,7 @@ from tg_cadence.models import (
     MediaDownloadErrorReason,
     MintedDialogTokenResponse,
     NonNegativeFiniteFloat,
+    OutboundBubble,
     OutboundJobQueuedResponse,
     OutboundJobRecord,
     PacingHistoryResponse,
@@ -169,6 +170,14 @@ def _enrich_read_chat_response(
     updates: dict[str, Any] = {}
     if adapter is not None:
         online_status, last_seen = adapter.get_peer_presence(response.chat_id)
+        adapter_takeover_until = adapter.human_takeover_until(response.chat_id)
+        takeover_until = response.human_takeover_until
+        if adapter_takeover_until is not None:
+            takeover_until = (
+                adapter_takeover_until
+                if takeover_until is None
+                else max(takeover_until, adapter_takeover_until)
+            )
         updates.update(
             {
                 "online_status": online_status,
@@ -178,6 +187,7 @@ def _enrich_read_chat_response(
                     response.human_active_in_chat_recently
                     or adapter.human_active_in_chat_recently(response.chat_id)
                 ),
+                "human_takeover_until": takeover_until,
             }
         )
     if humanizer is not None:
@@ -656,10 +666,9 @@ class _McpServiceContext:
         self,
         target_chat_id: int,
         *,
-        text: str | list[str],
+        bubbles: list[OutboundBubble],
         mark_read: bool = True,
         patience: float | None = None,
-        reply_to_msg_id: int | None = None,
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
         typing_credit_sec: float | None = None,
@@ -673,10 +682,9 @@ class _McpServiceContext:
                 raise ToolError("Humanizer is not configured for outbound writes")
             return await self.humanizer.enqueue_send_message(
                 target_chat_id,
-                text,
+                bubbles,
                 mark_read=mark_read,
                 patience=patience,
-                reply_to_msg_id=reply_to_msg_id,
                 hold_in_chat_sec=hold_in_chat_sec,
                 offline_delay_sec=offline_delay_sec,
                 typing_credit_sec=typing_credit_sec,
@@ -1367,10 +1375,9 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
     async def send_message(
         chat_id: StrictInt,
-        text: str | list[str],
+        bubbles: Annotated[list[OutboundBubble], Field(min_length=1)],
         mark_read: bool = True,
         patience: PatienceFloat | None = None,
-        reply_to_msg_id: StrictInt | None = None,
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
         typing_credit_sec: NonNegativeFiniteFloat | None = None,
@@ -1379,10 +1386,9 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
         target_chat_id = service.authorize_multi_chat(chat_id)
         return await service.send_message(
             target_chat_id,
-            text=text,
+            bubbles=bubbles,
             mark_read=mark_read,
             patience=patience,
-            reply_to_msg_id=reply_to_msg_id,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
             typing_credit_sec=typing_credit_sec,
@@ -1564,10 +1570,9 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
     async def send_message(
-        text: str | list[str],
+        bubbles: Annotated[list[OutboundBubble], Field(min_length=1)],
         mark_read: bool = True,
         patience: PatienceFloat | None = None,
-        reply_to_msg_id: StrictInt | None = None,
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
         typing_credit_sec: NonNegativeFiniteFloat | None = None,
@@ -1576,10 +1581,9 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
         bound_chat_id = service.bind_dialog_chat()
         return await service.send_message(
             bound_chat_id,
-            text=text,
+            bubbles=bubbles,
             mark_read=mark_read,
             patience=patience,
-            reply_to_msg_id=reply_to_msg_id,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
             typing_credit_sec=typing_credit_sec,

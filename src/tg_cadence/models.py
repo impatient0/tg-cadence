@@ -254,18 +254,33 @@ class MessageRecord(BaseModel):
         return self.text or ""
 
 
+class OutboundBubble(BaseModel):
+    """Single structured outbound message bubble with optional per-bubble quote-reply target (Cadence Protocol v1.6)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    reply_to_msg_id: StrictInt | None = Field(default=None, gt=0)
+
+    @field_validator("text")
+    @classmethod
+    def _validate_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Bubble text must be a non-empty string")
+        return value
+
+
 class OutboundJobRecord(BaseModel):
-    """Persisted humanized outbound job row governed by ADR 0002 §4 and ADR 0004 §2."""
+    """Persisted humanized outbound job row governed by ADR 0002 §4, ADR 0004 §2, and Cadence Protocol v1.6."""
 
     job_id: str
     chat_id: int
     job_type: OutboundJobType
-    bubbles: list[str] | None = None
+    bubbles: list[OutboundBubble] | None = None
     payload: dict[str, Any] | None = None
     up_to_msg_id: int | None = None
     mark_read: bool = True
     patience: PatienceFloat | None = None
-    reply_to_msg_id: int | None = None
     status: OutboundJobStatus
     sent_msg_ids: list[int] = Field(default_factory=list)
     error: str | None = None
@@ -341,7 +356,7 @@ NonNegativeFiniteFloat = Annotated[
 
 
 class ReadChatResponse(BaseModel):
-    """Response payload for read_chat across /mcp, /mcp/ro, and /mcp/dialog (ADR 0003 §2, ADR 0006 §4, Cadence Protocol v1.5)."""
+    """Response payload for read_chat across /mcp, /mcp/ro, and /mcp/dialog (ADR 0003 §2, ADR 0006 §4, Cadence Protocol v1.6)."""
 
     chat_id: int
     display_name: str
@@ -351,6 +366,7 @@ class ReadChatResponse(BaseModel):
     is_typing: bool = False
     unread_count: int = 0
     human_active_in_chat_recently: bool = False
+    human_takeover_until: int | None = None
     last_human_message_at: int | None = None
     daemon_in_chat: bool = False
     last_daemon_in_chat_at: int | None = None
@@ -506,12 +522,13 @@ class PeerTypingWebhookPayload(BaseModel):
 
 
 class HumanTakeoverWebhookPayload(BaseModel):
-    """Signed human_takeover webhook payload emitted on manual owner activity (ADR 0005 §1)."""
+    """Signed human_takeover webhook payload emitted on manual owner activity (ADR 0005 §1, Cadence Protocol v1.6 §3.3)."""
 
     event: Literal["human_takeover"] = "human_takeover"
     chat_id: int
     trigger_reason: str
     last_human_activity_at: int
+    human_takeover_until: int | None = None
 
 
 class DaemonActivityWebhookPayload(BaseModel):
