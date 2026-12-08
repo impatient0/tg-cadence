@@ -9,9 +9,9 @@ description: Canonical Cadence Protocol v1 wire specification between Envoy and 
 > messenger transport servers (with `tg-cadence` as the `v1` reference implementation) implement it.
 > Copies vendored into connector repositories should mirror Envoy's copy verbatim and track the source commit via the header comment below.
 
-<!-- cadence-protocol-version: 1.6 -->
+<!-- cadence-protocol-version: 1.7 -->
 <!-- canonical-source: envoy -->
-<!-- synced-from: envoy@69fa678 -->
+<!-- synced-from: envoy@95813df -->
 
 ## 1. Overview & Roles
 
@@ -239,7 +239,7 @@ Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact
 | :--- | :--- | :--- | :--- |
 | `get_inbox_status` | `limit` (int, default `20`), `cursor` (str, opt), `unread_only` (bool, default `false`), `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `include_preview` (bool, default `true`), `preview_chars` (int, default `120`), `volume_window_days` (int `1..90`, opt, `v1.5`) | `InboxStatusResponse` | Cursor-paginated summary of visible private dialogs plus global owner presence; when `volume_window_days` is provided, populates `volume_chars` and `volume_min_msg_id` per dialog over `[now - window, now]`. |
 | `read_chat` | `chat_id` (int, req), `limit` (int, default `30`), `before_msg_id` (int, opt), `around_msg_id` (int, opt), `after_msg_id` (int, opt) | `ReadChatResponse` | Reads ordered messages without sending read receipts. |
-| `get_style_profile` | `chat_id` (int, req), `max_samples` (int, opt) | `StyleProfile \| null` | Returns per-dialog authentic owner style profile with shape- and session-stratified `sample_turns` (bounded by `max_samples` when provided, else connector default) or `null` on cold start; omitted from `/mcp/dialog` and `read_chat`. |
+| `get_style_profile` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_candidates` (int `1..100`, opt, default `40`, `v1.7`), `max_prompt_gap_sec` (int `60..86400`, opt, default `1800`, `v1.7`) | `StyleProfile \| null` | (`v1.7`) Returns per-dialog authentic owner `metrics`, `latest_owner_msg_id`, `top_emojis`, `top_reactions`, and gap-bounded multi-turn `candidates` snippets (retiring legacy `descriptors` and `sample_turns`) or `null` on cold start; omitted from `/mcp/dialog` and `read_chat`. |
 | `get_pacing_history` | `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `until` (int epoch sec, opt), `max_chats` (int, default `25`, max `100`), `max_messages_per_chat` (int, default `500`, max `2000`), `max_total_messages` (int, default `10000`, max `25000`) | `PacingHistoryResponse` | (`v1.4`) Returns bounded, privacy-safe chronological timing history (`msg_id`, `is_outgoing`, `origin`, `timestamp`, `char_len`, `ends_with_question`, zero plaintext bodies) for Envoy's pacing curve workbench; omitted from `/mcp/dialog` and `/mcp`. |
 
 #### `get_pacing_history` Invariants (`v1.4`)
@@ -260,6 +260,19 @@ Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact
   when `len(selected_chats) * max_messages_per_chat > max_total_messages`, caps each chat fairly (`effective_per_chat = min(max_messages_per_chat, max(1, max_total_messages // len(selected_chats)))`) rather than starving later chats, and marks affected chats plus the top-level response `truncated: true`.
 - **Structural fields without plaintext:**
   `char_len` is `len(text)` (`0` when `text` is `NULL`/empty), and `ends_with_question` is `true` iff `text` is non-empty and ends with `"?"` or `"？"` after stripping trailing whitespace.
+
+#### `get_style_profile` Invariants (`v1.7`)
+
+- **Strictly mechanical extraction & zero MTProto I/O:**
+  reads strictly from the local SQLite mirror (`messages` and `outbound_jobs`) without triggering Telegram network calls or read receipts, and emits zero English prompt prose (retiring `descriptors` and `sample_turns` in `v1.7`; Envoy owns prompt wording and LLM curation).
+- **Visibility fuses & validation bounds:**
+  enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`, and rejects out-of-range `lookback_days` (`1..365`), `max_candidates` (`1..100`), or `max_prompt_gap_sec` (`60..86400`) with an MCP tool error.
+- **Authentic owner hygiene:**
+  excludes `deleted_at IS NOT NULL`, `origin = "daemon"`, and legacy outgoing `origin = "unknown"` rows listed in `outbound_jobs.sent_msg_ids_json` from both owner `metrics` and candidate snippets;
+  returns `null` when fewer than the connector's minimum authentic owner turns exist in the lookback window.
+- **Gap-bounded multi-turn candidate snippets:**
+  groups consecutive authentic owner bubbles (`< 60s` intra-turn gap) into turns and attaches the full preceding peer burst ONLY when the gap from the last preceding peer message to the owner's first bubble is `<= max_prompt_gap_sec` (default `1800s`), preventing cross-topic pairings across multi-hour silences;
+  each snippet preserves `msg_id`, `role` (`"peer"` | `"owner"`), `timestamp`, `text`, `reply_to_msg_id`, `media_type`, `sticker_emoji`, and `reactions`, tags `kind` (`"reply"` | `"owner_initiated"` | `"quote_reply"` | `"reaction_or_short"`), and stratifies up to `max_candidates` across recency, multi-bubble replies, owner-initiated openers, and authentic quote-reply turns (`reply_to_msg_id != null`).
 
 ### 4.3 Isolated Single-Dialog Surface (`/mcp/dialog`)
 
@@ -468,6 +481,64 @@ Messages are returned in chronological order;
       "is_outgoing": true,
       "text": "let's grab ramen tonight",
       "snippet": "let's grab [ramen] tonight"
+    }
+  ]
+}
+```
+
+### `StyleProfile` (`get_style_profile`, `v1.7`)
+
+```json
+{
+  "sample_size_turns": 116,
+  "latest_owner_msg_id": 862655,
+  "top_emojis": [],
+  "top_reactions": ["👍", "🔥"],
+  "metrics": {
+    "mean_bubbles": 2.33,
+    "median_bubble_chars": 24,
+    "lowercase_frac": 0.12,
+    "trailing_period_frac": 0.04,
+    "emoji_rate": 0.03,
+    "sticker_share": 0.06,
+    "reaction_rate": 0.08
+  },
+  "candidates": [
+    {
+      "snippet_id": "s1",
+      "kind": "quote_reply",
+      "messages": [
+        {
+          "msg_id": 862648,
+          "role": "owner",
+          "timestamp": 1796677073,
+          "text": "Активно поддерживай диалог 15 минут",
+          "reply_to_msg_id": null,
+          "media_type": null,
+          "sticker_emoji": null,
+          "reactions": []
+        },
+        {
+          "msg_id": 862654,
+          "role": "peer",
+          "timestamp": 1796677100,
+          "text": "лучше моим матчам такую задачу дай",
+          "reply_to_msg_id": 862648,
+          "media_type": null,
+          "sticker_emoji": null,
+          "reactions": []
+        },
+        {
+          "msg_id": 862655,
+          "role": "owner",
+          "timestamp": 1796677110,
+          "text": "Impossiburu",
+          "reply_to_msg_id": 862654,
+          "media_type": null,
+          "sticker_emoji": null,
+          "reactions": []
+        }
+      ]
     }
   ]
 }
