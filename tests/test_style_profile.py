@@ -376,13 +376,13 @@ async def test_style_profile_gap_bounded_peer_bursts_quote_replies_and_stratific
                 _msg(CHAT_ID, 14, is_outgoing=True, origin="human", text="human follow-up", ts=NOW - 400),
             ]
         )
-        profile = await store.get_style_profile(CHAT_ID, now=NOW)
-        assert profile is not None
-        assert profile.sample_size_turns == 5
-        assert len(profile.candidates) == 5
+        profile_single = await store.get_style_profile(CHAT_ID, now=NOW, max_exchange_turns=1)
+        assert profile_single is not None
+        assert profile_single.sample_size_turns == 5
+        assert len(profile_single.candidates) == 5
 
-        s1, s2, s3, s4, s5 = profile.candidates
-        assert [c.snippet_id for c in profile.candidates] == ["s1", "s2", "s3", "s4", "s5"]
+        s1, s2, s3, s4, s5 = profile_single.candidates
+        assert [c.snippet_id for c in profile_single.candidates] == ["s1", "s2", "s3", "s4", "s5"]
 
         # s1: leading multi-message peer burst attached + multi-bubble owner reply
         assert s1.kind == "reply"
@@ -420,6 +420,17 @@ async def test_style_profile_gap_bounded_peer_bursts_quote_replies_and_stratific
             ("owner", "human follow-up"),
         ]
 
+        # Default v1.8 max_exchange_turns=6 widens contiguous turns 1..3 without overlapping owner turns
+        widened_profile = await store.get_style_profile(CHAT_ID, now=NOW)
+        assert widened_profile is not None
+        assert widened_profile.sample_size_turns == 5
+        assert len(widened_profile.candidates) == 3
+        w1, w2, w3 = widened_profile.candidates
+        assert w1.kind == "quote_reply"
+        assert [m.msg_id for m in w1.messages] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert [m.msg_id for m in w2.messages] == [11]
+        assert [m.msg_id for m in w3.messages] == [14]
+
     # Recency-weighted stratified sampling (max_candidates=8) + trivial single-bubble dedup
     db_path2 = tmp_path / "stratified.db"
     async with SqliteStore(db_path2, owner_user_id=OWNER_ID) as store:
@@ -436,7 +447,7 @@ async def test_style_profile_gap_bounded_peer_bursts_quote_replies_and_stratific
             batch.append(_msg(CHAT_ID, idx * 2, is_outgoing=True, origin="human", text=text, ts=ts))
         await store.upsert_messages(batch)
 
-        profile = await store.get_style_profile(CHAT_ID, now=NOW, max_candidates=8)
+        profile = await store.get_style_profile(CHAT_ID, now=NOW, max_candidates=8, max_exchange_turns=1)
         assert profile is not None
         assert profile.sample_size_turns == 18
         assert len(profile.candidates) == 8
@@ -445,6 +456,12 @@ async def test_style_profile_gap_bounded_peer_bursts_quote_replies_and_stratific
         recent_texts = set(turns_data[-6:])
         recent_sampled_count = sum(1 for text in sampled_bubbles if text in recent_texts)
         assert recent_sampled_count >= 4
+
+        widened_strat = await store.get_style_profile(CHAT_ID, now=NOW, max_candidates=8)
+        assert widened_strat is not None
+        assert widened_strat.sample_size_turns == 18
+        assert len(widened_strat.candidates) == 6
+        assert all(len(c.messages) == 6 for c in widened_strat.candidates)
 
 
 async def test_style_profile_metrics_emojis_stickers_and_reaction_hygiene(
@@ -683,9 +700,17 @@ async def test_mcp_get_style_profile_surfaces_auth_and_read_chat_omission(tmp_pa
                     result = res.structured_content["result"]
                     assert result["sample_size_turns"] == 3
                     assert result["latest_owner_msg_id"] == 6
-                    assert len(result["candidates"]) == 3
+                    assert len(result["candidates"]) == 1
+                    assert len(result["candidates"][0]["messages"]) == 6
                     assert "descriptors" not in result
                     assert "sample_turns" not in result
+
+                    res_single = await sess.call_tool(
+                        "get_style_profile",
+                        {"chat_id": CHAT_ID, "max_exchange_turns": 1},
+                    )
+                    assert not res_single.is_error
+                    assert len(res_single.structured_content["result"]["candidates"]) == 3
 
                     # Cold-start unknown non-denylisted chat returns null cleanly
                     res_unknown = await sess.call_tool("get_style_profile", {"chat_id": 555_555})

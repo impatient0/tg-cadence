@@ -62,6 +62,7 @@ from tg_cadence.models import (
     ReadChatResponse,
     SearchChatHistoryResponse,
     SendHumanMessageResponse,
+    StickerEmojiContextResponse,
     StyleProfile,
     TokenClaims,
     TokenMode,
@@ -535,8 +536,9 @@ class _McpServiceContext:
         lookback_days: int | None = None,
         max_candidates: int | None = None,
         max_prompt_gap_sec: int | None = None,
+        max_exchange_turns: int | None = None,
     ) -> StyleProfile | None:
-        # Cadence Protocol v1.7 §4.2: fall back to STYLE_LOOKBACK_DAYS (default 180) when lookback_days is omitted.
+        # Cadence Protocol v1.7 / v1.8 §4.2: fall back to STYLE_LOOKBACK_DAYS (default 180) when lookback_days is omitted.
         effective_lookback_days = (
             lookback_days if lookback_days is not None else self.settings.style_lookback_days
         )
@@ -544,12 +546,44 @@ class _McpServiceContext:
         effective_max_prompt_gap_sec = (
             max_prompt_gap_sec if max_prompt_gap_sec is not None else 1800
         )
+        effective_max_exchange_turns = (
+            max_exchange_turns if max_exchange_turns is not None else 6
+        )
         try:
             return await self.store.get_style_profile(
                 target_chat_id,
                 lookback_days=effective_lookback_days,
                 max_candidates=effective_max_candidates,
                 max_prompt_gap_sec=effective_max_prompt_gap_sec,
+                max_exchange_turns=effective_max_exchange_turns,
+            )
+        except DenylistedChatError as exc:
+            raise ToolError(f"[denylisted_chat] {exc}") from exc
+        except ChatNotAllowedError as exc:
+            raise ToolError(f"[chat_not_allowed] {exc}") from exc
+        except (ValueError, TokenAuthError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def get_sticker_emoji_context(
+        self,
+        target_chat_id: int,
+        *,
+        lookback_days: int | None = 180,
+        max_stickers: int = 15,
+        max_emojis: int = 10,
+        samples_per_item: int = 3,
+        context_messages_before: int = 4,
+    ) -> StickerEmojiContextResponse:
+        # Cadence Protocol v1.8 §4.2: strictly local SQLite read, zero MTProto calls or read receipts.
+        effective_lookback_days = lookback_days if lookback_days is not None else 180
+        try:
+            return await self.store.get_sticker_emoji_context(
+                target_chat_id,
+                lookback_days=effective_lookback_days,
+                max_stickers=max_stickers,
+                max_emojis=max_emojis,
+                samples_per_item=samples_per_item,
+                context_messages_before=context_messages_before,
             )
         except DenylistedChatError as exc:
             raise ToolError(f"[denylisted_chat] {exc}") from exc
@@ -1337,15 +1371,17 @@ def _register_multi_chat_read_tools(server: MCPServer, service: _McpServiceConte
         lookback_days: StrictInt | None = None,
         max_candidates: StrictInt | None = 40,
         max_prompt_gap_sec: StrictInt | None = 1800,
+        max_exchange_turns: StrictInt | None = 6,
     ) -> StyleProfile | None:
         """Return per-dialog mechanical StyleProfile for chat_id, or null on cold start."""
-        # Cadence Protocol v1.7 §4.2 & ADR 0003 §2: Registered only on /mcp and /mcp/ro; omitted from /mcp/dialog and read_chat.
+        # Cadence Protocol v1.7 / v1.8 §4.2 & ADR 0003 §2: Registered only on /mcp and /mcp/ro; omitted from /mcp/dialog and read_chat.
         target_chat_id = service.authorize_multi_chat(chat_id)
         return await service.get_style_profile(
             target_chat_id,
             lookback_days=lookback_days,
             max_candidates=max_candidates,
             max_prompt_gap_sec=max_prompt_gap_sec,
+            max_exchange_turns=max_exchange_turns,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -1364,7 +1400,7 @@ def _register_multi_chat_read_tools(server: MCPServer, service: _McpServiceConte
 
 
 def _register_ro_only_tools(server: MCPServer, service: _McpServiceContext) -> None:
-    # Cadence Protocol v1.4 §4.2: get_pacing_history is strictly registered on /mcp/ro only.
+    # Cadence Protocol v1.4 / v1.8 §4.2: get_pacing_history and get_sticker_emoji_context are strictly registered on /mcp/ro only.
     @server.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def get_pacing_history(
         chat_ids: list[StrictInt] | None = None,
@@ -1382,6 +1418,26 @@ def _register_ro_only_tools(server: MCPServer, service: _McpServiceContext) -> N
             max_chats=max_chats,
             max_messages_per_chat=max_messages_per_chat,
             max_total_messages=max_total_messages,
+        )
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True))
+    async def get_sticker_emoji_context(
+        chat_id: StrictInt,
+        lookback_days: StrictInt | None = 180,
+        max_stickers: StrictInt = 15,
+        max_emojis: StrictInt = 10,
+        samples_per_item: StrictInt = 3,
+        context_messages_before: StrictInt = 4,
+    ) -> StickerEmojiContextResponse:
+        """Return entity-grouped authentic owner sticker and recurring inline-emoji usage with surrounding context."""
+        target_chat_id = service.authorize_multi_chat(chat_id)
+        return await service.get_sticker_emoji_context(
+            target_chat_id,
+            lookback_days=lookback_days,
+            max_stickers=max_stickers,
+            max_emojis=max_emojis,
+            samples_per_item=samples_per_item,
+            context_messages_before=context_messages_before,
         )
 
 

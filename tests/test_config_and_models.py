@@ -16,6 +16,7 @@ from tg_cadence.models import (
     CancelOutboundJobsResponse,
     ContactRecord,
     DaemonActivityWebhookPayload,
+    EmojiContextItem,
     HumanTakeoverWebhookPayload,
     InboxDialogSummary,
     MediaMetadata,
@@ -28,6 +29,10 @@ from tg_cadence.models import (
     PeerTypingWebhookPayload,
     ReadChatResponse,
     SendHumanMessageResponse,
+    StickerContextItem,
+    StickerEmojiContextResponse,
+    StickerEmojiContextSample,
+    StickerRecord,
     StyleCandidateMessage,
     StyleCandidateSnippet,
     StyleMetrics,
@@ -414,6 +419,9 @@ def test_webhook_payload_models_serialize_required_nullable_fields() -> None:
             "file_name": None,
             "mime_type": None,
             "sticker_emoji": None,
+            "sticker_id": None,
+            "sticker_set_name": None,
+            "sticker_animated": None,
             "size_bytes": None,
         },
         "timestamp": "2026-11-23T00:10:03Z",
@@ -638,6 +646,9 @@ def test_style_lookback_days_and_style_profile_models(
                         "reply_to_msg_id": None,
                         "media_type": None,
                         "sticker_emoji": None,
+                        "sticker_id": None,
+                        "sticker_set_name": None,
+                        "sticker_animated": None,
                         "reactions": [],
                     },
                     {
@@ -648,6 +659,9 @@ def test_style_lookback_days_and_style_profile_models(
                         "reply_to_msg_id": 404,
                         "media_type": None,
                         "sticker_emoji": None,
+                        "sticker_id": None,
+                        "sticker_set_name": None,
+                        "sticker_animated": None,
                         "reactions": [],
                     },
                 ],
@@ -993,4 +1007,122 @@ def test_v15_send_human_message_response_model() -> None:
     with pytest.raises(ValidationError):
         SendHumanMessageResponse(
             chat_id=1001, msg_id=1, timestamp=1, origin="daemon", cancelled_jobs=0  # type: ignore[arg-type]
+        )
+
+
+def test_v18_sticker_mirror_and_context_models() -> None:
+    meta = MediaMetadata(
+        mime_type="application/x-tgsticker",
+        sticker_emoji="💀",
+        sticker_id="tg_doc_9001",
+        sticker_set_name="cat_memes_pack",
+        sticker_animated=True,
+        size_bytes=4096,
+    )
+    assert meta.model_dump(mode="json") == {
+        "duration_sec": None,
+        "file_name": None,
+        "mime_type": "application/x-tgsticker",
+        "sticker_emoji": "💀",
+        "sticker_id": "tg_doc_9001",
+        "sticker_set_name": "cat_memes_pack",
+        "sticker_animated": True,
+        "size_bytes": 4096,
+    }
+
+    sticker_row = StickerRecord(
+        sticker_id="tg_doc_9001",
+        document_id=9001,
+        access_hash=-123456789012345,
+        file_reference=b"\x01\x02\x03",
+        sticker_set_id=777,
+        sticker_set_name="cat_memes_pack",
+        sticker_emoji="💀",
+        mime_type="application/x-tgsticker",
+        animated=True,
+        source_chat_id=1001,
+        source_msg_id=42,
+        updated_at=1_796_678_012,
+    )
+    assert sticker_row.access_hash == -123456789012345
+    assert sticker_row.file_reference == b"\x01\x02\x03"
+
+    resp = StickerEmojiContextResponse(
+        chat_id=1001,
+        sample_size_sticker_msgs=18,
+        latest_owner_msg_id=862710,
+        stickers=[
+            StickerContextItem(
+                sticker_id="tg_doc_9001",
+                sticker_set_name="cat_memes_pack",
+                sticker_emoji="💀",
+                animated=True,
+                owner_send_count=5,
+                sample_msg_id=862701,
+                samples=[
+                    StickerEmojiContextSample(
+                        messages=[
+                            StyleCandidateMessage(
+                                msg_id=862700,
+                                role="peer",
+                                timestamp=1796678000,
+                                text="I deployed straight to prod on Friday",
+                            ),
+                            StyleCandidateMessage(
+                                msg_id=862701,
+                                role="owner",
+                                timestamp=1796678012,
+                                media_type="sticker",
+                                sticker_emoji="💀",
+                                sticker_id="tg_doc_9001",
+                                sticker_set_name="cat_memes_pack",
+                                sticker_animated=True,
+                            ),
+                        ]
+                    )
+                ],
+            )
+        ],
+        emojis=[
+            EmojiContextItem(
+                emoji="✨",
+                owner_send_count=9,
+                samples=[
+                    StickerEmojiContextSample(
+                        messages=[
+                            StyleCandidateMessage(
+                                msg_id=862710,
+                                role="owner",
+                                timestamp=1796679015,
+                                text="love that for us ✨",
+                            )
+                        ]
+                    )
+                ],
+            )
+        ],
+    )
+    dumped = resp.model_dump(mode="json")
+    assert dumped["chat_id"] == 1001
+    assert dumped["stickers"][0]["sticker_id"] == "tg_doc_9001"
+    assert dumped["stickers"][0]["samples"][0]["messages"][1]["sticker_animated"] is True
+    assert dumped["emojis"][0]["emoji"] == "✨"
+
+    for bad_chat in (0, -1, True):
+        with pytest.raises(ValidationError):
+            StickerEmojiContextResponse(
+                chat_id=bad_chat,  # type: ignore[arg-type]
+                sample_size_sticker_msgs=0,
+            )
+    with pytest.raises(ValidationError):
+        StickerContextItem(
+            sticker_id="tg_doc_1",
+            owner_send_count=0,
+            sample_msg_id=1,
+        )
+    with pytest.raises(ValidationError):
+        StickerContextItem(
+            sticker_id="tg_doc_1",
+            owner_send_count=1,
+            sample_msg_id=0,
         )

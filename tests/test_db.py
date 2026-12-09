@@ -19,6 +19,7 @@ from tg_cadence.models import (
     MessageRecord,
     OutboundBubble,
     OutboundJobRecord,
+    StickerRecord,
 )
 
 
@@ -1530,7 +1531,9 @@ async def test_style_profile_v17_stratification_gap_bounds_and_validation() -> N
             with pytest.raises(ValueError, match="max_prompt_gap_sec"):
                 await store.get_style_profile(chat_id, now=now, max_prompt_gap_sec=bad_gap)  # type: ignore[arg-type]
 
-        profile = await store.get_style_profile(chat_id, now=now, max_candidates=8)
+        profile = await store.get_style_profile(
+            chat_id, now=now, max_candidates=8, max_exchange_turns=1
+        )
         assert profile is not None
         assert profile.sample_size_turns == 14
         assert profile.latest_owner_msg_id == 26
@@ -1556,9 +1559,13 @@ async def test_style_profile_v17_stratification_gap_bounds_and_validation() -> N
         assert quote_snippet.messages[-1].reply_to_msg_id == 7
 
         # Explicit max_candidates overrides (1, 4, and 12)
-        p1 = await store.get_style_profile(chat_id, now=now, max_candidates=1)
+        p1 = await store.get_style_profile(
+            chat_id, now=now, max_candidates=1, max_exchange_turns=1
+        )
         assert p1 is not None and len(p1.candidates) == 1
-        p4 = await store.get_style_profile(chat_id, now=now, max_candidates=4)
+        p4 = await store.get_style_profile(
+            chat_id, now=now, max_candidates=4, max_exchange_turns=1
+        )
         assert p4 is not None and len(p4.candidates) == 4
         assert {c.kind for c in p4.candidates} == {
             "quote_reply",
@@ -1566,7 +1573,9 @@ async def test_style_profile_v17_stratification_gap_bounds_and_validation() -> N
             "reply",
             "reaction_or_short",
         }
-        p12 = await store.get_style_profile(chat_id, now=now, max_candidates=12)
+        p12 = await store.get_style_profile(
+            chat_id, now=now, max_candidates=12, max_exchange_turns=1
+        )
         assert p12 is not None and len(p12.candidates) == 12
 
     # Separate DB verifying exact max_prompt_gap_sec boundary (<= attaches, > detaches)
@@ -2631,3 +2640,477 @@ async def test_v16_default_5s_takeover_until_and_structured_or_legacy_bubbles() 
             OutboundBubble(text="legacy 1", reply_to_msg_id=77),
             OutboundBubble(text="legacy 2", reply_to_msg_id=None),
         ]
+
+
+async def test_v18_stickers_table_migration_upsert_fetch_and_set_cache(tmp_path: Path) -> None:
+    db_path = tmp_path / "pre_v18.db"
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        """
+        CREATE TABLE contacts (
+            chat_id INTEGER PRIMARY KEY,
+            username TEXT,
+            display_name TEXT NOT NULL,
+            read_inbox_max_id INTEGER NOT NULL DEFAULT 0,
+            last_human_activity_at INTEGER,
+            last_human_message_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE messages (
+            rowid_pk INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            msg_id INTEGER NOT NULL,
+            sender_id INTEGER,
+            is_outgoing INTEGER NOT NULL,
+            origin TEXT NOT NULL DEFAULT 'unknown',
+            text TEXT,
+            media_type TEXT,
+            media_meta_json TEXT,
+            reply_to_msg_id INTEGER,
+            timestamp INTEGER NOT NULL,
+            edited_at INTEGER,
+            deleted_at INTEGER,
+            reactions_json TEXT,
+            ingested_at INTEGER NOT NULL,
+            UNIQUE (chat_id, msg_id)
+        );
+        CREATE TABLE outbound_jobs (
+            job_id TEXT PRIMARY KEY,
+            chat_id INTEGER NOT NULL,
+            job_type TEXT NOT NULL,
+            bubbles_json TEXT,
+            payload_json TEXT,
+            up_to_msg_id INTEGER,
+            mark_read INTEGER NOT NULL DEFAULT 1,
+            patience REAL,
+            reply_to_msg_id INTEGER,
+            status TEXT NOT NULL,
+            sent_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+            error TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    async with SqliteStore(
+        db_path,
+        owner_user_id=999,
+        denylisted_chat_ids=[555],
+        allowed_chat_ids=[101, 555],
+    ) as store:
+        await store.upsert_contact(101, display_name="Alice", now=100)
+
+        # Denylisted and non-allowed source_chat_id are rejected
+        with pytest.raises(DenylistedChatError):
+            await store.upsert_sticker(
+                StickerRecord(
+                    sticker_id="tg_doc_1",
+                    document_id=1,
+                    access_hash=1,
+                    source_chat_id=555,
+                    updated_at=100,
+                )
+            )
+        with pytest.raises(ChatNotAllowedError):
+            await store.upsert_sticker(
+                StickerRecord(
+                    sticker_id="tg_doc_2",
+                    document_id=2,
+                    access_hash=2,
+                    source_chat_id=202,
+                    updated_at=100,
+                )
+            )
+
+        s1 = await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_1001",
+                document_id=1001,
+                access_hash=-987654321,
+                file_reference=b"\xaa\xbb",
+                sticker_set_id=42,
+                sticker_set_name=None,
+                sticker_emoji="🔥",
+                mime_type="application/x-tgsticker",
+                animated=True,
+                source_chat_id=101,
+                source_msg_id=10,
+                updated_at=100,
+            )
+        )
+        assert s1.access_hash == -987654321
+        assert s1.file_reference == b"\xaa\xbb"
+        assert await store.get_sticker_set_name(42) is None
+
+        # Caching set name persists to sticker_sets and backfills NULL sticker_set_name rows
+        await store.cache_sticker_set_name(42, "fire_pack", now=120)
+        assert await store.get_sticker_set_name(42) == "fire_pack"
+        fetched = await store.get_sticker("tg_doc_1001")
+        assert fetched is not None
+        assert fetched.sticker_set_name == "fire_pack"
+
+        # Subsequent upsert with empty file_reference and NULL set_name preserves cached values
+        updated = await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_1001",
+                document_id=1001,
+                access_hash=-987654321,
+                file_reference=b"",
+                sticker_set_id=42,
+                sticker_set_name=None,
+                sticker_emoji="🔥",
+                mime_type="application/x-tgsticker",
+                animated=True,
+                source_chat_id=101,
+                source_msg_id=11,
+                updated_at=130,
+            )
+        )
+        assert updated.file_reference == b"\xaa\xbb"
+        assert updated.sticker_set_name == "fire_pack"
+        assert updated.source_msg_id == 11
+        assert await store.get_sticker("tg_doc_missing") is None
+
+
+async def test_style_profile_v18_multi_turn_widening_ceiling_and_sticker_fields() -> None:
+    now = 1_800_000_000
+    chat_id = 101
+    async with SqliteStore(":memory:", owner_user_id=999) as store:
+        await store.upsert_contact(chat_id, display_name="Alice", now=now)
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_500",
+                document_id=500,
+                access_hash=123,
+                file_reference=b"\x01",
+                sticker_set_id=88,
+                sticker_set_name="react_pack",
+                sticker_emoji="💀",
+                mime_type="video/webm",
+                animated=True,
+                source_chat_id=chat_id,
+                source_msg_id=2,
+                updated_at=now,
+            )
+        )
+
+        # Exchange 1: owner-initiated -> peer (with sticker_id) -> owner (quote_reply) -> peer -> owner
+        # Total = 5 alternating turns, well within default max_exchange_turns=6.
+        msgs: list[MessageRecord] = [
+            _msg(chat_id, 1, is_outgoing=True, origin="human", text="started a thread", timestamp=now - 5000),
+            _msg(
+                chat_id,
+                2,
+                is_outgoing=False,
+                origin="peer",
+                text=None,
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_500", sticker_emoji="💀"),
+                timestamp=now - 4950,
+            ),
+            _msg(
+                chat_id,
+                3,
+                is_outgoing=True,
+                origin="human",
+                text="wait really",
+                reply_to_msg_id=2,
+                timestamp=now - 4900,
+            ),
+            _msg(chat_id, 4, is_outgoing=False, origin="peer", text="yeah fr", timestamp=now - 4850),
+            _msg(chat_id, 5, is_outgoing=True, origin="human", text="wild", timestamp=now - 4800),
+        ]
+
+        # Exchange 2 (after 2000s silence > 1800s): 20 alternating turns (10 peer + 10 owner),
+        # 2 messages per turn = 40 messages total, testing max_exchange_turns=12 and 30-msg ceiling.
+        base_t = now - 2500
+        mid = 10
+        for turn_i in range(10):
+            t_peer = base_t + turn_i * 120
+            msgs.append(_msg(chat_id, mid, is_outgoing=False, origin="peer", text=f"p{turn_i}a", timestamp=t_peer))
+            mid += 1
+            msgs.append(_msg(chat_id, mid, is_outgoing=False, origin="peer", text=f"p{turn_i}b", timestamp=t_peer + 5))
+            mid += 1
+            msgs.append(_msg(chat_id, mid, is_outgoing=True, origin="human", text=f"o{turn_i}a", timestamp=t_peer + 20))
+            mid += 1
+            msgs.append(_msg(chat_id, mid, is_outgoing=True, origin="human", text=f"o{turn_i}b", timestamp=t_peer + 25))
+            mid += 1
+
+        await store.upsert_messages(msgs)
+
+        for bad_turns in (0, -1, 13, True, False, "6"):
+            with pytest.raises(ValueError, match="max_exchange_turns"):
+                await store.get_style_profile(chat_id, now=now, max_exchange_turns=bad_turns)  # type: ignore[arg-type]
+
+        prof_default = await store.get_style_profile(chat_id, now=now)
+        assert prof_default is not None
+        assert prof_default.sample_size_turns == 13
+
+        first = prof_default.candidates[0]
+        assert first.kind == "quote_reply"
+        assert [m.msg_id for m in first.messages] == [1, 2, 3, 4, 5]
+        sticker_msg = first.messages[1]
+        assert sticker_msg.sticker_id == "tg_doc_500"
+        assert sticker_msg.sticker_set_name == "react_pack"
+        assert sticker_msg.sticker_animated is True
+        assert sticker_msg.sticker_emoji == "💀"
+
+        # Verify zero overlapping owner msg_ids across all candidates
+        seen_owner_ids: list[int] = [
+            m.msg_id for c in prof_default.candidates for m in c.messages if m.role == "owner"
+        ]
+        assert len(seen_owner_ids) == len(set(seen_owner_ids))
+
+        # Test max_exchange_turns=12 + 30-message safety ceiling:
+        # 2 msgs/turn -> 12 turns = 24 msgs <= 30. Add a dense 35-msg turn to verify 30-msg cap.
+        prof_12 = await store.get_style_profile(chat_id, now=now, max_exchange_turns=12)
+        assert prof_12 is not None
+        assert all(len(c.messages) <= 30 for c in prof_12.candidates)
+        assert max(len(c.messages) for c in prof_12.candidates) == 24
+
+        # Dense multi-bubble turn exceeding 30 msgs is capped at 30
+        dense_msgs = [
+            _msg(chat_id, 500 + i, is_outgoing=False, origin="peer", text=f"spam {i}", timestamp=now - 500 + i)
+            for i in range(32)
+        ] + [
+            _msg(chat_id, 540, is_outgoing=True, origin="human", text="got it", timestamp=now - 400)
+        ]
+        await store.upsert_messages(dense_msgs)
+        prof_capped = await store.get_style_profile(chat_id, now=now, max_exchange_turns=12)
+        assert prof_capped is not None
+        assert all(len(c.messages) <= 30 for c in prof_capped.candidates)
+
+
+async def test_get_sticker_emoji_context_db_grouping_hygiene_and_validation(tmp_path: Path) -> None:
+    now = 1_800_000_000
+    db_path = tmp_path / "sticker_ctx.db"
+    async with SqliteStore(
+        db_path,
+        owner_user_id=999,
+        denylisted_chat_ids=[555],
+        allowed_chat_ids=[101, 555],
+    ) as store:
+        await store.upsert_contact(101, display_name="Alice", now=now)
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_A",
+                document_id=10,
+                access_hash=1,
+                file_reference=b"\x01",
+                sticker_set_id=1,
+                sticker_set_name="pack_alpha",
+                sticker_emoji="😂",
+                mime_type="image/webp",
+                animated=False,
+                source_chat_id=101,
+                source_msg_id=2,
+                updated_at=now,
+            )
+        )
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_B",
+                document_id=20,
+                access_hash=2,
+                file_reference=b"\x02",
+                sticker_set_id=2,
+                sticker_set_name="pack_beta",
+                sticker_emoji="💀",
+                mime_type="application/x-tgsticker",
+                animated=True,
+                source_chat_id=101,
+                source_msg_id=10,
+                updated_at=now,
+            )
+        )
+
+        # Visibility fuses & positive chat_id
+        for denied in (*sorted(IMMUTABLE_DENYLIST_CHAT_IDS), 999, 555):
+            with pytest.raises(DenylistedChatError):
+                await store.get_sticker_emoji_context(denied, now=now)
+        with pytest.raises(ChatNotAllowedError):
+            await store.get_sticker_emoji_context(202, now=now)
+        for bad_chat in (0, -5, True, False, "101"):
+            with pytest.raises(ValueError):
+                await store.get_sticker_emoji_context(bad_chat, now=now)  # type: ignore[arg-type]
+
+        # Empty chat returns empty response cleanly
+        empty = await store.get_sticker_emoji_context(101, now=now)
+        assert empty.chat_id == 101
+        assert empty.sample_size_sticker_msgs == 0
+        assert empty.latest_owner_msg_id is None
+        assert empty.stickers == []
+        assert empty.emojis == []
+
+        # Populate conversation with authentic, daemon, legacy-daemon, deleted, peer, and >180d msgs
+        msgs: list[MessageRecord] = [
+            # >180d ancient sticker (must be excluded from default 180d lookback)
+            _msg(
+                101,
+                1,
+                is_outgoing=True,
+                origin="human",
+                text=None,
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_A"),
+                timestamp=now - 200 * 86400,
+            ),
+            # Sticker A occurrence 1 (msg 3, preceded by peer msg 2)
+            _msg(101, 2, is_outgoing=False, origin="peer", text="lol look at this", timestamp=now - 1000),
+            _msg(
+                101,
+                3,
+                is_outgoing=True,
+                origin="human",
+                text=None,
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_A", sticker_emoji="😂", sticker_animated=False),
+                timestamp=now - 990,
+            ),
+            # Sticker B occurrence 1 (msg 5, preceded by peer msg 4)
+            _msg(101, 4, is_outgoing=False, origin="peer", text="deployed to prod", timestamp=now - 900),
+            _msg(
+                101,
+                5,
+                is_outgoing=True,
+                origin="human",
+                text=None,
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_B"),
+                timestamp=now - 890,
+            ),
+            # Daemon sticker (msg 6) and legacy unknown-in-outbound_jobs sticker (msg 7) -> excluded!
+            _msg(
+                101,
+                6,
+                is_outgoing=True,
+                origin="daemon",
+                text=None,
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_B"),
+                timestamp=now - 850,
+            ),
+            _msg(
+                101,
+                7,
+                is_outgoing=True,
+                origin="unknown",
+                text=None,
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_B"),
+                timestamp=now - 840,
+            ),
+            # Soft-deleted sticker (msg 8) -> excluded!
+            MessageRecord(
+                chat_id=101,
+                msg_id=8,
+                sender_id=999,
+                is_outgoing=True,
+                origin="human",
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_B"),
+                timestamp=now - 830,
+                deleted_at=now - 800,
+                ingested_at=now - 830,
+            ),
+            # Sticker A occurrence 2 (msg 9) -> Sticker A count=2, Sticker B count=1
+            _msg(
+                101,
+                9,
+                is_outgoing=True,
+                origin="unknown",
+                text=None,
+                media_type="sticker",
+                media_meta=MediaMetadata(sticker_id="tg_doc_A"),
+                timestamp=now - 700,
+            ),
+            # Inline emojis: ✨ appears 2x (msg 11, 13), 🔥 appears 2x (msg 13, 15, newer), 😅 appears 1x (not recurring), daemon 🚀 excluded
+            _msg(101, 10, is_outgoing=False, origin="peer", text="build broke", timestamp=now - 600),
+            _msg(101, 11, is_outgoing=True, origin="human", text="love that ✨", timestamp=now - 590),
+            _msg(101, 12, is_outgoing=True, origin="daemon", text="daemon 🚀🚀", timestamp=now - 580),
+            _msg(101, 13, is_outgoing=True, origin="human", text="amazing ✨🔥 😅", timestamp=now - 570),
+            _msg(101, 14, is_outgoing=False, origin="peer", text="fixed now", timestamp=now - 500),
+            _msg(101, 15, is_outgoing=True, origin="human", text="ship it 🔥", timestamp=now - 490),
+        ]
+        await store.upsert_messages(msgs)
+        await store.create_outbound_job(
+            OutboundJobRecord(
+                job_id="legacy-sticker-daemon",
+                chat_id=101,
+                job_type="send_message",
+                bubbles=[OutboundBubble(text="legacy")],
+                status="sent",
+                sent_msg_ids=[7],
+                created_at=now - 840,
+                updated_at=now - 840,
+            )
+        )
+
+        # Validation bounds check
+        for bad_kwargs in (
+            {"lookback_days": 0},
+            {"lookback_days": 366},
+            {"lookback_days": True},
+            {"max_stickers": 0},
+            {"max_stickers": 51},
+            {"max_stickers": False},
+            {"max_emojis": 0},
+            {"max_emojis": 31},
+            {"max_emojis": True},
+            {"samples_per_item": 0},
+            {"samples_per_item": 11},
+            {"samples_per_item": True},
+            {"context_messages_before": -1},
+            {"context_messages_before": 11},
+            {"context_messages_before": False},
+        ):
+            with pytest.raises(ValueError):
+                await store.get_sticker_emoji_context(101, now=now, **bad_kwargs)  # type: ignore[arg-type]
+
+        ctx = await store.get_sticker_emoji_context(101, now=now, context_messages_before=2)
+        assert ctx.chat_id == 101
+        assert ctx.sample_size_sticker_msgs == 3
+        assert ctx.latest_owner_msg_id == 15
+
+        assert [s.sticker_id for s in ctx.stickers] == ["tg_doc_A", "tg_doc_B"]
+        s_a, s_b = ctx.stickers
+        assert s_a.owner_send_count == 2
+        assert s_a.sample_msg_id == 9
+        assert s_a.sticker_set_name == "pack_alpha"
+        assert s_a.sticker_emoji == "😂"
+        assert s_a.animated is False
+        assert len(s_a.samples) == 2
+        # Newest sample first (msg 9), oldest second (msg 3), each ending with target owner msg
+        assert s_a.samples[0].messages[-1].msg_id == 9
+        assert s_a.samples[1].messages[-1].msg_id == 3
+        assert [m.msg_id for m in s_a.samples[1].messages] == [1, 2, 3]
+
+        assert s_b.owner_send_count == 1
+        assert s_b.sample_msg_id == 5
+        assert s_b.sticker_set_name == "pack_beta"
+        assert s_b.animated is True
+
+        # Emojis: 🔥 (count=2, latest=15) ahead of ✨ (count=2, latest=13); 😅 (count=1) and 🚀 (daemon) omitted
+        assert [e.emoji for e in ctx.emojis] == ["🔥", "✨"]
+        assert ctx.emojis[0].owner_send_count == 2
+        assert [m.msg_id for m in ctx.emojis[0].samples[0].messages] == [13, 14, 15]
+        assert ctx.emojis[1].owner_send_count == 2
+
+        # context_messages_before=0 includes only target owner message
+        ctx0 = await store.get_sticker_emoji_context(
+            101, now=now, max_stickers=1, max_emojis=1, samples_per_item=1, context_messages_before=0
+        )
+        assert len(ctx0.stickers) == 1
+        assert len(ctx0.stickers[0].samples) == 1
+        assert [m.msg_id for m in ctx0.stickers[0].samples[0].messages] == [9]
+        assert len(ctx0.emojis) == 1
+        assert [m.msg_id for m in ctx0.emojis[0].samples[0].messages] == [15]
+
+        # Wire payload contains zero private delivery fields
+        dumped_json = ctx.model_dump_json()
+        for forbidden in ("document_id", "access_hash", "file_reference"):
+            assert forbidden not in dumped_json

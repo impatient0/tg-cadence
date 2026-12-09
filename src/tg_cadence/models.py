@@ -136,7 +136,7 @@ class TokenClaims(BaseModel):
 
 
 class MediaMetadata(BaseModel):
-    """Metadata-only media representation stored in messages.media_meta_json (ADR 0002 §5)."""
+    """Metadata-only media representation stored in messages.media_meta_json (ADR 0002 §5, Cadence Protocol v1.8)."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -144,6 +144,9 @@ class MediaMetadata(BaseModel):
     file_name: str | None = None
     mime_type: str | None = None
     sticker_emoji: str | None = None
+    sticker_id: str | None = None
+    sticker_set_name: str | None = None
+    sticker_animated: bool | None = None
     size_bytes: StrictInt | None = Field(default=None, ge=0)
 
     def format_placeholder(self, media_type: str) -> str:
@@ -212,6 +215,23 @@ class ContactRecord(BaseModel):
     last_human_message_at: int | None = None
     created_at: int
     updated_at: int
+
+
+class StickerRecord(BaseModel):
+    """Internal SQLite sticker descriptor row storing private Telegram delivery fields (Cadence Protocol v1.8)."""
+
+    sticker_id: str = Field(min_length=1)
+    document_id: StrictInt
+    access_hash: StrictInt
+    file_reference: bytes = b""
+    sticker_set_id: StrictInt | None = None
+    sticker_set_name: str | None = None
+    sticker_emoji: str | None = None
+    mime_type: str | None = None
+    animated: bool = False
+    source_chat_id: StrictInt | None = None
+    source_msg_id: StrictInt | None = None
+    updated_at: StrictInt = Field(ge=0)
 
 
 class MessageReaction(BaseModel):
@@ -417,7 +437,7 @@ class StyleMetrics(BaseModel):
 
 
 class StyleCandidateMessage(BaseModel):
-    """Single verbatim message inside a StyleProfile candidate snippet (Cadence Protocol v1.7 §5)."""
+    """Single verbatim message inside a StyleProfile or StickerEmojiContextResponse snippet (Cadence Protocol v1.7 / v1.8 §5)."""
 
     msg_id: int
     role: StyleMessageRole
@@ -426,6 +446,9 @@ class StyleCandidateMessage(BaseModel):
     reply_to_msg_id: int | None = None
     media_type: str | None = None
     sticker_emoji: str | None = None
+    sticker_id: str | None = None
+    sticker_set_name: str | None = None
+    sticker_animated: bool | None = None
     reactions: list[MessageReaction] = Field(default_factory=list)
 
 
@@ -448,7 +471,7 @@ class MintedDialogTokenResponse(BaseModel):
 
 
 class StyleProfile(BaseModel):
-    """Per-dialog authentic owner style profile for persona grounding (Cadence Protocol v1.7 §5, ADR 0003 §2)."""
+    """Per-dialog authentic owner style profile for persona grounding (Cadence Protocol v1.7 / v1.8 §5, ADR 0003 §2)."""
 
     sample_size_turns: int
     latest_owner_msg_id: int | None = None
@@ -456,6 +479,42 @@ class StyleProfile(BaseModel):
     top_reactions: list[str] = Field(default_factory=list)
     metrics: StyleMetrics
     candidates: list[StyleCandidateSnippet] = Field(default_factory=list)
+
+
+class StickerEmojiContextSample(BaseModel):
+    """Single surrounding-context window for an owner sticker or emoji usage (Cadence Protocol v1.8 §5)."""
+
+    messages: list[StyleCandidateMessage] = Field(default_factory=list)
+
+
+class StickerContextItem(BaseModel):
+    """Entity-grouped authentic owner sticker entry with usage samples (Cadence Protocol v1.8 §5)."""
+
+    sticker_id: str = Field(min_length=1)
+    sticker_set_name: str | None = None
+    sticker_emoji: str | None = None
+    animated: bool = False
+    owner_send_count: StrictInt = Field(ge=1)
+    sample_msg_id: StrictInt = Field(gt=0)
+    samples: list[StickerEmojiContextSample] = Field(default_factory=list)
+
+
+class EmojiContextItem(BaseModel):
+    """Entity-grouped recurring authentic owner inline-emoji entry with usage samples (Cadence Protocol v1.8 §5)."""
+
+    emoji: str = Field(min_length=1)
+    owner_send_count: StrictInt = Field(ge=1)
+    samples: list[StickerEmojiContextSample] = Field(default_factory=list)
+
+
+class StickerEmojiContextResponse(BaseModel):
+    """Response payload for /mcp/ro get_sticker_emoji_context (Cadence Protocol v1.8 §4.2, §5)."""
+
+    chat_id: StrictInt = Field(gt=0)
+    sample_size_sticker_msgs: StrictInt = Field(ge=0)
+    latest_owner_msg_id: StrictInt | None = None
+    stickers: list[StickerContextItem] = Field(default_factory=list)
+    emojis: list[EmojiContextItem] = Field(default_factory=list)
 
 
 class PacingHistoryMessage(BaseModel):

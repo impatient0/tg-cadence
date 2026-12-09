@@ -2477,3 +2477,325 @@ async def test_v16_update_draft_message_takeover_signal_and_5s_fuse(tmp_path: Pa
             )
             assert takeover_events == [(101, "draft")]
             assert adapter.human_active_in_chat_recently(101) is False
+
+
+async def test_v18_sticker_ingestion_deterministic_ids_and_cached_set_resolution(
+    tmp_path: Path,
+) -> None:
+    from telethon.tl.functions.messages import GetStickerSetRequest
+
+    def _make_sticker_msg(
+        chat_id: int,
+        msg_id: int,
+        *,
+        doc_id: int,
+        access_hash: int,
+        file_ref: bytes,
+        mime_type: str,
+        emoji: str,
+        stickerset: Any,
+        file_name: str | None = None,
+        animated_attr: bool = False,
+        out: bool = False,
+        ts: int = 1_700_000_200,
+    ) -> types.Message:
+        attrs: list[Any] = [types.DocumentAttributeSticker(alt=emoji, stickerset=stickerset)]
+        if animated_attr:
+            attrs.append(types.DocumentAttributeAnimated())
+        if file_name is not None:
+            attrs.append(types.DocumentAttributeFilename(file_name=file_name))
+        return _make_msg(
+            chat_id,
+            msg_id,
+            out=out,
+            text="",
+            ts=ts,
+            media=types.MessageMediaDocument(
+                document=types.Document(
+                    id=doc_id,
+                    access_hash=access_hash,
+                    file_reference=file_ref,
+                    date=datetime.fromtimestamp(ts, tz=timezone.utc),
+                    mime_type=mime_type,
+                    size=512,
+                    dc_id=1,
+                    attributes=attrs,
+                )
+            ),
+        )
+
+    # 1. Pure extract_media_info invariants: deterministic tg_doc_<id>, animated flags, inline short_name
+    static_type, static_meta = extract_media_info(
+        _make_sticker_msg(
+            101,
+            1,
+            doc_id=7001,
+            access_hash=11,
+            file_ref=b"ref-a",
+            mime_type="image/webp",
+            emoji="🙂",
+            stickerset=types.InputStickerSetShortName(short_name="static_pack"),
+            file_name="sticker.webp",
+        ).media
+    )
+    assert static_type == "sticker"
+    assert static_meta is not None
+    assert static_meta.sticker_id == "tg_doc_7001"
+    assert static_meta.sticker_set_name == "static_pack"
+    assert static_meta.sticker_animated is False
+
+    # Rotating file_reference does not alter sticker_id
+    _, static_meta_rotated = extract_media_info(
+        _make_sticker_msg(
+            101,
+            2,
+            doc_id=7001,
+            access_hash=11,
+            file_ref=b"ref-rotated-xyz",
+            mime_type="image/webp",
+            emoji="🙂",
+            stickerset=types.InputStickerSetShortName(short_name="static_pack"),
+        ).media
+    )
+    assert static_meta_rotated is not None
+    assert static_meta_rotated.sticker_id == "tg_doc_7001"
+
+    for mime, fname, anim_attr in (
+        ("application/x-tgsticker", "anim.tgs", False),
+        ("video/webm", "vid.webm", False),
+        ("image/webp", "attr_anim.webp", True),
+    ):
+        _, anim_meta = extract_media_info(
+            _make_sticker_msg(
+                101,
+                3,
+                doc_id=7002,
+                access_hash=22,
+                file_ref=b"r",
+                mime_type=mime,
+                emoji="💀",
+                stickerset=types.InputStickerSetEmpty(),
+                file_name=fname,
+                animated_attr=anim_attr,
+            ).media
+        )
+        assert anim_meta is not None
+        assert anim_meta.sticker_animated is True
+
+    # 2. Ingestion paths (startup sync, lazy read_chat backfill, CLI backfill, live incoming/outgoing)
+    class StickerSetAwareClient(FakeTelethonClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.sticker_set_rpc_calls: list[int] = []
+            self.sticker_set_results: dict[int, str | Exception] = {}
+
+        async def __call__(self, request: Any) -> Any:
+            if isinstance(request, GetStickerSetRequest):
+                set_id = request.stickerset.id
+                self.sticker_set_rpc_calls.append(set_id)
+                outcome = self.sticker_set_results.get(set_id)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                if isinstance(outcome, str):
+                    return types.messages.StickerSet(
+                        set=types.StickerSet(
+                            id=set_id,
+                            access_hash=request.stickerset.access_hash,
+                            title=outcome,
+                            short_name=outcome,
+                            count=10,
+                            hash=0,
+                        ),
+                        packs=[],
+                        keywords=[],
+                        documents=[],
+                    )
+                return types.messages.StickerSet(
+                    set=types.StickerSet(
+                        id=set_id,
+                        access_hash=request.stickerset.access_hash,
+                        title="Unknown",
+                        short_name="",
+                        count=0,
+                        hash=0,
+                    ),
+                    packs=[],
+                    keywords=[],
+                    documents=[],
+                )
+            raise AssertionError(f"Unexpected TL request: {request!r}")
+
+    alice = _make_user(101, first_name="Alice")
+    bob = _make_user(202, first_name="Bob")
+
+    # Pack 501 resolves via RPC; pack 502 fails RPC (must never break ingestion/backfill!)
+    msg_startup_1 = _make_sticker_msg(
+        101,
+        10,
+        doc_id=8001,
+        access_hash=-111,
+        file_ref=b"ref-startup-1",
+        mime_type="application/x-tgsticker",
+        emoji="🔥",
+        stickerset=types.InputStickerSetID(id=501, access_hash=999),
+    )
+    msg_startup_2 = _make_sticker_msg(
+        101,
+        9,
+        doc_id=8002,
+        access_hash=-222,
+        file_ref=b"ref-startup-2",
+        mime_type="video/webm",
+        emoji="😈",
+        stickerset=types.InputStickerSetID(id=501, access_hash=999),  # Same pack 501!
+    )
+    msg_lazy = _make_sticker_msg(
+        101,
+        5,
+        doc_id=8003,
+        access_hash=333,
+        file_ref=b"ref-lazy",
+        mime_type="image/webp",
+        emoji="🫠",
+        stickerset=types.InputStickerSetID(id=502, access_hash=888),  # RPC error pack
+    )
+    msg_cli_backfill = _make_sticker_msg(
+        202,
+        20,
+        doc_id=8004,
+        access_hash=444,
+        file_ref=b"ref-backfill",
+        mime_type="application/x-tgsticker",
+        emoji="✨",
+        stickerset=types.InputStickerSetID(id=501, access_hash=999),  # Cached in SQLite!
+    )
+    msg_live_in = _make_sticker_msg(
+        101,
+        11,
+        doc_id=8005,
+        access_hash=555,
+        file_ref=b"ref-live-in",
+        mime_type="image/webp",
+        emoji="🎉",
+        stickerset=types.InputStickerSetID(id=501, access_hash=999),
+        out=False,
+    )
+    msg_live_out = _make_sticker_msg(
+        101,
+        12,
+        doc_id=8006,
+        access_hash=666,
+        file_ref=b"ref-live-out",
+        mime_type="video/webm",
+        emoji="👍",
+        stickerset=types.InputStickerSetShortName(short_name="inline_short_pack"),
+        out=True,
+    )
+
+    client = StickerSetAwareClient(
+        dialogs=[_make_dialog(alice)],
+        entities={101: alice, 202: bob},
+        messages_by_chat={
+            101: [msg_startup_1, msg_startup_2, msg_lazy],
+            202: [msg_cli_backfill],
+        },
+    )
+    client.sticker_set_results[501] = "resolved_pack_501"
+    client.sticker_set_results[502] = errors.RPCError(request=None, message="STICKERSET_INVALID")
+
+    clock = FakeClock()
+    settings = _settings(tmp_path, startup_sync_dialogs=5, startup_sync_messages=2)
+    peer_callbacks: list[MessageRecord] = []
+
+    async with SqliteStore.from_settings(settings) as store:
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            adapter.on_peer_message(lambda _cid, rec: peer_callbacks.append(rec))
+
+            # Startup sync (ingests 2 stickers from pack 501 -> ONLY 1 RPC call!)
+            await adapter.sync_startup_dialogs()
+            assert client.sticker_set_rpc_calls == [501]
+
+            # Lazy read_chat backfill (ingests msg_lazy from erroring pack 502 without failing)
+            fetched_cnt = await adapter.ensure_older_history(101, before_msg_id=9, limit=10)
+            assert fetched_cnt == 1
+            assert client.sticker_set_rpc_calls == [501, 502]
+
+            # CLI backfill_chat (ingests msg_cli_backfill from pack 501 -> cached, 0 additional RPCs!)
+            bf_cnt = await adapter.backfill_chat(202, limit=10)
+            assert bf_cnt == 1
+            assert client.sticker_set_rpc_calls == [501, 502]
+
+            # Live incoming & outgoing stickers
+            await client.emit(
+                events.NewMessage,
+                SimpleNamespace(is_private=True, is_group=False, is_channel=False, chat=alice, message=msg_live_in),
+            )
+            await client.emit(
+                events.NewMessage,
+                SimpleNamespace(is_private=True, is_group=False, is_channel=False, chat=alice, message=msg_live_out),
+            )
+            assert client.sticker_set_rpc_calls == [501, 502]
+
+        # Verify persisted sticker rows & message media_meta
+        for sid, expected_doc, expected_hash, expected_ref, expected_set, expected_anim in (
+            ("tg_doc_8001", 8001, -111, b"ref-startup-1", "resolved_pack_501", True),
+            ("tg_doc_8002", 8002, -222, b"ref-startup-2", "resolved_pack_501", True),
+            ("tg_doc_8003", 8003, 333, b"ref-lazy", None, False),
+            ("tg_doc_8004", 8004, 444, b"ref-backfill", "resolved_pack_501", True),
+            ("tg_doc_8005", 8005, 555, b"ref-live-in", "resolved_pack_501", False),
+            ("tg_doc_8006", 8006, 666, b"ref-live-out", "inline_short_pack", True),
+        ):
+            row = await store.get_sticker(sid)
+            assert row is not None
+            assert row.document_id == expected_doc
+            assert row.access_hash == expected_hash
+            assert row.file_reference == expected_ref
+            assert row.sticker_set_name == expected_set
+            assert row.animated is expected_anim
+
+        # Peer callback received resolved sticker fields and ZERO private delivery fields
+        assert len(peer_callbacks) == 1
+        cb_meta = peer_callbacks[0].media_meta
+        assert cb_meta is not None
+        assert cb_meta.sticker_id == "tg_doc_8005"
+        assert cb_meta.sticker_set_name == "resolved_pack_501"
+        assert cb_meta.sticker_animated is False
+        dumped_cb = peer_callbacks[0].model_dump_json()
+        for forbidden in ("document_id", "access_hash", "file_reference"):
+            assert forbidden not in dumped_cb
+
+        # Reconnecting a fresh adapter uses SQLite sticker_sets cache without calling GetStickerSetRequest again
+        client.sticker_set_rpc_calls.clear()
+        msg_restart = _make_sticker_msg(
+            101,
+            15,
+            doc_id=8007,
+            access_hash=777,
+            file_ref=b"ref-restart",
+            mime_type="image/webp",
+            emoji="😎",
+            stickerset=types.InputStickerSetID(id=501, access_hash=999),
+        )
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ):
+            await client.emit(
+                events.NewMessage,
+                SimpleNamespace(is_private=True, is_group=False, is_channel=False, chat=alice, message=msg_restart),
+            )
+            assert client.sticker_set_rpc_calls == []
+            r_msg = await store.get_message(101, 15)
+            assert r_msg is not None and r_msg.media_meta is not None
+            assert r_msg.media_meta.sticker_set_name == "resolved_pack_501"

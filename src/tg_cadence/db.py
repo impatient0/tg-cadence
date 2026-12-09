@@ -24,6 +24,7 @@ from tg_cadence.models import (
     IMMUTABLE_DENYLIST_CHAT_IDS,
     AbortedDraftSummary,
     ContactRecord,
+    EmojiContextItem,
     InboxDialogSummary,
     InboxStatusResponse,
     MediaMetadata,
@@ -39,6 +40,10 @@ from tg_cadence.models import (
     ReadChatResponse,
     SearchChatHistoryResponse,
     SearchMatch,
+    StickerContextItem,
+    StickerEmojiContextResponse,
+    StickerEmojiContextSample,
+    StickerRecord,
     StyleCandidateKind,
     StyleCandidateMessage,
     StyleCandidateSnippet,
@@ -94,7 +99,27 @@ _STYLE_DEFAULT_CANDIDATES = 40
 _STYLE_MIN_PROMPT_GAP_SEC = 60
 _STYLE_MAX_PROMPT_GAP_SEC = 86400
 _STYLE_DEFAULT_PROMPT_GAP_SEC = 1800
+_STYLE_MIN_EXCHANGE_TURNS = 1
+_STYLE_MAX_EXCHANGE_TURNS = 12
+_STYLE_DEFAULT_EXCHANGE_TURNS = 6
+_STYLE_MAX_SNIPPET_MESSAGES = 30
 _STYLE_SHORT_REPLY_MAX_CHARS = 25
+
+_STICKER_CTX_MIN_LOOKBACK_DAYS = 1
+_STICKER_CTX_MAX_LOOKBACK_DAYS = 365
+_STICKER_CTX_DEFAULT_LOOKBACK_DAYS = 180
+_STICKER_CTX_MIN_STICKERS = 1
+_STICKER_CTX_MAX_STICKERS = 50
+_STICKER_CTX_DEFAULT_STICKERS = 15
+_STICKER_CTX_MIN_EMOJIS = 1
+_STICKER_CTX_MAX_EMOJIS = 30
+_STICKER_CTX_DEFAULT_EMOJIS = 10
+_STICKER_CTX_MIN_SAMPLES = 1
+_STICKER_CTX_MAX_SAMPLES = 10
+_STICKER_CTX_DEFAULT_SAMPLES = 3
+_STICKER_CTX_MIN_CONTEXT_BEFORE = 0
+_STICKER_CTX_MAX_CONTEXT_BEFORE = 10
+_STICKER_CTX_DEFAULT_CONTEXT_BEFORE = 4
 
 _PACING_MAX_CHATS = 100
 _PACING_DEFAULT_MAX_CHATS = 25
@@ -228,6 +253,31 @@ CREATE TABLE IF NOT EXISTS outbound_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_outbound_jobs_chat_status
     ON outbound_jobs (chat_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS stickers (
+    sticker_id       TEXT PRIMARY KEY,
+    document_id      INTEGER NOT NULL,
+    access_hash      INTEGER NOT NULL,
+    file_reference   BLOB NOT NULL,
+    sticker_set_id   INTEGER,
+    sticker_set_name TEXT,
+    sticker_emoji    TEXT,
+    mime_type        TEXT,
+    animated         INTEGER NOT NULL DEFAULT 0 CHECK (animated IN (0, 1)),
+    source_chat_id   INTEGER,
+    source_msg_id    INTEGER,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stickers_set_id
+    ON stickers (sticker_set_id)
+    WHERE sticker_set_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS sticker_sets (
+    sticker_set_id   INTEGER PRIMARY KEY,
+    sticker_set_name TEXT NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
 """
 
 
@@ -292,26 +342,36 @@ def _extract_emojis(text: str) -> list[str]:
 
 @dataclass(frozen=True, slots=True)
 class _SegmentedCandidateTurn:
-    """Segmented authentic owner turn with gap-bounded preceding peer burst (Cadence Protocol v1.7, ADR 0005 §3)."""
+    """Segmented authentic owner turn or multi-turn exchange with gap-bounded bursts (Cadence Protocol v1.7 / v1.8, ADR 0005 §3)."""
 
     kind: StyleCandidateKind
     peer_messages: list[StyleCandidateMessage]
     owner_messages: list[StyleCandidateMessage]
     start_ts: int
     end_ts: int
+    messages: tuple[StyleCandidateMessage, ...] | None = None
 
 
-def _parse_sticker_emoji(raw_meta: str | None) -> str | None:
+def _parse_sticker_meta_fields(
+    raw_meta: str | None,
+) -> tuple[str | None, str | None, str | None, bool | None]:
     if not raw_meta:
-        return None
+        return None, None, None, None
     try:
         parsed = json.loads(raw_meta)
     except (TypeError, json.JSONDecodeError):
-        return None
+        return None, None, None, None
     if not isinstance(parsed, dict):
-        return None
-    sticker_emoji = parsed.get("sticker_emoji")
-    return sticker_emoji if isinstance(sticker_emoji, str) and sticker_emoji else None
+        return None, None, None, None
+    raw_emoji = parsed.get("sticker_emoji")
+    sticker_emoji = raw_emoji if isinstance(raw_emoji, str) and raw_emoji else None
+    raw_id = parsed.get("sticker_id")
+    sticker_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    raw_set_name = parsed.get("sticker_set_name")
+    sticker_set_name = raw_set_name if isinstance(raw_set_name, str) and raw_set_name else None
+    raw_animated = parsed.get("sticker_animated")
+    sticker_animated = raw_animated if isinstance(raw_animated, bool) else None
+    return sticker_emoji, sticker_id, sticker_set_name, sticker_animated
 
 
 def _parse_style_reactions(
@@ -354,6 +414,7 @@ def _row_to_style_candidate_message(
     row: aiosqlite.Row,
     *,
     daemon_reactions: set[tuple[int, str]],
+    sticker_meta_map: dict[str, tuple[str | None, str | None, bool]] | None = None,
 ) -> StyleCandidateMessage:
     msg_id = int(row["msg_id"])
     is_outgoing = bool(row["is_outgoing"])
@@ -363,14 +424,31 @@ def _row_to_style_candidate_message(
         if raw_reply_to is not None and not isinstance(raw_reply_to, bool)
         else None
     )
+    media_type = row["media_type"]
+    sticker_emoji, sticker_id, sticker_set_name, sticker_animated = _parse_sticker_meta_fields(
+        row["media_meta_json"]
+    )
+    if sticker_id is not None and sticker_meta_map is not None:
+        fallback = sticker_meta_map.get(sticker_id)
+        if fallback is not None:
+            fb_set_name, fb_emoji, fb_animated = fallback
+            if sticker_set_name is None:
+                sticker_set_name = fb_set_name
+            if sticker_emoji is None:
+                sticker_emoji = fb_emoji
+            if sticker_animated is None:
+                sticker_animated = fb_animated
     return StyleCandidateMessage(
         msg_id=msg_id,
         role="owner" if is_outgoing else "peer",
         timestamp=int(row["timestamp"]),
         text=row["text"],
         reply_to_msg_id=reply_to_msg_id,
-        media_type=row["media_type"],
-        sticker_emoji=_parse_sticker_emoji(row["media_meta_json"]),
+        media_type=media_type,
+        sticker_emoji=sticker_emoji,
+        sticker_id=sticker_id,
+        sticker_set_name=sticker_set_name,
+        sticker_animated=sticker_animated,
         reactions=_parse_style_reactions(
             row["reactions_json"],
             msg_id=msg_id,
@@ -590,13 +668,107 @@ def _select_style_candidates(
         StyleCandidateSnippet(
             snippet_id=f"s{seq_num}",
             kind=segmented_turns[turn_idx].kind,
-            messages=[
-                *segmented_turns[turn_idx].peer_messages,
-                *segmented_turns[turn_idx].owner_messages,
-            ],
+            messages=list(
+                segmented_turns[turn_idx].messages
+                if segmented_turns[turn_idx].messages is not None
+                else [
+                    *segmented_turns[turn_idx].peer_messages,
+                    *segmented_turns[turn_idx].owner_messages,
+                ]
+            ),
         )
         for seq_num, turn_idx in enumerate(chosen_indices, start=1)
     ]
+
+
+def _cap_single_turn_messages(
+    turn: _SegmentedCandidateTurn,
+    *,
+    max_messages: int = _STYLE_MAX_SNIPPET_MESSAGES,
+) -> _SegmentedCandidateTurn:
+    total = len(turn.peer_messages) + len(turn.owner_messages)
+    if total <= max_messages:
+        return turn
+    owner_kept = list(turn.owner_messages[-max_messages:])
+    peer_room = max(0, max_messages - len(owner_kept))
+    peer_kept = list(turn.peer_messages[-peer_room:]) if peer_room > 0 else []
+    return _SegmentedCandidateTurn(
+        kind=turn.kind,
+        peer_messages=peer_kept,
+        owner_messages=owner_kept,
+        start_ts=turn.start_ts,
+        end_ts=turn.end_ts,
+        messages=tuple([*peer_kept, *owner_kept]),
+    )
+
+
+def _widen_candidate_turns(
+    segmented_turns: Sequence[_SegmentedCandidateTurn],
+    *,
+    max_exchange_turns: int,
+    max_prompt_gap_sec: int,
+    max_messages: int = _STYLE_MAX_SNIPPET_MESSAGES,
+) -> list[_SegmentedCandidateTurn]:
+    """Widen contiguous gap-bounded alternating peer<->owner turns up to max_exchange_turns (Cadence Protocol v1.8 §4.2)."""
+    if not segmented_turns:
+        return []
+    if max_exchange_turns <= 1:
+        return [_cap_single_turn_messages(t, max_messages=max_messages) for t in segmented_turns]
+
+    widened: list[_SegmentedCandidateTurn] = []
+    idx = 0
+    total_turns = len(segmented_turns)
+    while idx < total_turns:
+        first = _cap_single_turn_messages(segmented_turns[idx], max_messages=max_messages)
+        block = [first]
+        turn_count = 1 if not first.peer_messages else 2
+        msg_count = len(first.peer_messages) + len(first.owner_messages)
+
+        while idx + 1 < total_turns:
+            nxt = segmented_turns[idx + 1]
+            if not nxt.peer_messages:
+                break
+            gap_sec = nxt.peer_messages[0].timestamp - block[-1].end_ts
+            if gap_sec > max_prompt_gap_sec:
+                break
+            if turn_count + 2 > max_exchange_turns:
+                break
+            nxt_msgs = len(nxt.peer_messages) + len(nxt.owner_messages)
+            if msg_count + nxt_msgs > max_messages:
+                break
+            block.append(nxt)
+            turn_count += 2
+            msg_count += nxt_msgs
+            idx += 1
+
+        if len(block) == 1:
+            widened.append(block[0])
+        else:
+            combined_msgs: list[StyleCandidateMessage] = []
+            combined_peer: list[StyleCandidateMessage] = []
+            combined_owner: list[StyleCandidateMessage] = []
+            for item in block:
+                combined_peer.extend(item.peer_messages)
+                combined_owner.extend(item.owner_messages)
+                combined_msgs.extend(item.peer_messages)
+                combined_msgs.extend(item.owner_messages)
+            combined_kind: StyleCandidateKind = (
+                "quote_reply"
+                if any(item.kind == "quote_reply" for item in block)
+                else "reply"
+            )
+            widened.append(
+                _SegmentedCandidateTurn(
+                    kind=combined_kind,
+                    peer_messages=combined_peer,
+                    owner_messages=combined_owner,
+                    start_ts=block[0].start_ts,
+                    end_ts=block[-1].end_ts,
+                    messages=tuple(combined_msgs),
+                )
+            )
+        idx += 1
+    return widened
 
 
 def _segment_candidate_turns(
@@ -606,6 +778,7 @@ def _segment_candidate_turns(
     daemon_sent_msg_ids: set[int],
     daemon_reactions: set[tuple[int, str]],
     max_prompt_gap_sec: int,
+    sticker_meta_map: dict[str, tuple[str | None, str | None, bool]] | None = None,
 ) -> list[_SegmentedCandidateTurn]:
     """Group <60s consecutive authentic owner bubbles into turns with <= max_prompt_gap_sec peer bursts (Cadence Protocol v1.7, Envoy ADR 0012 §2)."""
     turns: list[_SegmentedCandidateTurn] = []
@@ -639,7 +812,11 @@ def _segment_candidate_turns(
         is_outgoing = bool(row["is_outgoing"])
         if not is_outgoing:
             _flush()
-            peer_msg = _row_to_style_candidate_message(row, daemon_reactions=daemon_reactions)
+            peer_msg = _row_to_style_candidate_message(
+                row,
+                daemon_reactions=daemon_reactions,
+                sticker_meta_map=sticker_meta_map,
+            )
             if (
                 pending_peer_burst
                 and (ts - pending_peer_burst[-1].timestamp) > max_prompt_gap_sec
@@ -648,7 +825,11 @@ def _segment_candidate_turns(
             else:
                 pending_peer_burst.append(peer_msg)
         elif msg_id in authentic_owner_text_ids:
-            owner_msg = _row_to_style_candidate_message(row, daemon_reactions=daemon_reactions)
+            owner_msg = _row_to_style_candidate_message(
+                row,
+                daemon_reactions=daemon_reactions,
+                sticker_meta_map=sticker_meta_map,
+            )
             if (
                 current_owner_msgs
                 and last_owner_ts is not None
@@ -1599,6 +1780,267 @@ class SqliteStore:
             row = await cur.fetchone()
         return _row_to_message(row) if row is not None else None
 
+    async def upsert_sticker(self, sticker: StickerRecord) -> StickerRecord:
+        """Idempotently insert or update a mirrored sticker descriptor row (Cadence Protocol v1.8)."""
+        await self.upsert_stickers([sticker])
+        stored = await self.get_sticker(sticker.sticker_id)
+        assert stored is not None
+        return stored
+
+    async def upsert_stickers(self, stickers: Sequence[StickerRecord]) -> int:
+        """Idempotently mirror a batch of private Telegram sticker descriptors (Cadence Protocol v1.8)."""
+        conn = self.connection
+        if not stickers:
+            return 0
+
+        params_batch: list[tuple[Any, ...]] = []
+        set_cache_batch: list[tuple[int, str, int]] = []
+        for item in stickers:
+            if item.source_chat_id is not None:
+                self._require_allowed_chat_id(item.source_chat_id)
+            params_batch.append(
+                (
+                    item.sticker_id,
+                    int(item.document_id),
+                    int(item.access_hash),
+                    bytes(item.file_reference),
+                    item.sticker_set_id,
+                    item.sticker_set_name,
+                    item.sticker_emoji,
+                    item.mime_type,
+                    int(bool(item.animated)),
+                    item.source_chat_id,
+                    item.source_msg_id,
+                    int(item.updated_at),
+                )
+            )
+            if item.sticker_set_id is not None and item.sticker_set_name:
+                set_cache_batch.append(
+                    (int(item.sticker_set_id), item.sticker_set_name, int(item.updated_at))
+                )
+
+        sql = """
+        INSERT INTO stickers (
+            sticker_id, document_id, access_hash, file_reference,
+            sticker_set_id, sticker_set_name, sticker_emoji, mime_type,
+            animated, source_chat_id, source_msg_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(sticker_id) DO UPDATE SET
+            document_id = excluded.document_id,
+            access_hash = excluded.access_hash,
+            file_reference = CASE
+                WHEN length(excluded.file_reference) > 0 THEN excluded.file_reference
+                ELSE stickers.file_reference
+            END,
+            sticker_set_id = COALESCE(excluded.sticker_set_id, stickers.sticker_set_id),
+            sticker_set_name = COALESCE(excluded.sticker_set_name, stickers.sticker_set_name),
+            sticker_emoji = COALESCE(excluded.sticker_emoji, stickers.sticker_emoji),
+            mime_type = COALESCE(excluded.mime_type, stickers.mime_type),
+            animated = excluded.animated,
+            source_chat_id = COALESCE(excluded.source_chat_id, stickers.source_chat_id),
+            source_msg_id = COALESCE(excluded.source_msg_id, stickers.source_msg_id),
+            updated_at = excluded.updated_at
+        """
+
+        async with self._write_lock:
+            await conn.executemany(sql, params_batch)
+            if set_cache_batch:
+                await conn.executemany(
+                    """
+                    INSERT INTO sticker_sets (sticker_set_id, sticker_set_name, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(sticker_set_id) DO UPDATE SET
+                        sticker_set_name = excluded.sticker_set_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    set_cache_batch,
+                )
+            await conn.commit()
+        return len(params_batch)
+
+    async def get_sticker(self, sticker_id: str) -> StickerRecord | None:
+        """Fetch an internal mirrored StickerRecord by opaque sticker_id, or None if absent."""
+        conn = self.connection
+        if not isinstance(sticker_id, str) or not sticker_id.strip():
+            raise ValueError("sticker_id must be a non-empty string")
+        async with conn.execute(
+            "SELECT * FROM stickers WHERE sticker_id = ?",
+            (sticker_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return StickerRecord(
+            sticker_id=row["sticker_id"],
+            document_id=int(row["document_id"]),
+            access_hash=int(row["access_hash"]),
+            file_reference=bytes(row["file_reference"]),
+            sticker_set_id=row["sticker_set_id"],
+            sticker_set_name=row["sticker_set_name"],
+            sticker_emoji=row["sticker_emoji"],
+            mime_type=row["mime_type"],
+            animated=bool(row["animated"]),
+            source_chat_id=row["source_chat_id"],
+            source_msg_id=row["source_msg_id"],
+            updated_at=int(row["updated_at"]),
+        )
+
+    async def get_sticker_set_name(self, sticker_set_id: int) -> str | None:
+        """Return cached sticker_set_name for sticker_set_id from SQLite, or None if uncached."""
+        conn = self.connection
+        validated_id = _validate_int(sticker_set_id, "sticker_set_id")
+        async with conn.execute(
+            "SELECT sticker_set_name FROM sticker_sets WHERE sticker_set_id = ?",
+            (validated_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None and isinstance(row["sticker_set_name"], str) and row["sticker_set_name"]:
+            return row["sticker_set_name"]
+        async with conn.execute(
+            """
+            SELECT sticker_set_name
+            FROM stickers
+            WHERE sticker_set_id = ?
+              AND sticker_set_name IS NOT NULL
+              AND sticker_set_name != ''
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (validated_id,),
+        ) as cur:
+            fallback_row = await cur.fetchone()
+        if (
+            fallback_row is not None
+            and isinstance(fallback_row["sticker_set_name"], str)
+            and fallback_row["sticker_set_name"]
+        ):
+            return fallback_row["sticker_set_name"]
+        return None
+
+    async def cache_sticker_set_name(
+        self,
+        sticker_set_id: int,
+        sticker_set_name: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """Persist a resolved sticker_set_id -> sticker_set_name mapping and backfill NULL sticker rows."""
+        conn = self.connection
+        validated_id = _validate_int(sticker_set_id, "sticker_set_id")
+        if not isinstance(sticker_set_name, str) or not sticker_set_name.strip():
+            raise ValueError("sticker_set_name must be a non-empty string")
+        cleaned_name = sticker_set_name.strip()
+        ts = _resolve_now(now)
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO sticker_sets (sticker_set_id, sticker_set_name, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(sticker_set_id) DO UPDATE SET
+                    sticker_set_name = excluded.sticker_set_name,
+                    updated_at = excluded.updated_at
+                """,
+                (validated_id, cleaned_name, ts),
+            )
+            await conn.execute(
+                """
+                UPDATE stickers
+                SET sticker_set_name = ?
+                WHERE sticker_set_id = ?
+                  AND (sticker_set_name IS NULL OR sticker_set_name = '')
+                """,
+                (cleaned_name, validated_id),
+            )
+            await conn.commit()
+
+    async def _load_sticker_meta_map(
+        self,
+        sticker_ids: Collection[str],
+    ) -> dict[str, tuple[str | None, str | None, bool]]:
+        if not sticker_ids:
+            return {}
+        conn = self.connection
+        unique_ids = sorted({sid for sid in sticker_ids if sid})
+        if not unique_ids:
+            return {}
+        result: dict[str, tuple[str | None, str | None, bool]] = {}
+        chunk_size = 500
+        for idx in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[idx : idx + chunk_size]
+            placeholders = ", ".join("?" for _ in chunk)
+            async with conn.execute(
+                f"""
+                SELECT sticker_id, sticker_set_name, sticker_emoji, animated
+                FROM stickers
+                WHERE sticker_id IN ({placeholders})
+                """,
+                chunk,
+            ) as cur:
+                rows = await cur.fetchall()
+            for row in rows:
+                set_name = row["sticker_set_name"]
+                emoji = row["sticker_emoji"]
+                result[str(row["sticker_id"])] = (
+                    set_name if isinstance(set_name, str) and set_name else None,
+                    emoji if isinstance(emoji, str) and emoji else None,
+                    bool(row["animated"]),
+                )
+        return result
+
+    async def _load_daemon_sent_msg_ids(self, chat_id: int) -> set[int]:
+        conn = self.connection
+        daemon_sent_msg_ids: set[int] = set()
+        async with conn.execute(
+            "SELECT sent_msg_ids_json FROM outbound_jobs WHERE chat_id = ? AND sent_msg_ids_json != '[]'",
+            (chat_id,),
+        ) as cur:
+            job_rows = await cur.fetchall()
+        for job_row in job_rows:
+            try:
+                parsed_ids = json.loads(job_row["sent_msg_ids_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed_ids, list):
+                for mid in parsed_ids:
+                    if isinstance(mid, int) and not isinstance(mid, bool):
+                        daemon_sent_msg_ids.add(mid)
+        return daemon_sent_msg_ids
+
+    async def _load_daemon_reactions(self, chat_id: int) -> set[tuple[int, str]]:
+        conn = self.connection
+        daemon_reactions: set[tuple[int, str]] = set()
+        async with conn.execute(
+            """
+            SELECT payload_json, reply_to_msg_id
+            FROM outbound_jobs
+            WHERE chat_id = ? AND job_type = 'send_reaction' AND status = 'completed'
+            """,
+            (chat_id,),
+        ) as cur:
+            reaction_job_rows = await cur.fetchall()
+        for job_row in reaction_job_rows:
+            raw_payload = job_row["payload_json"]
+            if not raw_payload:
+                continue
+            try:
+                payload_obj = json.loads(raw_payload)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload_obj, dict):
+                continue
+            target_mid = payload_obj.get("msg_id")
+            if target_mid is None:
+                target_mid = job_row["reply_to_msg_id"]
+            emoji = payload_obj.get("emoji")
+            if (
+                isinstance(target_mid, int)
+                and not isinstance(target_mid, bool)
+                and isinstance(emoji, str)
+                and emoji
+            ):
+                daemon_reactions.add((target_mid, emoji))
+        return daemon_reactions
+
     async def count_messages_after(self, chat_id: int, msg_id: int) -> int:
         """Count non-deleted mirrored messages in chat_id with msg_id > msg_id; enforces denylist."""
         conn = self.connection
@@ -2455,8 +2897,9 @@ class SqliteStore:
         now: int | None = None,
         max_candidates: int | None = _STYLE_DEFAULT_CANDIDATES,
         max_prompt_gap_sec: int | None = _STYLE_DEFAULT_PROMPT_GAP_SEC,
+        max_exchange_turns: int | None = _STYLE_DEFAULT_EXCHANGE_TURNS,
     ) -> StyleProfile | None:
-        """Build per-dialog mechanical StyleProfile or return None on cold start (Cadence Protocol v1.7 §4.2, ADR 0005 §3)."""
+        """Build per-dialog mechanical StyleProfile or return None on cold start (Cadence Protocol v1.7 / v1.8 §4.2, ADR 0005 §3)."""
         conn = self.connection
         target_chat_id = self._require_allowed_chat_id(chat_id)
         if lookback_days is None:
@@ -2494,6 +2937,20 @@ class SqliteStore:
                     f"max_prompt_gap_sec must be between {_STYLE_MIN_PROMPT_GAP_SEC} and {_STYLE_MAX_PROMPT_GAP_SEC}"
                 )
 
+        if max_exchange_turns is None:
+            effective_max_exchange_turns = _STYLE_DEFAULT_EXCHANGE_TURNS
+        else:
+            effective_max_exchange_turns = _validate_int(
+                max_exchange_turns, "max_exchange_turns"
+            )
+            if (
+                effective_max_exchange_turns < _STYLE_MIN_EXCHANGE_TURNS
+                or effective_max_exchange_turns > _STYLE_MAX_EXCHANGE_TURNS
+            ):
+                raise ValueError(
+                    f"max_exchange_turns must be between {_STYLE_MIN_EXCHANGE_TURNS} and {_STYLE_MAX_EXCHANGE_TURNS}"
+                )
+
         current_now = _resolve_now(now)
 
         async with conn.execute("PRAGMA table_info(messages)") as cur:
@@ -2513,55 +2970,13 @@ class SqliteStore:
             "reactions_json" if has_reactions_json else "NULL AS reactions_json"
         )
 
-        daemon_sent_msg_ids: set[int] = set()
-        async with conn.execute(
-            "SELECT sent_msg_ids_json FROM outbound_jobs WHERE chat_id = ? AND sent_msg_ids_json != '[]'",
-            (target_chat_id,),
-        ) as cur:
-            job_rows = await cur.fetchall()
-        for job_row in job_rows:
-            try:
-                parsed_ids = json.loads(job_row["sent_msg_ids_json"])
-            except (TypeError, json.JSONDecodeError):
-                continue
-            if isinstance(parsed_ids, list):
-                for mid in parsed_ids:
-                    if isinstance(mid, int) and not isinstance(mid, bool):
-                        daemon_sent_msg_ids.add(mid)
+        daemon_sent_msg_ids = await self._load_daemon_sent_msg_ids(target_chat_id)
         daemon_ids_json = json.dumps(sorted(daemon_sent_msg_ids))
-
-        daemon_reactions: set[tuple[int, str]] = set()
-        if has_reactions_json:
-            async with conn.execute(
-                """
-                SELECT payload_json, reply_to_msg_id
-                FROM outbound_jobs
-                WHERE chat_id = ? AND job_type = 'send_reaction' AND status = 'completed'
-                """,
-                (target_chat_id,),
-            ) as cur:
-                reaction_job_rows = await cur.fetchall()
-            for job_row in reaction_job_rows:
-                raw_payload = job_row["payload_json"]
-                if not raw_payload:
-                    continue
-                try:
-                    payload_obj = json.loads(raw_payload)
-                except (TypeError, json.JSONDecodeError):
-                    continue
-                if not isinstance(payload_obj, dict):
-                    continue
-                target_mid = payload_obj.get("msg_id")
-                if target_mid is None:
-                    target_mid = job_row["reply_to_msg_id"]
-                emoji = payload_obj.get("emoji")
-                if (
-                    isinstance(target_mid, int)
-                    and not isinstance(target_mid, bool)
-                    and isinstance(emoji, str)
-                    and emoji
-                ):
-                    daemon_reactions.add((target_mid, emoji))
+        daemon_reactions = (
+            await self._load_daemon_reactions(target_chat_id)
+            if has_reactions_json
+            else set()
+        )
 
         async def _load_window(
             cutoff_ts: int,
@@ -2647,12 +3062,19 @@ class SqliteStore:
                 window_dialog_rows = await cur.fetchall()
 
             dialog_rows = [*reversed(leading_rows_desc), *window_dialog_rows]
+            sticker_ids_in_dialog: set[str] = set()
+            for row in dialog_rows:
+                _, sid, _, _ = _parse_sticker_meta_fields(row["media_meta_json"])
+                if sid is not None:
+                    sticker_ids_in_dialog.add(sid)
+            sticker_meta_map = await self._load_sticker_meta_map(sticker_ids_in_dialog)
             turns = _segment_candidate_turns(
                 dialog_rows,
                 authentic_owner_text_ids,
                 daemon_sent_msg_ids=daemon_sent_msg_ids,
                 daemon_reactions=daemon_reactions,
                 max_prompt_gap_sec=effective_max_prompt_gap_sec,
+                sticker_meta_map=sticker_meta_map,
             )
             return turns, owner_rows
 
@@ -2731,8 +3153,13 @@ class SqliteStore:
             total_owner_messages=len(owner_rows),
             reaction_rate=reaction_rate,
         )
-        candidates = _select_style_candidates(
+        widened_turns = _widen_candidate_turns(
             segmented_turns,
+            max_exchange_turns=effective_max_exchange_turns,
+            max_prompt_gap_sec=effective_max_prompt_gap_sec,
+        )
+        candidates = _select_style_candidates(
+            widened_turns,
             max_candidates=effective_max_candidates,
         )
         return StyleProfile(
@@ -2742,6 +3169,288 @@ class SqliteStore:
             top_reactions=top_reactions,
             metrics=metrics,
             candidates=candidates,
+        )
+
+    async def get_sticker_emoji_context(
+        self,
+        chat_id: int,
+        *,
+        lookback_days: int | None = _STICKER_CTX_DEFAULT_LOOKBACK_DAYS,
+        max_stickers: int = _STICKER_CTX_DEFAULT_STICKERS,
+        max_emojis: int = _STICKER_CTX_DEFAULT_EMOJIS,
+        samples_per_item: int = _STICKER_CTX_DEFAULT_SAMPLES,
+        context_messages_before: int = _STICKER_CTX_DEFAULT_CONTEXT_BEFORE,
+        now: int | None = None,
+    ) -> StickerEmojiContextResponse:
+        """Return entity-grouped authentic owner sticker and recurring inline-emoji usage with context windows (Cadence Protocol v1.8 §4.2, §5)."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        if target_chat_id <= 0:
+            raise ValueError("chat_id must be a positive integer")
+
+        if lookback_days is None:
+            validated_days = _STICKER_CTX_DEFAULT_LOOKBACK_DAYS
+        else:
+            validated_days = _validate_int(lookback_days, "lookback_days")
+            if (
+                validated_days < _STICKER_CTX_MIN_LOOKBACK_DAYS
+                or validated_days > _STICKER_CTX_MAX_LOOKBACK_DAYS
+            ):
+                raise ValueError(
+                    f"lookback_days must be between {_STICKER_CTX_MIN_LOOKBACK_DAYS} and {_STICKER_CTX_MAX_LOOKBACK_DAYS}"
+                )
+
+        validated_max_stickers = _validate_int(max_stickers, "max_stickers")
+        if (
+            validated_max_stickers < _STICKER_CTX_MIN_STICKERS
+            or validated_max_stickers > _STICKER_CTX_MAX_STICKERS
+        ):
+            raise ValueError(
+                f"max_stickers must be between {_STICKER_CTX_MIN_STICKERS} and {_STICKER_CTX_MAX_STICKERS}"
+            )
+
+        validated_max_emojis = _validate_int(max_emojis, "max_emojis")
+        if (
+            validated_max_emojis < _STICKER_CTX_MIN_EMOJIS
+            or validated_max_emojis > _STICKER_CTX_MAX_EMOJIS
+        ):
+            raise ValueError(
+                f"max_emojis must be between {_STICKER_CTX_MIN_EMOJIS} and {_STICKER_CTX_MAX_EMOJIS}"
+            )
+
+        validated_samples = _validate_int(samples_per_item, "samples_per_item")
+        if (
+            validated_samples < _STICKER_CTX_MIN_SAMPLES
+            or validated_samples > _STICKER_CTX_MAX_SAMPLES
+        ):
+            raise ValueError(
+                f"samples_per_item must be between {_STICKER_CTX_MIN_SAMPLES} and {_STICKER_CTX_MAX_SAMPLES}"
+            )
+
+        validated_context_before = _validate_int(
+            context_messages_before, "context_messages_before"
+        )
+        if (
+            validated_context_before < _STICKER_CTX_MIN_CONTEXT_BEFORE
+            or validated_context_before > _STICKER_CTX_MAX_CONTEXT_BEFORE
+        ):
+            raise ValueError(
+                f"context_messages_before must be between {_STICKER_CTX_MIN_CONTEXT_BEFORE} and {_STICKER_CTX_MAX_CONTEXT_BEFORE}"
+            )
+
+        current_now = _resolve_now(now)
+        cutoff_ts = current_now - (validated_days * 86400)
+
+        async with conn.execute("PRAGMA table_info(messages)") as cur:
+            message_cols = {row["name"] for row in await cur.fetchall()}
+        has_deleted_at = "deleted_at" in message_cols
+        has_reactions_json = "reactions_json" in message_cols
+        has_media_meta_json = "media_meta_json" in message_cols
+        has_reply_to_msg_id = "reply_to_msg_id" in message_cols
+        deleted_clause = "AND deleted_at IS NULL" if has_deleted_at else ""
+        media_meta_col = (
+            "media_meta_json" if has_media_meta_json else "NULL AS media_meta_json"
+        )
+        reply_to_col = (
+            "reply_to_msg_id" if has_reply_to_msg_id else "NULL AS reply_to_msg_id"
+        )
+        reactions_col = (
+            "reactions_json" if has_reactions_json else "NULL AS reactions_json"
+        )
+
+        daemon_sent_msg_ids = await self._load_daemon_sent_msg_ids(target_chat_id)
+        daemon_ids_json = json.dumps(sorted(daemon_sent_msg_ids))
+        daemon_reactions = (
+            await self._load_daemon_reactions(target_chat_id)
+            if has_reactions_json
+            else set()
+        )
+
+        async with conn.execute(
+            f"""
+            SELECT msg_id, is_outgoing, origin, text, media_type,
+                   {media_meta_col}, {reply_to_col}, timestamp, {reactions_col}
+            FROM messages
+            WHERE chat_id = ?
+              AND timestamp >= ?
+              {deleted_clause}
+              AND is_outgoing = 1
+              AND (
+                  origin = 'human'
+                  OR (
+                      origin = 'unknown'
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM json_each(?) AS d
+                          WHERE d.value = messages.msg_id
+                      )
+                  )
+              )
+            ORDER BY timestamp ASC, msg_id ASC
+            """,
+            (target_chat_id, cutoff_ts, daemon_ids_json),
+        ) as cur:
+            owner_rows = await cur.fetchall()
+
+        if not owner_rows:
+            return StickerEmojiContextResponse(
+                chat_id=target_chat_id,
+                sample_size_sticker_msgs=0,
+                latest_owner_msg_id=None,
+                stickers=[],
+                emojis=[],
+            )
+
+        latest_owner_msg_id = max(int(row["msg_id"]) for row in owner_rows)
+        sample_size_sticker_msgs = sum(
+            1 for row in owner_rows if row["media_type"] == "sticker"
+        )
+
+        sticker_groups: dict[str, list[aiosqlite.Row]] = {}
+        emoji_groups: dict[str, list[aiosqlite.Row]] = {}
+        sticker_ids_seen: set[str] = set()
+
+        for row in owner_rows:
+            if row["media_type"] == "sticker":
+                _, sid, _, _ = _parse_sticker_meta_fields(row["media_meta_json"])
+                if sid is not None:
+                    sticker_ids_seen.add(sid)
+                    sticker_groups.setdefault(sid, []).append(row)
+            text = row["text"]
+            if isinstance(text, str) and text.strip():
+                for emoji in dict.fromkeys(_extract_emojis(text)):
+                    emoji_groups.setdefault(emoji, []).append(row)
+
+        ranked_stickers = sorted(
+            sticker_groups.items(),
+            key=lambda kv: (
+                -len(kv[1]),
+                -int(kv[1][-1]["timestamp"]),
+                -int(kv[1][-1]["msg_id"]),
+                kv[0],
+            ),
+        )[:validated_max_stickers]
+
+        # Recurring inline owner emojis match StyleProfile top_emojis threshold (>= 2 messages).
+        ranked_emojis = sorted(
+            ((emoji, rows) for emoji, rows in emoji_groups.items() if len(rows) >= 2),
+            key=lambda kv: (
+                -len(kv[1]),
+                -int(kv[1][-1]["timestamp"]),
+                -int(kv[1][-1]["msg_id"]),
+                kv[0],
+            ),
+        )[:validated_max_emojis]
+
+        selected_target_rows: dict[int, aiosqlite.Row] = {}
+        for _, rows in ranked_stickers:
+            for target_row in rows[-validated_samples:]:
+                selected_target_rows[int(target_row["msg_id"])] = target_row
+        for _, rows in ranked_emojis:
+            for target_row in rows[-validated_samples:]:
+                selected_target_rows[int(target_row["msg_id"])] = target_row
+
+        preceding_by_target: dict[int, list[aiosqlite.Row]] = {}
+        if validated_context_before > 0:
+            for target_msg_id, target_row in selected_target_rows.items():
+                target_ts = int(target_row["timestamp"])
+                async with conn.execute(
+                    f"""
+                    SELECT msg_id, is_outgoing, origin, text, media_type,
+                           {media_meta_col}, {reply_to_col}, timestamp, {reactions_col}
+                    FROM messages
+                    WHERE chat_id = ?
+                      {deleted_clause}
+                      AND (timestamp < ? OR (timestamp = ? AND msg_id < ?))
+                    ORDER BY timestamp DESC, msg_id DESC
+                    LIMIT ?
+                    """,
+                    (
+                        target_chat_id,
+                        target_ts,
+                        target_ts,
+                        target_msg_id,
+                        validated_context_before,
+                    ),
+                ) as cur:
+                    before_desc = await cur.fetchall()
+                before_asc = list(reversed(before_desc))
+                for brow in before_asc:
+                    _, bsid, _, _ = _parse_sticker_meta_fields(brow["media_meta_json"])
+                    if bsid is not None:
+                        sticker_ids_seen.add(bsid)
+                preceding_by_target[target_msg_id] = before_asc
+
+        sticker_meta_map = await self._load_sticker_meta_map(sticker_ids_seen)
+
+        def _build_sample(target_row: aiosqlite.Row) -> StickerEmojiContextSample:
+            target_mid = int(target_row["msg_id"])
+            ctx_rows = [*preceding_by_target.get(target_mid, ()), target_row]
+            return StickerEmojiContextSample(
+                messages=[
+                    _row_to_style_candidate_message(
+                        r,
+                        daemon_reactions=daemon_reactions,
+                        sticker_meta_map=sticker_meta_map,
+                    )
+                    for r in ctx_rows
+                ]
+            )
+
+        sticker_items: list[StickerContextItem] = []
+        for sid, rows in ranked_stickers:
+            fb_set_name, fb_emoji, fb_animated = sticker_meta_map.get(sid, (None, None, False))
+            resolved_set_name: str | None = None
+            resolved_emoji: str | None = None
+            resolved_animated: bool | None = None
+            for row in reversed(rows):
+                r_emoji, _, r_set_name, r_animated = _parse_sticker_meta_fields(
+                    row["media_meta_json"]
+                )
+                if resolved_set_name is None and r_set_name is not None:
+                    resolved_set_name = r_set_name
+                if resolved_emoji is None and r_emoji is not None:
+                    resolved_emoji = r_emoji
+                if resolved_animated is None and r_animated is not None:
+                    resolved_animated = r_animated
+            if resolved_set_name is None:
+                resolved_set_name = fb_set_name
+            if resolved_emoji is None:
+                resolved_emoji = fb_emoji
+            if resolved_animated is None:
+                resolved_animated = fb_animated
+
+            latest_row = rows[-1]
+            sample_rows = list(reversed(rows[-validated_samples:]))
+            sticker_items.append(
+                StickerContextItem(
+                    sticker_id=sid,
+                    sticker_set_name=resolved_set_name,
+                    sticker_emoji=resolved_emoji,
+                    animated=bool(resolved_animated),
+                    owner_send_count=len(rows),
+                    sample_msg_id=int(latest_row["msg_id"]),
+                    samples=[_build_sample(r) for r in sample_rows],
+                )
+            )
+
+        emoji_items: list[EmojiContextItem] = []
+        for emoji, rows in ranked_emojis:
+            sample_rows = list(reversed(rows[-validated_samples:]))
+            emoji_items.append(
+                EmojiContextItem(
+                    emoji=emoji,
+                    owner_send_count=len(rows),
+                    samples=[_build_sample(r) for r in sample_rows],
+                )
+            )
+
+        return StickerEmojiContextResponse(
+            chat_id=target_chat_id,
+            sample_size_sticker_msgs=sample_size_sticker_msgs,
+            latest_owner_msg_id=latest_owner_msg_id,
+            stickers=sticker_items,
+            emojis=emoji_items,
         )
 
     async def get_pacing_history(
