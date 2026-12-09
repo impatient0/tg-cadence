@@ -9,9 +9,9 @@ description: Canonical Cadence Protocol v1 wire specification between Envoy and 
 > messenger transport servers (with `tg-cadence` as the `v1` reference implementation) implement it.
 > Copies vendored into connector repositories should mirror Envoy's copy verbatim and track the source commit via the header comment below.
 
-<!-- cadence-protocol-version: 1.7 -->
+<!-- cadence-protocol-version: 1.8 -->
 <!-- canonical-source: envoy -->
-<!-- synced-from: envoy@95813df -->
+<!-- synced-from: envoy@9cdc89e -->
 
 ## 1. Overview & Roles
 
@@ -45,7 +45,7 @@ A `v1` connector exposes four HTTP surfaces on its private internal base URL (fo
 2. **Scope violation** (wrong `mode`, multi-chat or wildcard token sent to `/mcp/dialog` or `/media/dialog/{msg_id}`, denylisted `chat_id`, or `chat_id` outside configured `ALLOWED_CHAT_IDS`):
    return HTTP `403 Forbidden`.
 3. **Mechanical write enforcement:**
-   every daemon outbound write tool (`send_message`, `send_reaction`, `edit_message`, `delete_message`, `mark_as_read`) MUST require **all** of:
+   every daemon outbound write tool (`send_message`, `send_reaction`, `send_sticker`, `edit_message`, `delete_message`, `mark_as_read`) MUST require **all** of:
    token `mode in {"rw", "control"}`, `!READ_ONLY_MODE`, chat visibility (non-denylisted and within `ALLOWED_CHAT_IDS` when configured), contact row present in mirror, and `!human_active_in_chat_recently`.
    The explicit control-surface `send_human_message` tool (`v1.5`) MUST require token `mode == "control"`, `!READ_ONLY_MODE`, chat visibility (non-denylisted and within `ALLOWED_CHAT_IDS` when configured), and contact row present in mirror, and MUST NOT block on `human_active_in_chat_recently` because the call represents direct owner intent.
 4. **Zero implicit read receipts:**
@@ -239,7 +239,8 @@ Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact
 | :--- | :--- | :--- | :--- |
 | `get_inbox_status` | `limit` (int, default `20`), `cursor` (str, opt), `unread_only` (bool, default `false`), `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `include_preview` (bool, default `true`), `preview_chars` (int, default `120`), `volume_window_days` (int `1..90`, opt, `v1.5`) | `InboxStatusResponse` | Cursor-paginated summary of visible private dialogs plus global owner presence; when `volume_window_days` is provided, populates `volume_chars` and `volume_min_msg_id` per dialog over `[now - window, now]`. |
 | `read_chat` | `chat_id` (int, req), `limit` (int, default `30`), `before_msg_id` (int, opt), `around_msg_id` (int, opt), `after_msg_id` (int, opt) | `ReadChatResponse` | Reads ordered messages without sending read receipts. |
-| `get_style_profile` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_candidates` (int `1..100`, opt, default `40`, `v1.7`), `max_prompt_gap_sec` (int `60..86400`, opt, default `1800`, `v1.7`) | `StyleProfile \| null` | (`v1.7`) Returns per-dialog authentic owner `metrics`, `latest_owner_msg_id`, `top_emojis`, `top_reactions`, and gap-bounded multi-turn `candidates` snippets (retiring legacy `descriptors` and `sample_turns`) or `null` on cold start; omitted from `/mcp/dialog` and `read_chat`. |
+| `get_style_profile` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_candidates` (int `1..100`, opt, default `40`, `v1.7`), `max_prompt_gap_sec` (int `60..86400`, opt, default `1800`, `v1.7`), `max_exchange_turns` (int `1..12`, opt, default `6`, `v1.8`) | `StyleProfile \| null` | (`v1.7` / `v1.8`) Returns per-dialog authentic owner `metrics`, `latest_owner_msg_id`, `top_emojis`, `top_reactions`, and gap-bounded multi-turn `candidates` snippets widened up to `max_exchange_turns` alternating turns (retiring legacy `descriptors` and `sample_turns`) or `null` on cold start; omitted from `/mcp/dialog` and `read_chat`. |
+| `get_sticker_emoji_context` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_stickers` (int `1..50`, opt, default `15`), `max_emojis` (int `1..30`, opt, default `10`), `samples_per_item` (int `1..10`, opt, default `3`), `context_messages_before` (int `0..10`, opt, default `4`) | `StickerEmojiContextResponse` | (`v1.8`) Returns entity-grouped authentic owner sticker and recurring inline-emoji usage occurrences with surrounding context messages for Envoy's per-chat pragmatics curator; strictly excludes `origin = "daemon"` and deleted rows; omitted from `/mcp/dialog` and `/mcp`. |
 | `get_pacing_history` | `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `until` (int epoch sec, opt), `max_chats` (int, default `25`, max `100`), `max_messages_per_chat` (int, default `500`, max `2000`), `max_total_messages` (int, default `10000`, max `25000`) | `PacingHistoryResponse` | (`v1.4`) Returns bounded, privacy-safe chronological timing history (`msg_id`, `is_outgoing`, `origin`, `timestamp`, `char_len`, `ends_with_question`, zero plaintext bodies) for Envoy's pacing curve workbench; omitted from `/mcp/dialog` and `/mcp`. |
 
 #### `get_pacing_history` Invariants (`v1.4`)
@@ -261,18 +262,28 @@ Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact
 - **Structural fields without plaintext:**
   `char_len` is `len(text)` (`0` when `text` is `NULL`/empty), and `ends_with_question` is `true` iff `text` is non-empty and ends with `"?"` or `"？"` after stripping trailing whitespace.
 
-#### `get_style_profile` Invariants (`v1.7`)
+#### `get_style_profile` Invariants (`v1.7` / `v1.8`)
 
 - **Strictly mechanical extraction & zero MTProto I/O:**
   reads strictly from the local SQLite mirror (`messages` and `outbound_jobs`) without triggering Telegram network calls or read receipts, and emits zero English prompt prose (retiring `descriptors` and `sample_turns` in `v1.7`; Envoy owns prompt wording and LLM curation).
 - **Visibility fuses & validation bounds:**
-  enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`, and rejects out-of-range `lookback_days` (`1..365`), `max_candidates` (`1..100`), or `max_prompt_gap_sec` (`60..86400`) with an MCP tool error.
+  enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`, and rejects out-of-range `lookback_days` (`1..365`), `max_candidates` (`1..100`), `max_prompt_gap_sec` (`60..86400`), or `max_exchange_turns` (`1..12`) with an MCP tool error.
 - **Authentic owner hygiene:**
   excludes `deleted_at IS NOT NULL`, `origin = "daemon"`, and legacy outgoing `origin = "unknown"` rows listed in `outbound_jobs.sent_msg_ids_json` from both owner `metrics` and candidate snippets;
   returns `null` when fewer than the connector's minimum authentic owner turns exist in the lookback window.
-- **Gap-bounded multi-turn candidate snippets:**
-  groups consecutive authentic owner bubbles (`< 60s` intra-turn gap) into turns and attaches the full preceding peer burst ONLY when the gap from the last preceding peer message to the owner's first bubble is `<= max_prompt_gap_sec` (default `1800s`), preventing cross-topic pairings across multi-hour silences;
-  each snippet preserves `msg_id`, `role` (`"peer"` | `"owner"`), `timestamp`, `text`, `reply_to_msg_id`, `media_type`, `sticker_emoji`, and `reactions`, tags `kind` (`"reply"` | `"owner_initiated"` | `"quote_reply"` | `"reaction_or_short"`), and stratifies up to `max_candidates` across recency, multi-bubble replies, owner-initiated openers, and authentic quote-reply turns (`reply_to_msg_id != null`).
+- **Gap-bounded multi-turn candidate snippets (`v1.8`):**
+  groups consecutive authentic owner bubbles (`< 60s` intra-turn gap) into turns and widens reply snippets up to `max_exchange_turns` contiguous alternating peer↔owner turns (each consecutive turn gap `<= max_prompt_gap_sec`, default `1800s`, capped at a `30`-message safety ceiling per candidate), avoiding overlapping owner turns across distinct candidates;
+  each snippet message preserves `msg_id`, `role` (`"peer"` | `"owner"`), `timestamp`, `text`, `reply_to_msg_id`, `media_type`, `sticker_emoji`, optional `v1.8` `sticker_id` / `sticker_set_name` / `sticker_animated`, and `reactions`, tags `kind` (`"reply"` | `"owner_initiated"` | `"quote_reply"` | `"reaction_or_short"`), and stratifies up to `max_candidates` across recency, multi-bubble replies, owner-initiated openers, and authentic quote-reply turns (`reply_to_msg_id != null`).
+
+#### `get_sticker_emoji_context` Invariants (`v1.8`)
+
+- **Strictly mechanical & zero MTProto I/O:**
+  reads strictly from the local SQLite mirror (`messages`, `outbound_jobs`, and the connector's internal sticker metadata table) without triggering Telegram network calls or read receipts.
+- **Visibility fuses & validation bounds:**
+  enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`, and rejects out-of-range `lookback_days` (`1..365`), `max_stickers` (`1..50`), `max_emojis` (`1..30`), `samples_per_item` (`1..10`), or `context_messages_before` (`0..10`) with an MCP tool error.
+- **Authentic owner hygiene & entity grouping:**
+  excludes `deleted_at IS NOT NULL`, `origin = "daemon"`, and legacy `outbound_jobs.sent_msg_ids_json` messages when counting `owner_send_count` or selecting target occurrences;
+  groups owner stickers by opaque stable `sticker_id` (returning top `max_stickers` by frequency/recency with `sticker_set_name`, `sticker_emoji`, `animated`, `owner_send_count`, a representative `sample_msg_id` for media/thumbnail download, and up to `samples_per_item` context windows containing up to `context_messages_before` preceding messages plus the target owner message) and groups recurring inline owner emojis similarly (top `max_emojis` by frequency/recency).
 
 ### 4.3 Isolated Single-Dialog Surface (`/mcp/dialog`)
 
@@ -286,6 +297,7 @@ Presence timing parameters (`hold_in_chat_sec`, `offline_delay_sec`, `patience`,
 | `search_chat_history` | `query` (str, req), `limit` (int, default `10`) | `SearchChatHistoryResponse` | Exposed |
 | `send_message` | `bubbles` (`list[{ text: str, reply_to_msg_id?: int \| null }]`, req, non-empty, `v1.6`), `mark_read` (bool, default `true`), `patience` (float `[0,1]`, opt, runner-injected), `hold_in_chat_sec` (float `>= 0`, opt, runner-injected), `offline_delay_sec` (float `>= 0`, opt, runner-injected), `typing_credit_sec` (float `>= 0`, opt, runner-injected) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only; `bubbles` and `mark_read` only) |
 | `send_reaction` | `msg_id` (int, req), `emoji` (`str \| null`, req), `mark_read` (bool, default `true`), `patience` (float `[0,1]`, opt, runner-injected), `hold_in_chat_sec` (float `>= 0`, opt, runner-injected), `offline_delay_sec` (float `>= 0`, opt, runner-injected) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only; msg_id/emoji/mark_read only) |
+| `send_sticker` | `sticker_id` (str, req, non-blank), `reply_to_msg_id` (int, opt, positive), `mark_read` (bool, default `true`), `patience` (float `[0,1]`, opt, runner-injected), `hold_in_chat_sec` (float `>= 0`, opt, runner-injected), `offline_delay_sec` (float `>= 0`, opt, runner-injected) | `OutboundJobQueuedResponse` | (`v1.8`) Exposed (`autonomous` mode only, dynamically gated by Envoy on a grounded per-chat sticker library; `sticker_id`, `reply_to_msg_id`, and `mark_read` only) |
 | `edit_message` | `msg_id` (int, req), `text` (str, req) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only) |
 | `delete_message` | `msg_id` (int, req) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only) |
 | `mark_as_read` | `up_to_msg_id` (int, req), `hold_in_chat_sec` (float `>= 0`, opt, runner-injected), `offline_delay_sec` (float `>= 0`, opt, runner-injected), `start_typing` (bool, default `false`, runner-injected), `typing_delay_sec` (float `>= 0`, opt, default `0.5`, runner-injected) | `OutboundJobQueuedResponse` | Exposed (`autonomous` mode only; up_to_msg_id only) |
@@ -544,6 +556,96 @@ Messages are returned in chronological order;
 }
 ```
 
+### `StickerEmojiContextResponse` (`get_sticker_emoji_context`, `v1.8`)
+
+```json
+{
+  "chat_id": 1001,
+  "sample_size_sticker_msgs": 18,
+  "latest_owner_msg_id": 862710,
+  "stickers": [
+    {
+      "sticker_id": "AgAD_example_unique_id",
+      "sticker_set_name": "cat_memes_pack",
+      "sticker_emoji": "💀",
+      "animated": true,
+      "owner_send_count": 5,
+      "sample_msg_id": 862701,
+      "samples": [
+        {
+          "messages": [
+            {
+              "msg_id": 862700,
+              "role": "peer",
+              "timestamp": 1796678000,
+              "text": "I deployed straight to prod on Friday",
+              "reply_to_msg_id": null,
+              "media_type": null,
+              "sticker_emoji": null,
+              "sticker_id": null,
+              "sticker_set_name": null,
+              "sticker_animated": null,
+              "reactions": []
+            },
+            {
+              "msg_id": 862701,
+              "role": "owner",
+              "timestamp": 1796678012,
+              "text": null,
+              "reply_to_msg_id": null,
+              "media_type": "sticker",
+              "sticker_emoji": "💀",
+              "sticker_id": "AgAD_example_unique_id",
+              "sticker_set_name": "cat_memes_pack",
+              "sticker_animated": true,
+              "reactions": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "emojis": [
+    {
+      "emoji": "✨",
+      "owner_send_count": 9,
+      "samples": [
+        {
+          "messages": [
+            {
+              "msg_id": 862709,
+              "role": "peer",
+              "timestamp": 1796679000,
+              "text": "the build broke again",
+              "reply_to_msg_id": null,
+              "media_type": null,
+              "sticker_emoji": null,
+              "sticker_id": null,
+              "sticker_set_name": null,
+              "sticker_animated": null,
+              "reactions": []
+            },
+            {
+              "msg_id": 862710,
+              "role": "owner",
+              "timestamp": 1796679015,
+              "text": "love that for us ✨",
+              "reply_to_msg_id": null,
+              "media_type": null,
+              "sticker_emoji": null,
+              "sticker_id": null,
+              "sticker_set_name": null,
+              "sticker_animated": null,
+              "reactions": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
 ### `OutboundJobQueuedResponse`, `OutboundJobRecord`, `LeaveChatResponse`, & `CancelOutboundJobsResponse`
 
 Write tools enqueue work asynchronously and return an immediate receipt:
@@ -614,6 +716,7 @@ When a write tool fails a mechanical or safety check, the connector MUST return 
 | `read_only_mode`, `chat_not_allowed`, `contact_not_found`, `denylisted_chat` | Non-retryable transport safety refusal. |
 | `message_not_found`, `message_already_deleted`, `message_not_daemon_origin`, `mutation_window_expired` | Non-retryable mutation firewall refusal. |
 | `media_unavailable` | Non-retryable media refusal. |
+| `sticker_not_found` | (`v1.8`) Non-retryable refusal when `sticker_id` is not present in the connector's mirrored sticker metadata store. |
 
 ### Outbound Job Statuses & Motor-Delay Boundary
 
@@ -627,7 +730,7 @@ When a write tool fails a mechanical or safety check, the connector MUST return 
     when messages were already marked read (`unread_chars == 0`, e.g., via `early_read_before_llm` or an already-open live viewport), typing begins immediately.
   - When `mark_as_read` is invoked with `start_typing: true` and `hold_in_chat_sec > 0` (used by Envoy on active in-chat `early_read_before_llm` turns), the connector waits `typing_delay_sec` (default `0.5s` when omitted; Envoy injects a char-scaled read/think beat in `v1.3`) before refreshing `typing` while holding the viewport open, seamlessly hands off to the subsequent `send_message` without cancel flicker (cancelling any pending delay if `send_message` arrives earlier), and emits a best-effort typing cancel if the viewport closes via `leave_chat`, `cancel_outbound_jobs`, hold expiry, or `human_takeover` without sending a message.
   - When `send_message` includes `typing_credit_sec > 0` (runner-injected elapsed in-chat LLM time), the connector credits that duration against the first bubble's computed typing duration down to a bounded motor floor (`0.3s`), leaving subsequent bubbles untouched.
-  - When `hold_in_chat_sec > 0` is passed on `send_message`, `send_reaction`, or `mark_as_read`, the connector keeps `in_chat` open (with reactive `0.1–0.3s` live-viewport read acks) starting at exact job completion, bounded by a connector safety ceiling (e.g., `300s`), paused/extended while the peer is actively typing, and preempted immediately by `human_takeover`, `cancel_outbound_jobs`, another chat acquiring viewport focus, or `leave_chat`.
+  - When `hold_in_chat_sec > 0` is passed on `send_message`, `send_reaction`, `send_sticker`, or `mark_as_read`, the connector keeps `in_chat` open (with reactive `0.1–0.3s` live-viewport read acks) starting at exact job completion, bounded by a connector safety ceiling (e.g., `300s`), paused/extended while the peer is actively typing, and preempted immediately by `human_takeover`, `cancel_outbound_jobs`, another chat acquiring viewport focus, or `leave_chat`.
   - When `in_chat` closes and no jobs remain active/queued, offline teardown uses Envoy's `offline_delay_sec` (defaulting to a bounded safety fallback if omitted) and still honors `!owner_active_recently`.
   - **Per-bubble quote-replies (`v1.6`):**
     `send_message` accepts `bubbles: list[{ text: str, reply_to_msg_id?: int | null }]` and sends each bubble `i` as a native quote-reply to `bubbles[i].reply_to_msg_id` when non-null (positive integer), rejecting blank `text` or non-positive `reply_to_msg_id` values;
@@ -679,7 +782,7 @@ Non-2xx responses return JSON `{"error": "<reason>", "detail": "..."}` with:
 
 ### `v1` Normalized `media_type` Values
 
-`photo`, `sticker` (static vs. `.tgs`/`.webm` animated), `voice`, `audio`, `video_note`, `video`, `gif`, `document`.
+`photo`, `sticker` (static `.webp` vs. `.tgs`/`.webm` animated; in `v1.8`, `media_meta` adds optional `sticker_id`, `sticker_set_name`, and `sticker_animated`, and `?thumb_only=true` serves JPEG-transcoded preview thumbnails for animated `.tgs`/`.webm` stickers when available), `voice`, `audio`, `video_note`, `video`, `gif`, `document`.
 Unknown values fall back to the policy's `unknown_media_action`.
 
 ---
