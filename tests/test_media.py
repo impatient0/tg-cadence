@@ -1247,3 +1247,244 @@ async def test_http_and_mcp_media_503_when_adapter_unavailable(tmp_path: Path) -
                 res = await sess.call_tool("get_message_media", {"chat_id": 101, "msg_id": 1})
                 assert res.is_error
                 assert "[media_unavailable]" in res.content[0].text
+
+
+async def test_v18_animated_sticker_thumbnail_selection_and_pillow_transcoding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types as py_types
+
+    clock = FakeClock()
+    settings = _make_settings(tmp_path, media_max_bytes=5000, media_mcp_max_bytes=2000)
+    client = FakeMediaClient(entities={101: _make_user(101, first_name="Alice")})
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=100)
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=1,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="sticker",
+                    media_meta=MediaMetadata(
+                        mime_type="video/webm",
+                        sticker_emoji="💀",
+                        sticker_id="tg_doc_91",
+                        sticker_animated=True,
+                        size_bytes=500,
+                    ),
+                    timestamp=100,
+                    ingested_at=100,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=2,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="sticker",
+                    media_meta=MediaMetadata(
+                        mime_type="application/x-tgsticker",
+                        sticker_emoji="🔥",
+                        sticker_id="tg_doc_92",
+                        sticker_animated=True,
+                        size_bytes=500,
+                    ),
+                    timestamp=101,
+                    ingested_at=101,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=3,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="sticker",
+                    media_meta=MediaMetadata(
+                        mime_type="video/webm",
+                        sticker_emoji="🎉",
+                        sticker_id="tg_doc_93",
+                        sticker_animated=True,
+                        size_bytes=500,
+                    ),
+                    timestamp=102,
+                    ingested_at=102,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=4,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="sticker",
+                    media_meta=MediaMetadata(
+                        mime_type="application/x-tgsticker",
+                        sticker_emoji="✨",
+                        sticker_id="tg_doc_94",
+                        sticker_animated=True,
+                        size_bytes=500,
+                    ),
+                    timestamp=103,
+                    ingested_at=103,
+                ),
+            ]
+        )
+
+        # Msg 1: only PhotoPathSize + video_thumbs (no raster thumb in doc.thumbs) -> 415 media_type_unsupported
+        client.messages[(101, 1)] = _make_document_message(
+            101,
+            1,
+            mime_type="video/webm",
+            size=500,
+            attributes=[types.DocumentAttributeSticker(alt="💀", stickerset=types.InputStickerSetEmpty())],
+            thumbs=[types.PhotoPathSize(type="j", bytes=b"\x01\x02")],
+            video_thumbs=[types.VideoSize(type="u", w=512, h=512, size=9000)],
+        )
+
+        # Msg 2: PhotoPathSize + small PhotoStrippedSize + larger PhotoSize + video_thumbs -> selects largest raster PhotoSize
+        small_stripped = types.PhotoStrippedSize(type="i", bytes=b"\x01\x02\x03")
+        large_raster = types.PhotoSize(type="m", w=128, h=128, size=1200)
+        client.messages[(101, 2)] = _make_document_message(
+            101,
+            2,
+            mime_type="application/x-tgsticker",
+            size=500,
+            attributes=[types.DocumentAttributeSticker(alt="🔥", stickerset=types.InputStickerSetEmpty())],
+            thumbs=[types.PhotoPathSize(type="j", bytes=b"\x01"), small_stripped, large_raster],
+            video_thumbs=[types.VideoSize(type="u", w=512, h=512, size=9000)],
+        )
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBP" + b"\x00" * 16
+        client.thumb_blobs[(101, 2)] = webp_bytes
+
+        # Msg 3: PNG thumbnail
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        client.messages[(101, 3)] = _make_document_message(
+            101,
+            3,
+            mime_type="video/webm",
+            size=500,
+            attributes=[types.DocumentAttributeSticker(alt="🎉", stickerset=types.InputStickerSetEmpty())],
+            thumbs=[types.PhotoSize(type="m", w=128, h=128, size=800)],
+        )
+        client.thumb_blobs[(101, 3)] = png_bytes
+
+        # Msg 4: Already JPEG thumbnail
+        jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+        client.messages[(101, 4)] = _make_document_message(
+            101,
+            4,
+            mime_type="application/x-tgsticker",
+            size=500,
+            attributes=[types.DocumentAttributeSticker(alt="✨", stickerset=types.InputStickerSetEmpty())],
+            thumbs=[types.PhotoSize(type="m", w=128, h=128, size=800)],
+        )
+        client.thumb_blobs[(101, 4)] = jpeg_bytes
+
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            app = create_asgi_app(settings, store, adapter=adapter)
+            single_101 = mint_dialog_token(MCP_SECRET, 101, mode="ro")
+
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as http:
+                    # 1. No raster thumbnail (even when video_thumbs exists) -> 415 media_type_unsupported
+                    r_no_raster = await http.get(
+                        "/media/dialog/1?thumb_only=true",
+                        headers={"Authorization": f"Bearer {single_101}"},
+                    )
+                    assert r_no_raster.status_code == 415
+                    assert r_no_raster.json()["error"] == "media_type_unsupported"
+
+                    # 2. When Pillow is absent, fall back gracefully to raw raster bytes with sniffed Content-Type
+                    monkeypatch.setitem(sys.modules, "PIL", None)
+                    monkeypatch.setitem(sys.modules, "PIL.Image", None)
+                    r_webp_fallback = await http.get(
+                        "/media/dialog/2?thumb_only=true",
+                        headers={"Authorization": f"Bearer {single_101}"},
+                    )
+                    assert r_webp_fallback.status_code == 200
+                    assert r_webp_fallback.headers["content-type"] == "image/webp"
+                    assert r_webp_fallback.headers["x-tg-cadence-media-type"] == "sticker"
+                    assert r_webp_fallback.headers["x-tg-cadence-thumb"] == "true"
+                    assert r_webp_fallback.content == webp_bytes
+                    assert client.download_media_calls[-1]["thumb"] == large_raster
+
+                    r_png_fallback = await http.get(
+                        "/media/dialog/3?thumb_only=true",
+                        headers={"Authorization": f"Bearer {single_101}"},
+                    )
+                    assert r_png_fallback.status_code == 200
+                    assert r_png_fallback.headers["content-type"] == "image/png"
+                    assert r_png_fallback.content == png_bytes
+
+                    # Clear disk cache before testing Pillow-enabled transcoding
+                    for p in settings.resolved_media_cache_dir().iterdir():
+                        p.unlink()
+
+                    # 3. When Pillow is installed, WebP/PNG thumbnails transcode to image/jpeg
+                    transcoded_jpeg = b"\xff\xd8\xff\xe0transcoded-jpeg\xff\xd9"
+
+                    class _FakePilImageObj:
+                        mode = "RGBA"
+                        size = (128, 128)
+                        info: dict[str, Any] = {}
+
+                        def __enter__(self) -> _FakePilImageObj:
+                            return self
+
+                        def __exit__(self, *args: Any) -> None:
+                            return None
+
+                        def convert(self, mode: str) -> _FakePilImageObj:
+                            return self
+
+                        def split(self) -> tuple[Any, Any, Any, Any]:
+                            return (None, None, None, self)
+
+                        def paste(self, im: Any, mask: Any = None) -> None:
+                            return None
+
+                        def save(self, fp: Any, *, format: str, quality: int = 85) -> None:
+                            assert format == "JPEG"
+                            fp.write(transcoded_jpeg)
+
+                    fake_pil_image_mod = py_types.SimpleNamespace(
+                        open=lambda _fp: _FakePilImageObj(),
+                        new=lambda _mode, _size, _color: _FakePilImageObj(),
+                    )
+                    fake_pil_pkg = py_types.ModuleType("PIL")
+                    fake_pil_pkg.Image = fake_pil_image_mod  # type: ignore[attr-defined]
+                    monkeypatch.setitem(sys.modules, "PIL", fake_pil_pkg)
+                    monkeypatch.setitem(sys.modules, "PIL.Image", fake_pil_image_mod)
+
+                    r_webp_jpg = await http.get(
+                        "/media/dialog/2?thumb_only=true",
+                        headers={"Authorization": f"Bearer {single_101}"},
+                    )
+                    assert r_webp_jpg.status_code == 200
+                    assert r_webp_jpg.headers["content-type"] == "image/jpeg"
+                    assert r_webp_jpg.headers["x-tg-cadence-media-type"] == "sticker"
+                    assert r_webp_jpg.headers["x-tg-cadence-thumb"] == "true"
+                    assert r_webp_jpg.content == transcoded_jpeg
+
+                    # 4. Already-JPEG thumbnail returns verbatim without transcoding
+                    r_jpg = await http.get(
+                        "/media/dialog/4?thumb_only=true",
+                        headers={"Authorization": f"Bearer {single_101}"},
+                    )
+                    assert r_jpg.status_code == 200
+                    assert r_jpg.headers["content-type"] == "image/jpeg"
+                    assert r_jpg.content == jpeg_bytes

@@ -31,9 +31,11 @@ from tg_cadence.humanizer import Humanizer
 from tg_cadence.mcp_server import create_asgi_app
 from tg_cadence.models import (
     IMMUTABLE_DENYLIST_CHAT_IDS,
+    MediaMetadata,
     MessageRecord,
     OutboundBubble,
     OutboundJobRecord,
+    StickerRecord,
 )
 from tg_cadence.tg_client import TelegramAdapter
 from tg_cadence.webhook import WebhookDispatcher
@@ -547,6 +549,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                     assert "pause_autonomy" not in by_name
                     assert "update_contact" not in by_name
                     assert "get_pacing_history" not in by_name
+                    assert "get_sticker_emoji_context" not in by_name
                     inbox_props = by_name["get_inbox_status"].input_schema["properties"]
                     assert "tags" not in inbox_props
                     assert "include_ignored" not in inbox_props
@@ -602,6 +605,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                     "get_style_profile",
                     "get_message_media",
                     "get_pacing_history",
+                    "get_sticker_emoji_context",
                 }
                 for forbidden_ro in (
                     "send_message",
@@ -640,6 +644,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                 assert "get_inbox_status" not in by_name_dlg
                 assert "get_style_profile" not in by_name_dlg
                 assert "get_pacing_history" not in by_name_dlg
+                assert "get_sticker_emoji_context" not in by_name_dlg
                 assert "update_contact" not in by_name_dlg
                 assert "pause_autonomy" not in by_name_dlg
                 assert "mint_dialog_token" not in by_name_dlg
@@ -3198,7 +3203,13 @@ async def test_mcp_get_style_profile_v17_args_validation_and_surfaces(
                 async with _open_mcp_session(app, surface, wild_ro) as sess:
                     tools = {t.name: t for t in (await sess.list_tools()).tools}
                     props = tools["get_style_profile"].input_schema["properties"]
-                    assert {"chat_id", "lookback_days", "max_candidates", "max_prompt_gap_sec"} <= set(props)
+                    assert {
+                        "chat_id",
+                        "lookback_days",
+                        "max_candidates",
+                        "max_prompt_gap_sec",
+                        "max_exchange_turns",
+                    } <= set(props)
                     assert "max_samples" not in props
 
                     default_res = await sess.call_tool("get_style_profile", {"chat_id": 101})
@@ -3214,7 +3225,13 @@ async def test_mcp_get_style_profile_v17_args_validation_and_surfaces(
 
                     res_30d = await sess.call_tool(
                         "get_style_profile",
-                        {"chat_id": 101, "lookback_days": 30, "max_candidates": 5, "max_prompt_gap_sec": 60},
+                        {
+                            "chat_id": 101,
+                            "lookback_days": 30,
+                            "max_candidates": 5,
+                            "max_prompt_gap_sec": 60,
+                            "max_exchange_turns": 1,
+                        },
                     )
                     assert not res_30d.is_error
                     p30 = res_30d.structured_content["result"]
@@ -3229,6 +3246,7 @@ async def test_mcp_get_style_profile_v17_args_validation_and_surfaces(
                             "lookback_days": None,
                             "max_candidates": None,
                             "max_prompt_gap_sec": None,
+                            "max_exchange_turns": None,
                         },
                     )
                     assert not res_nulls.is_error
@@ -3245,6 +3263,10 @@ async def test_mcp_get_style_profile_v17_args_validation_and_surfaces(
                         {"chat_id": 101, "max_prompt_gap_sec": 59},
                         {"chat_id": 101, "max_prompt_gap_sec": 86401},
                         {"chat_id": 101, "max_prompt_gap_sec": False},
+                        {"chat_id": 101, "max_exchange_turns": 0},
+                        {"chat_id": 101, "max_exchange_turns": 13},
+                        {"chat_id": 101, "max_exchange_turns": True},
+                        {"chat_id": 101, "max_exchange_turns": False},
                     ):
                         err_res = await sess.call_tool("get_style_profile", bad_args)
                         assert err_res.is_error, f"Expected error for {bad_args}"
@@ -4633,3 +4655,177 @@ async def test_v16_mcp_per_bubble_send_message_and_read_chat_human_takeover_unti
                         for res in (r_exp_ro, r_exp_dlg):
                             assert res.structured_content["human_active_in_chat_recently"] is False
                             assert res.structured_content["human_takeover_until"] is None
+
+
+async def test_mcp_ro_get_sticker_emoji_context_end_to_end(tmp_path: Path) -> None:
+    """Verify /mcp/ro get_sticker_emoji_context: surface isolation, zero MTProto/read receipts, fuses, bounds, and hygiene."""
+    settings = _make_settings(
+        tmp_path,
+        denylisted_chat_ids=[202],
+        allowed_chat_ids=[101, 102, 202],
+    )
+
+    class _SpyNoIoAdapter:
+        owner_user_id = OWNER_ID
+
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"get_sticker_emoji_context must not touch adapter.{name}")
+
+    spy_adapter = _SpyNoIoAdapter()
+    now_ts = int(time.time())
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=now_ts)
+        await store.upsert_contact(102, display_name="Bob", now=now_ts)
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_cat",
+                document_id=777111,
+                access_hash=888222,
+                file_reference=b"secret-file-ref",
+                sticker_set_id=42,
+                sticker_set_name="cat_memes_pack",
+                sticker_emoji="💀",
+                mime_type="application/x-tgsticker",
+                animated=True,
+                source_chat_id=101,
+                source_msg_id=2,
+                updated_at=now_ts,
+            )
+        )
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=1,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="deployed straight to prod",
+                    timestamp=now_ts - 400,
+                    ingested_at=now_ts - 400,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=2,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="human",
+                    media_type="sticker",
+                    media_meta=MediaMetadata(
+                        sticker_id="tg_doc_cat",
+                        sticker_set_name="cat_memes_pack",
+                        sticker_emoji="💀",
+                        sticker_animated=True,
+                    ),
+                    timestamp=now_ts - 390,
+                    ingested_at=now_ts - 390,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=3,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="daemon",
+                    media_type="sticker",
+                    media_meta=MediaMetadata(sticker_id="tg_doc_cat"),
+                    timestamp=now_ts - 380,
+                    ingested_at=now_ts - 380,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=4,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="human",
+                    text="love that ✨",
+                    timestamp=now_ts - 200,
+                    ingested_at=now_ts - 200,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=5,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="human",
+                    text="really ✨",
+                    timestamp=now_ts - 100,
+                    ingested_at=now_ts - 100,
+                ),
+            ]
+        )
+
+        app = create_asgi_app(settings, store, adapter=spy_adapter)  # type: ignore[arg-type]
+        wild_ro = mint_token(MCP_SECRET, "*", "ro")
+        scoped_ro = mint_token(MCP_SECRET, [101], "ro")
+        dialog_rw = mint_dialog_token(MCP_SECRET, 101, mode="rw")
+
+        async with app.router.lifespan_context(app):
+            # Omitted from /mcp and /mcp/dialog
+            async with _open_mcp_session(app, "/mcp", wild_ro) as sess_ctrl:
+                ctrl_tools = {t.name for t in (await sess_ctrl.list_tools()).tools}
+                assert "get_sticker_emoji_context" not in ctrl_tools
+            async with _open_mcp_session(app, "/mcp/dialog", dialog_rw) as sess_dlg:
+                dlg_tools = {t.name for t in (await sess_dlg.list_tools()).tools}
+                assert "get_sticker_emoji_context" not in dlg_tools
+
+            async with _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro:
+                res = await sess_ro.call_tool("get_sticker_emoji_context", {"chat_id": 101})
+                assert not res.is_error
+                raw_text = res.content[0].text
+                for secret in ("document_id", "access_hash", "file_reference", "secret-file-ref"):
+                    assert secret not in raw_text
+
+                payload = res.structured_content
+                assert payload["chat_id"] == 101
+                assert payload["sample_size_sticker_msgs"] == 1
+                assert payload["latest_owner_msg_id"] == 5
+                assert len(payload["stickers"]) == 1
+                assert payload["stickers"][0]["sticker_id"] == "tg_doc_cat"
+                assert payload["stickers"][0]["sticker_set_name"] == "cat_memes_pack"
+                assert payload["stickers"][0]["animated"] is True
+                assert payload["stickers"][0]["owner_send_count"] == 1
+                assert payload["stickers"][0]["sample_msg_id"] == 2
+                assert [m["msg_id"] for m in payload["stickers"][0]["samples"][0]["messages"]] == [1, 2]
+
+                assert len(payload["emojis"]) == 1
+                assert payload["emojis"][0]["emoji"] == "✨"
+                assert payload["emojis"][0]["owner_send_count"] == 2
+
+                # Explicit null lookback_days falls back cleanly
+                res_null = await sess_ro.call_tool(
+                    "get_sticker_emoji_context", {"chat_id": 101, "lookback_days": None}
+                )
+                assert not res_null.is_error
+
+                # Visibility fuses & validation bounds (including booleans)
+                for bad_args in (
+                    {"chat_id": 0},
+                    {"chat_id": -1},
+                    {"chat_id": True},
+                    {"chat_id": 202},
+                    {"chat_id": 303},
+                    {"chat_id": 777000},
+                    {"chat_id": OWNER_ID},
+                    {"chat_id": 101, "lookback_days": 0},
+                    {"chat_id": 101, "lookback_days": 366},
+                    {"chat_id": 101, "lookback_days": True},
+                    {"chat_id": 101, "max_stickers": 0},
+                    {"chat_id": 101, "max_stickers": 51},
+                    {"chat_id": 101, "max_stickers": False},
+                    {"chat_id": 101, "max_emojis": 0},
+                    {"chat_id": 101, "max_emojis": 31},
+                    {"chat_id": 101, "max_emojis": True},
+                    {"chat_id": 101, "samples_per_item": 0},
+                    {"chat_id": 101, "samples_per_item": 11},
+                    {"chat_id": 101, "samples_per_item": False},
+                    {"chat_id": 101, "context_messages_before": -1},
+                    {"chat_id": 101, "context_messages_before": 11},
+                    {"chat_id": 101, "context_messages_before": True},
+                ):
+                    err = await sess_ro.call_tool("get_sticker_emoji_context", bad_args)
+                    assert err.is_error, f"Expected error for {bad_args}"
+
+            async with _open_mcp_session(app, "/mcp/ro", scoped_ro) as sess_scoped:
+                denied = await sess_scoped.call_tool("get_sticker_emoji_context", {"chat_id": 102})
+                assert denied.is_error

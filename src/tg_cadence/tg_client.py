@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import io
 import json
 import os
 import random
 import tempfile
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
 
 from telethon import TelegramClient, errors, events, utils
 from telethon.tl import types
+from telethon.tl.functions.messages import GetStickerSetRequest
 
 from tg_cadence.config import Settings
 from tg_cadence.db import ChatNotAllowedError, DenylistedChatError, SqliteStore
@@ -28,6 +30,7 @@ from tg_cadence.models import (
     MessageOrigin,
     MessageReaction,
     MessageRecord,
+    StickerRecord,
     is_denylisted_chat_id,
 )
 
@@ -203,11 +206,29 @@ def _non_empty_media_meta(meta: MediaMetadata) -> MediaMetadata | None:
             meta.file_name,
             meta.mime_type,
             meta.sticker_emoji,
+            meta.sticker_id,
+            meta.sticker_set_name,
+            meta.sticker_animated,
             meta.size_bytes,
         )
     ):
         return meta
     return None
+
+
+def _compute_sticker_animated(
+    *,
+    is_animated_attr: bool,
+    mime_type: str | None,
+    file_name: str | None,
+) -> bool:
+    mime_lower = (mime_type or "").lower()
+    name_lower = (file_name or "").lower()
+    return bool(
+        is_animated_attr
+        or mime_lower in ("application/x-tgsticker", "video/webm")
+        or name_lower.endswith((".tgs", ".webm"))
+    )
 
 
 def extract_media_info(media: Any) -> tuple[str | None, MediaMetadata | None]:
@@ -230,6 +251,7 @@ def extract_media_info(media: Any) -> tuple[str | None, MediaMetadata | None]:
 
         is_sticker = False
         sticker_emoji: str | None = None
+        sticker_set_name: str | None = None
         is_audio = False
         is_voice = False
         audio_duration: int | float | None = None
@@ -245,6 +267,10 @@ def extract_media_info(media: Any) -> tuple[str | None, MediaMetadata | None]:
                 alt = getattr(attr, "alt", None)
                 if isinstance(alt, str) and alt:
                     sticker_emoji = alt
+                stickerset = getattr(attr, "stickerset", None)
+                short_name = getattr(stickerset, "short_name", None)
+                if isinstance(short_name, str) and short_name.strip():
+                    sticker_set_name = short_name.strip()
             elif isinstance(attr, types.DocumentAttributeAudio):
                 is_audio = True
                 if getattr(attr, "voice", False) is True:
@@ -267,8 +293,24 @@ def extract_media_info(media: Any) -> tuple[str | None, MediaMetadata | None]:
                     file_name = raw_name
 
         if is_sticker:
+            doc_id = getattr(doc, "id", None) if doc is not None else None
+            sticker_id = (
+                f"tg_doc_{doc_id}"
+                if isinstance(doc_id, int) and not isinstance(doc_id, bool) and doc_id > 0
+                else None
+            )
+            sticker_animated = _compute_sticker_animated(
+                is_animated_attr=is_animated,
+                mime_type=mime_type,
+                file_name=file_name,
+            )
             meta = MediaMetadata(
-                sticker_emoji=sticker_emoji, mime_type=mime_type, size_bytes=size_bytes
+                sticker_emoji=sticker_emoji,
+                sticker_id=sticker_id,
+                sticker_set_name=sticker_set_name,
+                sticker_animated=sticker_animated,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
             )
             return "sticker", _non_empty_media_meta(meta)
         if is_voice:
@@ -840,6 +882,7 @@ class TelegramAdapter:
         self._known_bot_ids: set[int] = set()
         self._known_non_private_ids: set[int] = set()
         self._backfill_exhausted: set[int] = set()
+        self._sticker_set_names: dict[int, str | None] = {}
         self._media_semaphore = asyncio.Semaphore(settings.media_download_concurrency)
         self._media_cache = _MediaCache(
             settings.resolved_media_cache_dir(),
@@ -1502,17 +1545,172 @@ class TelegramAdapter:
                 target,
                 limit=self.settings.startup_sync_messages,
             )
-            records = [
-                rec
-                for msg in (raw_messages or [])
-                if (rec := self._telethon_message_to_record(msg, chat_id=chat_id, is_live=False))
-                is not None
-            ]
+            records, stickers = await self._prepare_records_and_stickers(
+                raw_messages or [], chat_id=chat_id, is_live=False
+            )
             if records:
                 await self.store.upsert_messages(records)
+            if stickers:
+                await self.store.upsert_stickers(stickers)
             synced += 1
 
         return synced
+
+    @staticmethod
+    def _extract_sticker_descriptor(
+        msg: Any,
+        *,
+        chat_id: int,
+        record: MessageRecord,
+    ) -> tuple[StickerRecord, int | None] | None:
+        if record.media_type != "sticker":
+            return None
+        media = getattr(msg, "media", None)
+        doc = getattr(media, "document", None) if media is not None else None
+        if doc is None:
+            return None
+        doc_id = getattr(doc, "id", None)
+        access_hash = getattr(doc, "access_hash", None)
+        if (
+            isinstance(doc_id, bool)
+            or not isinstance(doc_id, int)
+            or doc_id <= 0
+            or isinstance(access_hash, bool)
+            or not isinstance(access_hash, int)
+        ):
+            return None
+        raw_ref = getattr(doc, "file_reference", b"")
+        file_reference = bytes(raw_ref) if isinstance(raw_ref, (bytes, bytearray)) else b""
+
+        sticker_set_id: int | None = None
+        sticker_set_access_hash: int | None = None
+        for attr in getattr(doc, "attributes", None) or []:
+            if isinstance(attr, types.DocumentAttributeSticker):
+                stickerset = getattr(attr, "stickerset", None)
+                raw_set_id = getattr(stickerset, "id", None)
+                raw_set_hash = getattr(stickerset, "access_hash", None)
+                if (
+                    isinstance(raw_set_id, int)
+                    and not isinstance(raw_set_id, bool)
+                    and isinstance(raw_set_hash, int)
+                    and not isinstance(raw_set_hash, bool)
+                ):
+                    sticker_set_id = raw_set_id
+                    sticker_set_access_hash = raw_set_hash
+                break
+
+        meta = record.media_meta
+        sticker_id = (
+            meta.sticker_id
+            if meta is not None and meta.sticker_id
+            else f"tg_doc_{doc_id}"
+        )
+        descriptor = StickerRecord(
+            sticker_id=sticker_id,
+            document_id=doc_id,
+            access_hash=access_hash,
+            file_reference=file_reference,
+            sticker_set_id=sticker_set_id,
+            sticker_set_name=meta.sticker_set_name if meta is not None else None,
+            sticker_emoji=meta.sticker_emoji if meta is not None else None,
+            mime_type=meta.mime_type if meta is not None else None,
+            animated=bool(meta.sticker_animated) if meta is not None and meta.sticker_animated is not None else False,
+            source_chat_id=chat_id,
+            source_msg_id=record.msg_id,
+            updated_at=record.ingested_at,
+        )
+        return descriptor, sticker_set_access_hash
+
+    async def _resolve_sticker_set_name(
+        self,
+        sticker_set_id: int,
+        access_hash: int,
+    ) -> str | None:
+        if sticker_set_id in self._sticker_set_names:
+            return self._sticker_set_names[sticker_set_id]
+
+        cached = await self.store.get_sticker_set_name(sticker_set_id)
+        if cached:
+            self._sticker_set_names[sticker_set_id] = cached
+            return cached
+
+        client = self._client
+        if client is None or not callable(client):
+            return None
+
+        try:
+            result = await self._call_rpc(
+                client,
+                GetStickerSetRequest(
+                    stickerset=types.InputStickerSetID(
+                        id=sticker_set_id,
+                        access_hash=access_hash,
+                    ),
+                    hash=0,
+                ),
+            )
+        except Exception:
+            # Best-effort: cache None for this session so each unique pack triggers at most one RPC.
+            self._sticker_set_names[sticker_set_id] = None
+            return None
+
+        set_obj = getattr(result, "set", result)
+        short_name = getattr(set_obj, "short_name", None)
+        resolved = short_name.strip() if isinstance(short_name, str) and short_name.strip() else None
+        self._sticker_set_names[sticker_set_id] = resolved
+        if resolved is not None:
+            await self.store.cache_sticker_set_name(
+                sticker_set_id,
+                resolved,
+                now=self._now_ts(),
+            )
+        return resolved
+
+    async def _prepare_records_and_stickers(
+        self,
+        raw_messages: Sequence[Any],
+        *,
+        chat_id: int,
+        is_live: bool,
+    ) -> tuple[list[MessageRecord], list[StickerRecord]]:
+        records: list[MessageRecord] = []
+        stickers: list[StickerRecord] = []
+        for msg in raw_messages:
+            rec = self._telethon_message_to_record(msg, chat_id=chat_id, is_live=is_live)
+            if rec is None:
+                continue
+            extracted = self._extract_sticker_descriptor(msg, chat_id=chat_id, record=rec)
+            if extracted is not None:
+                descriptor, set_access_hash = extracted
+                if (
+                    descriptor.sticker_set_name is None
+                    and descriptor.sticker_set_id is not None
+                    and set_access_hash is not None
+                ):
+                    resolved_name = await self._resolve_sticker_set_name(
+                        descriptor.sticker_set_id,
+                        set_access_hash,
+                    )
+                    if resolved_name is not None:
+                        descriptor = descriptor.model_copy(
+                            update={"sticker_set_name": resolved_name}
+                        )
+                        base_meta = rec.media_meta or MediaMetadata(
+                            sticker_id=descriptor.sticker_id,
+                            sticker_emoji=descriptor.sticker_emoji,
+                            sticker_animated=descriptor.animated,
+                            mime_type=descriptor.mime_type,
+                        )
+                        rec = rec.model_copy(
+                            update={
+                                "media_meta": base_meta.model_copy(
+                                    update={"sticker_set_name": resolved_name}
+                                )
+                            }
+                        )
+                stickers.append(descriptor)
+            records.append(rec)
+        return records, stickers
 
     async def _local_history_bounds(self, chat_id: int) -> tuple[int, int | None, int | None]:
         conn = self.store.connection
@@ -1639,14 +1837,13 @@ class TelegramAdapter:
         if fetch_limit is not None and len(raw_list) < fetch_limit:
             self._backfill_exhausted.add(chat_id)
 
-        records = [
-            rec
-            for msg in raw_list
-            if (rec := self._telethon_message_to_record(msg, chat_id=chat_id, is_live=False))
-            is not None
-        ]
+        records, stickers = await self._prepare_records_and_stickers(
+            raw_list, chat_id=chat_id, is_live=False
+        )
         if records:
             await self.store.upsert_messages(records)
+        if stickers:
+            await self.store.upsert_stickers(stickers)
         return len(records)
 
     async def backfill_chat(self, chat_id: int, *, limit: int = 2000) -> int:
@@ -1690,15 +1887,14 @@ class TelegramAdapter:
                 self._backfill_exhausted.add(chat_id)
                 break
 
-            records = [
-                rec
-                for msg in page_list
-                if (rec := self._telethon_message_to_record(msg, chat_id=chat_id, is_live=False))
-                is not None
-            ]
+            records, stickers = await self._prepare_records_and_stickers(
+                page_list, chat_id=chat_id, is_live=False
+            )
             if records:
                 await self.store.upsert_messages(records)
                 total_indexed += len(records)
+            if stickers:
+                await self.store.upsert_stickers(stickers)
 
             total_fetched += len(page_list)
             msg_ids = [
@@ -1756,8 +1952,35 @@ class TelegramAdapter:
         return None
 
     @staticmethod
-    def _has_downloadable_thumb(live_msg: Any, live_media: Any) -> bool:
-        ignored = (types.PhotoSizeEmpty, types.PhotoPathSize)
+    def _is_raster_thumb(thumb: Any) -> bool:
+        return not isinstance(
+            thumb, (types.PhotoSizeEmpty, types.PhotoPathSize, types.VideoSize)
+        )
+
+    @staticmethod
+    def _thumb_sort_key(thumb: Any) -> tuple[int, int]:
+        w = int(getattr(thumb, "w", 0) or 0)
+        h = int(getattr(thumb, "h", 0) or 0)
+        area = max(0, w) * max(0, h)
+        if isinstance(thumb, types.PhotoSize):
+            size_val = _non_negative_int(getattr(thumb, "size", None)) or 0
+            return (size_val, area)
+        if isinstance(thumb, types.PhotoSizeProgressive):
+            sizes = getattr(thumb, "sizes", None) or []
+            max_sz = max(
+                (s for s in sizes if isinstance(s, int) and not isinstance(s, bool) and s >= 0),
+                default=0,
+            )
+            return (max_sz, area)
+        if isinstance(thumb, (types.PhotoCachedSize, types.PhotoStrippedSize)):
+            raw = getattr(thumb, "bytes", b"")
+            size_val = len(raw) if isinstance(raw, (bytes, bytearray)) else 0
+            return (size_val, area)
+        size_val = _non_negative_int(getattr(thumb, "size", None)) or 0
+        return (size_val, area)
+
+    @classmethod
+    def _has_downloadable_thumb(cls, live_msg: Any, live_media: Any) -> bool:
         photo = getattr(live_media, "photo", None)
         if photo is None and isinstance(live_media, types.Photo):
             photo = live_media
@@ -1765,7 +1988,7 @@ class TelegramAdapter:
             photo = getattr(live_msg, "photo", None)
         if photo is not None:
             sizes = getattr(photo, "sizes", None) or []
-            return any(not isinstance(s, ignored) for s in sizes)
+            return any(cls._is_raster_thumb(s) for s in sizes)
 
         doc = getattr(live_media, "document", None)
         if doc is None and isinstance(live_media, types.Document):
@@ -1773,24 +1996,89 @@ class TelegramAdapter:
         if doc is None:
             doc = getattr(live_msg, "document", None)
         if doc is not None:
+            # Cadence Protocol v1.8 §7: select raster preview thumbnails from doc.thumbs only,
+            # excluding PhotoSizeEmpty, PhotoPathSize, and video_thumbs.
             thumbs = getattr(doc, "thumbs", None) or []
-            video_thumbs = getattr(doc, "video_thumbs", None) or []
-            return any(not isinstance(t, ignored) for t in (*thumbs, *video_thumbs))
+            return any(cls._is_raster_thumb(t) for t in thumbs)
 
         return False
 
-    @staticmethod
-    def _select_thumb_arg(live_media: Any) -> int | Any:
+    @classmethod
+    def _select_thumb_arg(cls, live_media: Any) -> int | str | Any:
         photo = getattr(live_media, "photo", None)
         if isinstance(photo, types.Photo) and getattr(photo, "video_sizes", None):
             jpeg_sizes = [
                 s
                 for s in (getattr(photo, "sizes", None) or [])
-                if not isinstance(s, (types.PhotoSizeEmpty, types.PhotoPathSize))
+                if cls._is_raster_thumb(s)
             ]
             if jpeg_sizes:
                 return jpeg_sizes[-1]
+
+        doc = getattr(live_media, "document", None)
+        if doc is None and isinstance(live_media, types.Document):
+            doc = live_media
+        if doc is not None:
+            thumbs = getattr(doc, "thumbs", None) or []
+            raster_thumbs = [t for t in thumbs if cls._is_raster_thumb(t)]
+            is_sticker = any(
+                isinstance(attr, types.DocumentAttributeSticker)
+                for attr in (getattr(doc, "attributes", None) or [])
+            )
+            has_video_thumb_in_thumbs = any(isinstance(t, types.VideoSize) for t in thumbs)
+            if raster_thumbs and (is_sticker or has_video_thumb_in_thumbs):
+                best = max(raster_thumbs, key=cls._thumb_sort_key)
+                if isinstance(
+                    best, (types.PhotoSize, types.PhotoCachedSize, types.PhotoStrippedSize)
+                ):
+                    return best
+                thumb_type = getattr(best, "type", None)
+                if isinstance(thumb_type, str) and thumb_type:
+                    return thumb_type
         return -1
+
+    @staticmethod
+    def _sniff_raster_mime(data: bytes) -> str | None:
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        return None
+
+    @classmethod
+    def _normalize_thumbnail_bytes(cls, blob: bytes) -> tuple[bytes, str]:
+        """Transcode non-JPEG raster thumbnails (WebP/PNG) to JPEG via Pillow when installed (Cadence Protocol v1.8 §7)."""
+        sniffed = cls._sniff_raster_mime(blob)
+        if sniffed == "image/jpeg":
+            return blob, "image/jpeg"
+        if sniffed not in ("image/webp", "image/png"):
+            # Preserve synthetic test payloads or unknown byte streams under default image/jpeg.
+            return blob, "image/jpeg"
+        try:
+            from PIL import Image
+        except ImportError:
+            return blob, sniffed
+
+        try:
+            with Image.open(io.BytesIO(blob)) as img:
+                if img.mode in ("RGBA", "LA") or (
+                    img.mode == "P" and "transparency" in img.info
+                ):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    rgb = bg
+                elif img.mode != "RGB":
+                    rgb = img.convert("RGB")
+                else:
+                    rgb = img
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=85)
+                return out.getvalue(), "image/jpeg"
+        except Exception:
+            return blob, sniffed
 
     @staticmethod
     def _resolve_downloaded_metadata(
@@ -2057,11 +2345,22 @@ class TelegramAdapter:
                 f"Downloaded payload {len(blob)} bytes exceeds limit of {effective_max_bytes} bytes",
             )
 
-        mime_type, file_name = self._resolve_downloaded_metadata(
-            record=record,
-            live_media=live_media,
-            thumb_only=thumb_only,
-        )
+        if thumb_only:
+            blob, mime_type = self._normalize_thumbnail_bytes(blob)
+            file_name = None
+            if len(blob) > effective_max_bytes:
+                raise MediaDownloadError(
+                    chat_id,
+                    msg_id,
+                    "media_too_large",
+                    f"Transcoded thumbnail {len(blob)} bytes exceeds limit of {effective_max_bytes} bytes",
+                )
+        else:
+            mime_type, file_name = self._resolve_downloaded_metadata(
+                record=record,
+                live_media=live_media,
+                thumb_only=False,
+            )
         downloaded = DownloadedMedia(
             chat_id=chat_id,
             msg_id=msg_id,
@@ -2202,9 +2501,14 @@ class TelegramAdapter:
         if self._is_blocked_chat_id(chat_id):
             return
 
-        record = self._telethon_message_to_record(msg, chat_id=chat_id, is_live=True)
-        if record is None:
+        prepared_records, stickers = await self._prepare_records_and_stickers(
+            [msg], chat_id=chat_id, is_live=True
+        )
+        if not prepared_records:
             return
+        record = prepared_records[0]
+        if stickers:
+            await self.store.upsert_stickers(stickers)
 
         is_suppressed_human = False
         if record.is_outgoing and record.origin == "human":
