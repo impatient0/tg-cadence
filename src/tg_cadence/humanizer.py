@@ -27,6 +27,7 @@ from tg_cadence.models import (
     CancelOutboundJobsResponse,
     ContactRecord,
     DaemonActivityWebhookPayload,
+    HumanizerError,
     LeaveChatResponse,
     MessageReaction,
     MessageRecord,
@@ -36,6 +37,8 @@ from tg_cadence.models import (
     OutboundJobRecord,
     OutboundJobStatus,
     OutboundJobType,
+    WritePolicyError,
+    WritePolicyReason,
     is_denylisted_chat_id,
     validate_patience,
 )
@@ -104,7 +107,7 @@ MAX_TYPING_CREDIT_SEC = 30.0
 TYPING_OVERLAP_MIN_FLOOR_SEC = 0.3
 PRE_SEND_TYPING_BEAT_SEC = 0.5
 _LEAVE_PROTECTED_JOB_TYPES: frozenset[OutboundJobType] = frozenset(
-    {"send_message", "send_reaction"}
+    {"send_message", "send_reaction", "send_sticker"}
 )
 
 READING_CHARS_PER_SEC_MIN = 15.0
@@ -145,32 +148,6 @@ CONSECUTIVE_ABORT_DECAY_BASE = 0.7
 CONSECUTIVE_ABORT_RESET_SEC = 120.0
 IN_JOB_WAIT_DECAY_WINDOW_SEC = 24.0
 IN_JOB_WAIT_DECAY_FLOOR = 0.5
-
-WritePolicyReason = Literal[
-    "read_only_mode",
-    "denylisted_chat",
-    "chat_not_allowed",
-    "contact_not_found",
-    "human_takeover_active",
-    "message_not_found",
-    "message_already_deleted",
-    "message_not_daemon_origin",
-    "mutation_window_expired",
-]
-
-
-class HumanizerError(Exception):
-    """Base exception for humanizer scheduling, policy, and execution failures."""
-
-
-class WritePolicyError(HumanizerError):
-    """Raised when a write tool fails the deterministic Python write firewall (ADR 0002 & 0003)."""
-
-    def __init__(self, chat_id: int, reason: WritePolicyReason, detail: str) -> None:
-        super().__init__(detail)
-        self.chat_id = chat_id
-        self.reason: WritePolicyReason = reason
-        self.detail = detail
 
 
 class HumanizerLifecycleError(HumanizerError):
@@ -959,6 +936,45 @@ class JobContext:
         finally:
             self._state.in_non_cancellable_rpc = False
 
+    async def send_sticker(
+        self,
+        sticker_id: str,
+        *,
+        reply_to_msg_id: int | None = None,
+    ) -> int:
+        """Send one sticker via TelegramAdapter, persist sent_msg_ids, and emit daemon_activity."""
+        self.check_hard_interrupt()
+        self._state.in_non_cancellable_rpc = True
+        try:
+            msg_id = await self.humanizer.adapter.send_sticker(
+                self.chat_id,
+                sticker_id,
+                reply_to_msg_id=reply_to_msg_id,
+            )
+            now_ts = self.humanizer._now_ts()
+            self.sent_msg_ids.append(msg_id)
+            updated_job = await self.humanizer.store.update_outbound_job(
+                self.job.job_id,
+                sent_msg_ids=self.sent_msg_ids,
+                updated_at=now_ts,
+            )
+            if updated_job is not None:
+                self.job = updated_job
+                if (
+                    self._state.active_job is not None
+                    and self._state.active_job.job_id == updated_job.job_id
+                ):
+                    self._state.active_job = updated_job
+
+            # Delivering an authentic daemon sticker resets consecutive peer-abort decay.
+            self._state.consecutive_peer_aborts = 0
+            self._state.last_peer_abort_mono = None
+            self.consecutive_peer_aborts = 0
+            self.humanizer._notify_activity(self._state, latest_msg_id=msg_id)
+            return msg_id
+        finally:
+            self._state.in_non_cancellable_rpc = False
+
 
 class Humanizer:
     """Single-process per-chat FIFO outbound scheduler, write firewall, and presence manager."""
@@ -1005,6 +1021,7 @@ class Humanizer:
         self.register_handler("send_message", self._handle_send_message)
         self.register_handler("mark_as_read", self._handle_mark_as_read)
         self.register_handler("send_reaction", self._handle_send_reaction)
+        self.register_handler("send_sticker", self._handle_send_sticker)
         self.register_handler("edit_message", self._handle_edit_message)
         self.register_handler("delete_message", self._handle_delete_message)
 
@@ -1878,6 +1895,57 @@ class Humanizer:
             offline_delay_sec=offline_delay_sec,
         )
 
+    async def enqueue_send_sticker(
+        self,
+        chat_id: int,
+        sticker_id: str,
+        *,
+        reply_to_msg_id: int | None = None,
+        mark_read: bool = True,
+        patience: float | None = None,
+        hold_in_chat_sec: float | None = None,
+        offline_delay_sec: float | None = None,
+    ) -> OutboundJobQueuedResponse:
+        """Validate sticker presence and write firewall, then enqueue a zero-typing send_sticker job (Cadence Protocol v1.8)."""
+        self._require_started()
+        if not isinstance(sticker_id, str) or not sticker_id.strip():
+            raise ValueError("sticker_id must be a non-empty string")
+        cleaned_sticker_id = sticker_id.strip()
+
+        validated_reply_to: int | None = None
+        if reply_to_msg_id is not None:
+            validated_reply_to = _validate_int(reply_to_msg_id, "reply_to_msg_id")
+            if validated_reply_to <= 0:
+                raise ValueError("reply_to_msg_id must be a positive integer")
+
+        if not isinstance(mark_read, bool):
+            raise ValueError("mark_read must be a boolean")
+        if patience is not None:
+            validate_patience(patience, field_name="patience")
+        if hold_in_chat_sec is not None:
+            _validate_non_negative_sec(hold_in_chat_sec, "hold_in_chat_sec")
+        if offline_delay_sec is not None:
+            _validate_non_negative_sec(offline_delay_sec, "offline_delay_sec")
+
+        await self.check_write_policy(chat_id)
+        sticker = await self.store.get_sticker(cleaned_sticker_id)
+        if sticker is None:
+            raise WritePolicyError(
+                chat_id,
+                "sticker_not_found",
+                f"Sticker sticker_id={cleaned_sticker_id!r} was not found in mirrored sticker store",
+            )
+
+        return await self.enqueue_job(
+            chat_id,
+            "send_sticker",
+            payload={"sticker_id": cleaned_sticker_id, "reply_to_msg_id": validated_reply_to},
+            mark_read=mark_read,
+            patience=patience,
+            hold_in_chat_sec=hold_in_chat_sec,
+            offline_delay_sec=offline_delay_sec,
+        )
+
     async def leave_chat(
         self,
         chat_id: int,
@@ -2619,6 +2687,31 @@ class Humanizer:
             await ctx.send_reaction(raw_msg_id, cleaned_emoji)
 
         return "completed"
+
+    async def _handle_send_sticker(self, ctx: JobContext) -> OutboundJobStatus:
+        """Execute send_sticker inside unified in_chat focus lifecycle with zero typing delay (Cadence Protocol v1.8)."""
+        payload = ctx.job.payload or {}
+        raw_sticker_id = payload.get("sticker_id")
+        if not isinstance(raw_sticker_id, str) or not raw_sticker_id.strip():
+            raise OutboundExecutionError(
+                f"Job {ctx.job.job_id} has invalid send_sticker sticker_id={raw_sticker_id!r}"
+            )
+        cleaned_sticker_id = raw_sticker_id.strip()
+
+        raw_reply_to = payload.get("reply_to_msg_id")
+        if raw_reply_to is not None and (
+            isinstance(raw_reply_to, bool)
+            or not isinstance(raw_reply_to, int)
+            or raw_reply_to <= 0
+        ):
+            raise OutboundExecutionError(
+                f"Job {ctx.job.job_id} has invalid send_sticker reply_to_msg_id={raw_reply_to!r}"
+            )
+
+        async with ctx.in_chat(allow_peer_abort=True):
+            await ctx.send_sticker(cleaned_sticker_id, reply_to_msg_id=raw_reply_to)
+
+        return "sent"
 
     async def _handle_send_message(self, ctx: JobContext) -> OutboundJobStatus:
         """Execute send_message inside unified in_chat focus lifecycle (ADR 0004 §3)."""

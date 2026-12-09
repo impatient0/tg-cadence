@@ -868,6 +868,43 @@ class _McpServiceContext:
         ) as exc:
             raise _to_write_tool_error(exc) from exc
 
+    async def send_sticker(
+        self,
+        target_chat_id: int,
+        *,
+        sticker_id: str,
+        reply_to_msg_id: int | None = None,
+        mark_read: bool = True,
+        patience: float | None = None,
+        hold_in_chat_sec: float | None = None,
+        offline_delay_sec: float | None = None,
+    ) -> OutboundJobQueuedResponse:
+        claims = get_current_claims()
+        owner_id = self._owner_id()
+        try:
+            authorize_mode(claims, "rw")
+            authorize_chat(claims, target_chat_id, owner_user_id=owner_id)
+            if self.humanizer is None:
+                raise ToolError("Humanizer is not configured for outbound writes")
+            return await self.humanizer.enqueue_send_sticker(
+                target_chat_id,
+                sticker_id,
+                reply_to_msg_id=reply_to_msg_id,
+                mark_read=mark_read,
+                patience=patience,
+                hold_in_chat_sec=hold_in_chat_sec,
+                offline_delay_sec=offline_delay_sec,
+            )
+        except (
+            TokenAuthError,
+            WritePolicyError,
+            HumanizerLifecycleError,
+            DenylistedChatError,
+            ChatNotAllowedError,
+            ValueError,
+        ) as exc:
+            raise _to_write_tool_error(exc) from exc
+
     async def leave_chat(
         self,
         target_chat_id: int,
@@ -1533,6 +1570,28 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
+    async def send_sticker(
+        chat_id: StrictInt,
+        sticker_id: str,
+        reply_to_msg_id: StrictInt | None = None,
+        mark_read: bool = True,
+        patience: PatienceFloat | None = None,
+        hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
+        offline_delay_sec: NonNegativeFiniteFloat | None = None,
+    ) -> OutboundJobQueuedResponse:
+        """Enqueue a humanized sticker send with zero typing delay (requires rw/control mode)."""
+        target_chat_id = service.authorize_multi_chat(chat_id)
+        return await service.send_sticker(
+            target_chat_id,
+            sticker_id=sticker_id,
+            reply_to_msg_id=reply_to_msg_id,
+            mark_read=mark_read,
+            patience=patience,
+            hold_in_chat_sec=hold_in_chat_sec,
+            offline_delay_sec=offline_delay_sec,
+        )
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False))
     async def leave_chat(
         chat_id: StrictInt,
         after_sec: NonNegativeFiniteFloat = 0.0,
@@ -1717,6 +1776,27 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
             bound_chat_id,
             msg_id=msg_id,
             emoji=emoji,
+            mark_read=mark_read,
+            patience=patience,
+            hold_in_chat_sec=hold_in_chat_sec,
+            offline_delay_sec=offline_delay_sec,
+        )
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False))
+    async def send_sticker(
+        sticker_id: str,
+        reply_to_msg_id: StrictInt | None = None,
+        mark_read: bool = True,
+        patience: PatienceFloat | None = None,
+        hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
+        offline_delay_sec: NonNegativeFiniteFloat | None = None,
+    ) -> OutboundJobQueuedResponse:
+        """Enqueue a humanized sticker send with zero typing delay for the token-bound dialog (requires rw/control mode)."""
+        bound_chat_id = service.bind_dialog_chat()
+        return await service.send_sticker(
+            bound_chat_id,
+            sticker_id=sticker_id,
+            reply_to_msg_id=reply_to_msg_id,
             mark_read=mark_read,
             patience=patience,
             hold_in_chat_sec=hold_in_chat_sec,
