@@ -33,11 +33,9 @@ description: Actionability-tiered engineering backlog for tg-cadence.
 - **Verify live conditional `offline=True` idle teardown in production** ([ADR 0004](adr/0004-humanizer-cadence-and-debounced-webhooks.md), [ADR 0005](adr/0005-cross-repo-delay-boundary-and-style-stratification.md)):
   Triggered during the next live E2E verification run with Envoy;
   watch from a peer account after a live `send_message` completes to confirm `UpdateStatusRequest(offline=True)` transitions the owner account back offline after Envoy's sampled `hold_in_chat_sec` + `offline_delay_sec` window.
-- **Owner Sticker Palette and humanized `send_sticker` (`GetFavedStickersRequest`) — High Complexity:**
-  Triggered once live Envoy persona dialogs demonstrate concrete cases where sticker replies improve naturalness;
-  indexes only the owner's Saved/Favorite stickers (`GetFavedStickersRequest`) and sends stickers through `tg_cadence.humanizer` using `SendMessageChooseStickerAction` (`choose-sticker`). **Complexity warning:**
-  Sticker-pack authors map Telegram `alt` emojis arbitrarily, so naive emoji lookup produces unnatural or embarrassing sticker replies;
-  building a trustworthy semantic manifest (`slug`, visual description, usage hint) will require an external multimodal vision (VLM) pass over each sticker asset combined with historical dialogue-context analysis of when the owner actually sends that sticker (keeping all VLM/LLM calls strictly outside `tg-cadence` per [ADR 0002](adr/0002-domain-boundary-and-contact-model.md)).
+- **Saved/Favorite sticker palette expansion (`GetFavedStickersRequest`) & `choose-sticker` action:**
+  Triggered if live Envoy persona dialogs show that historically sent per-chat stickers (mirrored and delivered under Cadence Protocol `v1.8` `get_sticker_emoji_context` + `send_sticker` in [`docs/cadence-protocol.md`](cadence-protocol.md)) are insufficient;
+  indexes the owner's Saved/Favorite stickers (`GetFavedStickersRequest`) beyond chat history and optionally emits `SendMessageChooseStickerAction` (`choose-sticker`) before delivery (keeping all VLM/LLM semantic curation strictly outside `tg-cadence` per [ADR 0002](adr/0002-domain-boundary-and-contact-model.md)).
 - **Jailed outbound attachments (`send_media` via staging directory):**
   Triggered when live Envoy workflows need to distribute owner-supplied files across permitted contacts;
   confines file reads strictly to a canonical staging directory jail (`OUTBOUND_STAGE_DIR`, rejecting symlinks and path traversal so `.session` and `.env` can never be exfiltrated) and paces uploads via `upload-document` / `upload-photo` humanizer actions.
