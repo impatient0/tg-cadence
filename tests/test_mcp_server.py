@@ -253,6 +253,7 @@ class FakeTelethonClient:
         self.get_messages_calls: list[dict[str, Any]] = []
         self.send_read_acknowledge_calls: list[Any] = []
         self.send_message_calls: list[dict[str, Any]] = []
+        self.send_file_calls: list[dict[str, Any]] = []
         self.reaction_calls: list[dict[str, Any]] = []
         self.status_calls: list[bool] = []
         self.typing_calls: list[tuple[Any, Any]] = []
@@ -367,6 +368,26 @@ class FakeTelethonClient:
             peer_id=types.PeerUser(chat_id),
             date=datetime.fromtimestamp(1_700_005_000 + msg_id, tz=timezone.utc),
             message=text,
+            out=True,
+        )
+
+    async def send_file(
+        self,
+        chat_id: int,
+        file: Any,
+        *,
+        reply_to: int | None = None,
+    ) -> types.Message:
+        self.next_msg_id += 1
+        msg_id = self.next_msg_id
+        self.send_file_calls.append(
+            {"chat_id": chat_id, "file": file, "reply_to": reply_to, "msg_id": msg_id}
+        )
+        return types.Message(
+            id=msg_id,
+            peer_id=types.PeerUser(chat_id),
+            date=datetime.fromtimestamp(1_700_005_000 + msg_id, tz=timezone.utc),
+            message="",
             out=True,
         )
 
@@ -538,6 +559,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                         "get_message_media",
                         "send_message",
                         "send_reaction",
+                        "send_sticker",
                         "mark_as_read",
                         "edit_message",
                         "delete_message",
@@ -567,6 +589,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                     for rw_name in (
                         "send_message",
                         "send_reaction",
+                        "send_sticker",
                         "mark_as_read",
                         "edit_message",
                         "delete_message",
@@ -584,6 +607,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                         "get_message_media",
                         "send_message",
                         "send_reaction",
+                        "send_sticker",
                         "mark_as_read",
                         "edit_message",
                         "delete_message",
@@ -610,6 +634,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                 for forbidden_ro in (
                     "send_message",
                     "send_reaction",
+                    "send_sticker",
                     "mark_as_read",
                     "edit_message",
                     "delete_message",
@@ -635,6 +660,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                     "get_message_media",
                     "send_message",
                     "send_reaction",
+                    "send_sticker",
                     "mark_as_read",
                     "edit_message",
                     "delete_message",
@@ -660,6 +686,7 @@ async def test_tools_list_schemas_and_annotations_across_all_three_surfaces(
                 for rw_dlg_name in (
                     "send_message",
                     "send_reaction",
+                    "send_sticker",
                     "mark_as_read",
                     "edit_message",
                     "delete_message",
@@ -4829,3 +4856,179 @@ async def test_mcp_ro_get_sticker_emoji_context_end_to_end(tmp_path: Path) -> No
             async with _open_mcp_session(app, "/mcp/ro", scoped_ro) as sess_scoped:
                 denied = await sess_scoped.call_tool("get_sticker_emoji_context", {"chat_id": 102})
                 assert denied.is_error
+
+
+async def test_mcp_send_sticker_multi_dialog_ro_and_enforcement(tmp_path: Path) -> None:
+    clock = VirtualClock(start_mono=8000.0, start_wall=1_700_050_000.0)
+    rng = DeterministicRandom(random_value=0.0)
+    settings = _make_settings(tmp_path)
+    alice = _make_user(101, first_name="Alice", username="alice_stk")
+    bob = _make_user(202, first_name="Bob", username="bob_stk")
+
+    fake_client = FakeTelethonClient(
+        me=_make_user(OWNER_ID, first_name="Owner", is_self=True),
+        entities={101: alice, 202: bob},
+    )
+
+    async with SqliteStore.from_settings(settings) as store:
+        now = int(clock.wall_time())
+        await store.upsert_contact(101, display_name="Alice", username="alice_stk", now=now)
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=101,
+                msg_id=15,
+                sender_id=101,
+                is_outgoing=False,
+                origin="peer",
+                text="send a meme",
+                timestamp=now - 10,
+                ingested_at=now - 10,
+            )
+        )
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_cat_1",
+                document_id=9101,
+                access_hash=-777,
+                file_reference=b"ref-cat-1",
+                sticker_set_id=50,
+                sticker_set_name="cat_memes",
+                sticker_emoji="💀",
+                mime_type="image/webp",
+                animated=False,
+                source_chat_id=101,
+                source_msg_id=15,
+                updated_at=now,
+            )
+        )
+
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            async with Humanizer(
+                settings,
+                store,
+                adapter,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+                rng=rng,
+            ) as humanizer:
+                app = create_asgi_app(settings, store, adapter=adapter, humanizer=humanizer)
+                wild_rw = mint_token(MCP_SECRET, "*", "rw")
+                wild_ctrl = mint_token(MCP_SECRET, "*", "control")
+                wild_ro = mint_token(MCP_SECRET, "*", "ro")
+                scoped_101_rw = mint_token(MCP_SECRET, [101], "rw")
+                dlg_101_rw = mint_dialog_token(MCP_SECRET, 101, mode="rw")
+                dlg_101_ro = mint_dialog_token(MCP_SECRET, 101, mode="ro")
+
+                async with app.router.lifespan_context(app):
+                    # 1. /mcp/dialog send_sticker (no chat_id) -> zero typing RPCs, status='sent', surfaced in read_chat.
+                    async with _open_mcp_session(app, "/mcp/dialog", dlg_101_rw) as sess_dlg:
+                        res = await sess_dlg.call_tool(
+                            "send_sticker",
+                            {"sticker_id": "tg_doc_cat_1", "reply_to_msg_id": 15, "mark_read": True},
+                        )
+                        assert not res.is_error
+                        job_id = res.structured_content["job_id"]
+                        await clock.advance_until(
+                            lambda: (
+                                len(fake_client.send_file_calls) == 1
+                                and humanizer._chats[101].active_job is None
+                            )
+                        )
+                        await clock.flush()
+                        assert fake_client.typing_calls == []
+                        assert fake_client.send_file_calls[0]["chat_id"] == 101
+                        assert fake_client.send_file_calls[0]["reply_to"] == 15
+
+                        job_res = await sess_dlg.call_tool("get_job_status", {"job_id": job_id})
+                        assert job_res.structured_content["status"] == "sent"
+                        assert job_res.structured_content["sent_msg_ids"] == [501]
+
+                        rc = await sess_dlg.call_tool("read_chat", {})
+                        sent_msg = rc.structured_content["messages"][-1]
+                        assert sent_msg["msg_id"] == 501
+                        assert sent_msg["origin"] == "daemon"
+                        assert sent_msg["media_type"] == "sticker"
+                        assert sent_msg["media_meta"]["sticker_id"] == "tg_doc_cat_1"
+                        assert sent_msg["reply_to_msg_id"] == 15
+
+                        # Unknown sticker -> [sticker_not_found] ToolError
+                        err_missing = await sess_dlg.call_tool(
+                            "send_sticker", {"sticker_id": "tg_doc_missing"}
+                        )
+                        assert err_missing.is_error
+                        assert "[sticker_not_found]" in err_missing.content[0].text
+
+                        # Invalid sticker_id / reply_to_msg_id -> ToolError
+                        assert (await sess_dlg.call_tool("send_sticker", {"sticker_id": "   "})).is_error
+                        assert (
+                            await sess_dlg.call_tool(
+                                "send_sticker", {"sticker_id": "tg_doc_cat_1", "reply_to_msg_id": 0}
+                            )
+                        ).is_error
+
+                    # 2. /mcp with control token also works; missing contact & denylisted chat return bracketed errors.
+                    async with _open_mcp_session(app, "/mcp", wild_ctrl) as sess_ctrl:
+                        res_ctrl = await sess_ctrl.call_tool(
+                            "send_sticker",
+                            {"chat_id": 101, "sticker_id": "tg_doc_cat_1", "mark_read": False},
+                        )
+                        assert not res_ctrl.is_error
+                        await clock.advance_until(
+                            lambda: (
+                                len(fake_client.send_file_calls) == 2
+                                and humanizer._chats[101].active_job is None
+                            )
+                        )
+                        err_contact = await sess_ctrl.call_tool(
+                            "send_sticker", {"chat_id": 202, "sticker_id": "tg_doc_cat_1"}
+                        )
+                        assert err_contact.is_error
+                        assert "[contact_not_found]" in err_contact.content[0].text
+                        assert (
+                            await sess_ctrl.call_tool(
+                                "send_sticker", {"chat_id": 777000, "sticker_id": "tg_doc_cat_1"}
+                            )
+                        ).is_error
+
+                    # 3. Authorization & surface isolation:
+                    # - ro tokens rejected on /mcp and /mcp/dialog
+                    # - scoped rw token rejected on out-of-scope chat_id=202
+                    # - /mcp/ro strictly omits send_sticker
+                    async with _open_mcp_session(app, "/mcp", wild_ro) as sess_ro:
+                        assert (
+                            await sess_ro.call_tool(
+                                "send_sticker", {"chat_id": 101, "sticker_id": "tg_doc_cat_1"}
+                            )
+                        ).is_error
+                    async with _open_mcp_session(app, "/mcp/dialog", dlg_101_ro) as sess_dlg_ro:
+                        assert (
+                            await sess_dlg_ro.call_tool(
+                                "send_sticker", {"sticker_id": "tg_doc_cat_1"}
+                            )
+                        ).is_error
+                    async with _open_mcp_session(app, "/mcp", scoped_101_rw) as sess_scoped:
+                        assert (
+                            await sess_scoped.call_tool(
+                                "send_sticker", {"chat_id": 202, "sticker_id": "tg_doc_cat_1"}
+                            )
+                        ).is_error
+                    async with _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro_surface:
+                        ro_tools = {t.name for t in (await sess_ro_surface.list_tools()).tools}
+                        assert "send_sticker" not in ro_tools
+
+                    # 4. READ_ONLY_MODE surfaces [read_only_mode]
+                    humanizer.settings = humanizer.settings.model_copy(update={"read_only_mode": True})
+                    async with _open_mcp_session(app, "/mcp", wild_rw) as sess_rw:
+                        ro_err = await sess_rw.call_tool(
+                            "send_sticker", {"chat_id": 101, "sticker_id": "tg_doc_cat_1"}
+                        )
+                        assert ro_err.is_error
+                        assert "[read_only_mode]" in ro_err.content[0].text

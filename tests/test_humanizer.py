@@ -51,7 +51,14 @@ from tg_cadence.humanizer import (
     normalize_bubbles,
     resolve_effective_patience,
 )
-from tg_cadence.models import MessageReaction, MessageRecord, OutboundBubble, OutboundJobRecord
+from tg_cadence.models import (
+    DaemonActivityWebhookPayload,
+    MessageReaction,
+    MessageRecord,
+    OutboundBubble,
+    OutboundJobRecord,
+    StickerRecord,
+)
 from tg_cadence.tg_client import TelegramAdapter
 
 OWNER_ID = 999001
@@ -200,9 +207,11 @@ class FakeTelethonClient:
     read_acks: list[tuple[int, int, float]] = field(default_factory=list)
     typing_events: list[tuple[str, int, float]] = field(default_factory=list)
     sent_messages: list[dict[str, Any]] = field(default_factory=list)
+    sent_files: list[dict[str, Any]] = field(default_factory=list)
     reaction_calls: list[dict[str, Any]] = field(default_factory=list)
     handlers: list[tuple[Callable[..., Any], Any]] = field(default_factory=list)
     send_message_errors: list[Exception] = field(default_factory=list)
+    send_file_errors: list[Exception] = field(default_factory=list)
     typing_enter_errors: list[Exception] = field(default_factory=list)
     reaction_errors: list[Exception] = field(default_factory=list)
     echo_read_ack_callback: Callable[[int, int], Any] | None = None
@@ -319,6 +328,38 @@ class FakeTelethonClient:
             if asyncio.iscoroutine(res):
                 await res
         return msg
+
+    async def send_file(
+        self,
+        chat_id: int,
+        file: Any,
+        *,
+        reply_to: int | None = None,
+    ) -> Any:
+        if self.send_file_errors:
+            raise self.send_file_errors.pop(0)
+        self.next_msg_id += 1
+        msg_id = self.next_msg_id
+        msg_date = datetime.fromtimestamp(self.clock.wall_time(), tz=timezone.utc)
+        self.sent_files.append(
+            {
+                "chat_id": chat_id,
+                "msg_id": msg_id,
+                "file": file,
+                "reply_to": reply_to,
+                "mono": self.clock.now_mono,
+            }
+        )
+        return SimpleNamespace(
+            id=msg_id,
+            chat_id=chat_id,
+            sender_id=self.owner_id,
+            out=True,
+            date=msg_date,
+            reply_to_msg_id=reply_to,
+            media=None,
+            peer_id=types.PeerUser(user_id=chat_id),
+        )
 
 
 def _make_flood_wait(seconds: int) -> errors.FloodWaitError:
@@ -3335,6 +3376,178 @@ async def test_v16_per_bubble_reply_targets_and_draft_preemption() -> None:
         assert job2 is not None
         assert job2.status == "aborted_human_takeover"
         assert len(client.sent_messages) == 3  # mid-typing message was NOT sent
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_v18_send_sticker_lifecycle_zero_typing_hold_takeover_and_firewall() -> None:
+    clock, client, store, adapter, humanizer = await _build_stack(
+        default_typing_patience=0.85,
+        human_takeover_cooldown_sec=5,
+    )
+    activity_events: list[DaemonActivityWebhookPayload] = []
+    humanizer.on_daemon_activity(activity_events.append)
+    try:
+        now_ts = int(clock.wall_time())
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "look at this")])
+        await _seed_contact(store, clock, PEER_ID_2, unread_texts=[(1, "hey")])
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_5001",
+                document_id=5001,
+                access_hash=-4242,
+                file_reference=b"ref-5001",
+                sticker_set_id=10,
+                sticker_set_name="cat_pack",
+                sticker_emoji="💀",
+                mime_type="image/webp",
+                animated=False,
+                source_chat_id=PEER_ID,
+                source_msg_id=10,
+                updated_at=now_ts,
+            )
+        )
+        await humanizer.start()
+
+        # 1. Input validation errors
+        for bad_sid in ("", "   ", 123):
+            with pytest.raises(ValueError, match="sticker_id"):
+                await humanizer.enqueue_send_sticker(PEER_ID, bad_sid)  # type: ignore[arg-type]
+        for bad_reply in (0, -5, True):
+            with pytest.raises(ValueError, match="reply_to_msg_id"):
+                await humanizer.enqueue_send_sticker(
+                    PEER_ID, "tg_doc_5001", reply_to_msg_id=bad_reply  # type: ignore[arg-type]
+                )
+        with pytest.raises(ValueError, match="mark_read"):
+            await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_5001", mark_read="yes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="patience"):
+            await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_5001", patience=1.5)
+        with pytest.raises(ValueError, match="hold_in_chat_sec"):
+            await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_5001", hold_in_chat_sec=-1.0)
+        with pytest.raises(ValueError, match="offline_delay_sec"):
+            await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_5001", offline_delay_sec=-0.5)
+
+        # Unknown sticker -> WritePolicyError("sticker_not_found")
+        with pytest.raises(WritePolicyError) as exc_missing:
+            await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_missing")
+        assert exc_missing.value.reason == "sticker_not_found"
+
+        # 2. Normal delivery with zero typing delay, mark_read=True, hold_in_chat_sec, offline_delay_sec
+        receipt = await humanizer.enqueue_send_sticker(
+            PEER_ID,
+            "  tg_doc_5001  ",
+            reply_to_msg_id=10,
+            mark_read=True,
+            patience=0.65,
+            hold_in_chat_sec=3.0,
+            offline_delay_sec=4.0,
+        )
+        assert receipt.status == "queued"
+        assert receipt.queue_position == 1
+
+        # Delivery completes immediately without any typing delay or typing RPCs
+        await clock.advance(0.1)
+        assert len(client.sent_files) == 1
+        assert client.sent_files[0]["chat_id"] == PEER_ID
+        assert client.sent_files[0]["reply_to"] == 10
+        assert client.typing_events == []
+        assert [(cid, mid) for cid, mid, _ in client.read_acks] == [(PEER_ID, 10)]
+        assert client.status_calls == [(False, 1000.0)]
+
+        # Persisted job & mirrored message
+        job = await store.get_outbound_job(receipt.job_id)
+        assert job is not None
+        assert job.job_type == "send_sticker"
+        assert job.status == "sent"
+        assert job.mark_read is True
+        assert job.patience == pytest.approx(0.65)
+        assert job.payload == {"sticker_id": "tg_doc_5001", "reply_to_msg_id": 10}
+        sent_msg_id = client.sent_files[0]["msg_id"]
+        assert job.sent_msg_ids == [sent_msg_id]
+
+        mirrored = await store.get_message(PEER_ID, sent_msg_id)
+        assert mirrored is not None
+        assert mirrored.origin == "daemon"
+        assert mirrored.media_type == "sticker"
+        assert mirrored.reply_to_msg_id == 10
+        assert mirrored.media_meta is not None
+        assert mirrored.media_meta.sticker_id == "tg_doc_5001"
+        assert mirrored.media_meta.sticker_set_name == "cat_pack"
+
+        # daemon_activity included latest_msg_id upon delivery and transitioned to viewport_hold
+        latest_events = [e for e in activity_events if e.latest_msg_id == sent_msg_id]
+        assert len(latest_events) == 1
+        assert latest_events[0].active_outbound_job is not None
+        assert latest_events[0].active_outbound_job.sent_msg_ids == [sent_msg_id]
+        assert humanizer.open_chats == {PEER_ID}
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "viewport_hold"
+
+        # leave_chat(after_sec=0.0) while another send_sticker is queued must not clobber hold;
+        # once hold expires (3.0s) and offline_delay_sec (4.0s) passes, offline=True is sent.
+        await clock.advance(3.1)
+        assert humanizer.open_chats == set()
+        assert client.status_calls[-1][0] is False
+        await clock.advance(4.1)
+        assert client.status_calls[-1][0] is True
+
+        # 3. Single-focus viewport lock serializes across chats & leave_chat does not clobber queued send_sticker
+        await humanizer.enqueue_send_message(
+            PEER_ID,
+            [{"text": "holding focus in peer 1 for a moment"}],
+            mark_read=False,
+            patience=0.0,
+        )
+        r_peer2 = await humanizer.enqueue_send_sticker(
+            PEER_ID_2,
+            "tg_doc_5001",
+            mark_read=False,
+            hold_in_chat_sec=2.0,
+        )
+        await clock.advance(0.1)
+        # While PEER_ID holds focus, PEER_ID_2 has not entered open_chats yet.
+        assert humanizer.open_chats == {PEER_ID}
+        assert len(client.sent_files) == 1
+        # leave_chat on PEER_ID_2 while send_sticker is queued does not drop hold.
+        await humanizer.leave_chat(PEER_ID_2, after_sec=0.0)
+        await clock.advance(10.0)
+        j_peer2 = await store.get_outbound_job(r_peer2.job_id)
+        assert j_peer2 is not None and j_peer2.status == "sent"
+        assert len(client.sent_files) == 2
+
+        # 4. Human takeover aborts queued send_sticker cleanly & blocks new enqueues during cooldown
+        await humanizer.enqueue_send_message(
+            PEER_ID,
+            [{"text": "long typing message " * 3}],
+            mark_read=False,
+            patience=0.0,
+        )
+        r_takeover = await humanizer.enqueue_send_sticker(
+            PEER_ID,
+            "tg_doc_5001",
+            mark_read=False,
+        )
+        await clock.advance(0.3)
+        await _emit_human_outgoing(adapter, clock, PEER_ID, 801, "owner manual reply")
+        await clock.flush()
+        j_takeover = await store.get_outbound_job(r_takeover.job_id)
+        assert j_takeover is not None and j_takeover.status == "aborted_human_takeover"
+        assert len(client.sent_files) == 2
+
+        with pytest.raises(WritePolicyError) as exc_takeover:
+            await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_5001")
+        assert exc_takeover.value.reason == "human_takeover_active"
+
+        # 5. Missing contact & READ_ONLY_MODE fail closed
+        with pytest.raises(WritePolicyError) as exc_contact:
+            await humanizer.enqueue_send_sticker(999888, "tg_doc_5001")
+        assert exc_contact.value.reason == "contact_not_found"
+
+        humanizer.settings = humanizer.settings.model_copy(update={"read_only_mode": True})
+        with pytest.raises(WritePolicyError) as exc_ro:
+            await humanizer.enqueue_send_sticker(PEER_ID_2, "tg_doc_5001")
+        assert exc_ro.value.reason == "read_only_mode"
     finally:
         await humanizer.close()
         await adapter.close()

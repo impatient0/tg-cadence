@@ -39,6 +39,8 @@ from tg_cadence.models import (
     StyleProfile,
     TokenClaims,
     WebhookPeerMessage,
+    WritePolicyError,
+    WritePolicyReason,
     is_chat_visible,
     is_denylisted_chat_id,
 )
@@ -1126,3 +1128,24 @@ def test_v18_sticker_mirror_and_context_models() -> None:
             owner_send_count=1,
             sample_msg_id=0,
         )
+
+    sticker_job = OutboundJobRecord(
+        job_id="job-sticker-1",
+        chat_id=1001,
+        job_type="send_sticker",
+        payload={"sticker_id": "tg_doc_9001", "reply_to_msg_id": 42},
+        mark_read=True,
+        patience=0.6,
+        status="sent",
+        sent_msg_ids=[501],
+        created_at=1_796_678_020,
+        updated_at=1_796_678_021,
+    )
+    assert sticker_job.job_type == "send_sticker"
+    assert sticker_job.sent_msg_ids == [501]
+
+    err = WritePolicyError(1001, "sticker_not_found", "Sticker missing")
+    assert err.chat_id == 1001
+    assert err.reason == "sticker_not_found"
+    assert f"[{err.reason}] {err.detail}" == "[sticker_not_found] Sticker missing"
+    assert "sticker_not_found" in str(WritePolicyReason)

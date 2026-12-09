@@ -35,6 +35,7 @@ OutboundJobType = Literal[
     "send_message",
     "mark_as_read",
     "send_reaction",
+    "send_sticker",
     "edit_message",
     "delete_message",
 ]
@@ -188,6 +189,35 @@ class MediaDownloadError(Exception):
         self.chat_id = chat_id
         self.msg_id = msg_id
         self.reason: MediaDownloadErrorReason = reason
+        self.detail = detail
+
+
+# Cadence Protocol v1.8 §6 & ADR 0003 §2: canonical write-policy failure reason codes.
+WritePolicyReason = Literal[
+    "read_only_mode",
+    "denylisted_chat",
+    "chat_not_allowed",
+    "contact_not_found",
+    "human_takeover_active",
+    "message_not_found",
+    "message_already_deleted",
+    "message_not_daemon_origin",
+    "mutation_window_expired",
+    "sticker_not_found",
+]
+
+
+class HumanizerError(Exception):
+    """Base exception for humanizer scheduling, policy, and execution failures."""
+
+
+class WritePolicyError(HumanizerError):
+    """Raised when a write tool fails the deterministic Python write firewall (ADR 0002, ADR 0003, Cadence Protocol v1.8 §6)."""
+
+    def __init__(self, chat_id: int, reason: WritePolicyReason, detail: str) -> None:
+        super().__init__(detail)
+        self.chat_id = chat_id
+        self.reason: WritePolicyReason = reason
         self.detail = detail
 
 

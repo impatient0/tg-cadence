@@ -31,6 +31,7 @@ from tg_cadence.models import (
     MessageReaction,
     MessageRecord,
     StickerRecord,
+    WritePolicyError,
     is_denylisted_chat_id,
 )
 
@@ -1106,6 +1107,179 @@ class TelegramAdapter:
             await self._invoke_callbacks(self._human_takeover_callbacks, chat_id, "outgoing_message")
 
         return record
+
+    async def _refresh_sticker_file_reference(
+        self,
+        client: Any,
+        record: StickerRecord,
+    ) -> StickerRecord | None:
+        """Fetch source message once to refresh an expired Telegram sticker file_reference (Cadence Protocol v1.8)."""
+        if (
+            record.source_chat_id is None
+            or record.source_msg_id is None
+            or self._is_blocked_chat_id(record.source_chat_id)
+        ):
+            return None
+
+        raw_msg = await self._call_rpc(
+            client.get_messages,
+            record.source_chat_id,
+            ids=record.source_msg_id,
+        )
+        if isinstance(raw_msg, (list, tuple)):
+            live_msg = raw_msg[0] if raw_msg else None
+        else:
+            live_msg = raw_msg
+        if live_msg is None or isinstance(live_msg, (types.MessageEmpty, types.MessageService)):
+            return None
+
+        live_media = getattr(live_msg, "media", None)
+        live_doc = getattr(live_media, "document", None) if live_media is not None else None
+        if live_doc is None:
+            return None
+
+        raw_ref = getattr(live_doc, "file_reference", None)
+        if not isinstance(raw_ref, (bytes, bytearray)) or len(raw_ref) == 0:
+            return None
+
+        refreshed_doc_id = getattr(live_doc, "id", record.document_id)
+        if (
+            isinstance(refreshed_doc_id, bool)
+            or not isinstance(refreshed_doc_id, int)
+            or refreshed_doc_id <= 0
+        ):
+            refreshed_doc_id = record.document_id
+        refreshed_access_hash = getattr(live_doc, "access_hash", record.access_hash)
+        if isinstance(refreshed_access_hash, bool) or not isinstance(refreshed_access_hash, int):
+            refreshed_access_hash = record.access_hash
+
+        refreshed = record.model_copy(
+            update={
+                "document_id": refreshed_doc_id,
+                "access_hash": refreshed_access_hash,
+                "file_reference": bytes(raw_ref),
+                "updated_at": self._now_ts(),
+            }
+        )
+        return await self.store.upsert_sticker(refreshed)
+
+    async def send_sticker(
+        self,
+        chat_id: int,
+        sticker_id: str,
+        *,
+        reply_to_msg_id: int | None = None,
+    ) -> int:
+        """Send a mirrored sticker natively via InputDocument, auto-refreshing expired file_reference once (Cadence Protocol v1.8)."""
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int):
+            raise ValueError("chat_id must be an integer")
+        if not isinstance(sticker_id, str) or not sticker_id.strip():
+            raise ValueError("sticker_id must be a non-empty string")
+        cleaned_sticker_id = sticker_id.strip()
+        if reply_to_msg_id is not None and (
+            isinstance(reply_to_msg_id, bool)
+            or not isinstance(reply_to_msg_id, int)
+            or reply_to_msg_id <= 0
+        ):
+            raise ValueError("reply_to_msg_id must be a positive integer")
+
+        self._raise_if_disallowed_chat(chat_id)
+        record = await self.store.get_sticker(cleaned_sticker_id)
+        if record is None:
+            raise WritePolicyError(
+                chat_id,
+                "sticker_not_found",
+                f"Sticker sticker_id={cleaned_sticker_id!r} was not found in mirrored sticker store",
+            )
+
+        client = self._require_client()
+        input_doc = types.InputDocument(
+            id=record.document_id,
+            access_hash=record.access_hash,
+            file_reference=record.file_reference,
+        )
+        try:
+            sent_msg = await self._call_rpc(
+                client.send_file,
+                chat_id,
+                input_doc,
+                reply_to=reply_to_msg_id,
+            )
+        except errors.FileReferenceExpiredError:
+            refreshed = await self._refresh_sticker_file_reference(client, record)
+            if refreshed is None:
+                raise
+            record = refreshed
+            refreshed_doc = types.InputDocument(
+                id=record.document_id,
+                access_hash=record.access_hash,
+                file_reference=record.file_reference,
+            )
+            sent_msg = await self._call_rpc(
+                client.send_file,
+                chat_id,
+                refreshed_doc,
+                reply_to=reply_to_msg_id,
+            )
+
+        if isinstance(sent_msg, (list, tuple)):
+            sent_msg = sent_msg[0] if sent_msg else None
+
+        msg_id = getattr(sent_msg, "id", None)
+        if isinstance(msg_id, bool) or not isinstance(msg_id, int) or msg_id <= 0:
+            raise RuntimeError(
+                f"client.send_file returned invalid message id {msg_id!r} for chat_id={chat_id}"
+            )
+
+        # ADR 0004 §3 Step 5: record daemon_sent_msg_ids synchronously before any await.
+        self.ephemeral.record_daemon_sent(chat_id, msg_id)
+
+        now_ts = self._now_ts()
+        msg_ts = _datetime_to_unix(getattr(sent_msg, "date", None))
+        if msg_ts is None:
+            msg_ts = now_ts
+        sender_id = getattr(sent_msg, "sender_id", None)
+        if isinstance(sender_id, bool) or not isinstance(sender_id, int):
+            sender_id = self.owner_user_id
+
+        _, extracted_meta = extract_media_info(getattr(sent_msg, "media", None))
+        media_meta = MediaMetadata(
+            sticker_id=record.sticker_id,
+            sticker_emoji=(
+                (extracted_meta.sticker_emoji if extracted_meta is not None else None)
+                or record.sticker_emoji
+            ),
+            sticker_set_name=(
+                (extracted_meta.sticker_set_name if extracted_meta is not None else None)
+                or record.sticker_set_name
+            ),
+            sticker_animated=(
+                extracted_meta.sticker_animated
+                if extracted_meta is not None and extracted_meta.sticker_animated is not None
+                else record.animated
+            ),
+            mime_type=(
+                (extracted_meta.mime_type if extracted_meta is not None else None)
+                or record.mime_type
+            ),
+            size_bytes=extracted_meta.size_bytes if extracted_meta is not None else None,
+        )
+
+        msg_record = MessageRecord(
+            chat_id=chat_id,
+            msg_id=msg_id,
+            sender_id=sender_id,
+            is_outgoing=True,
+            origin="daemon",
+            text=None,
+            media_type="sticker",
+            media_meta=media_meta,
+            reply_to_msg_id=reply_to_msg_id,
+            timestamp=msg_ts,
+            ingested_at=now_ts,
+        )
+        await self.store.upsert_message(msg_record)
+        return msg_id
 
     def on_peer_message(self, callback: Callable[[int, MessageRecord], Any]) -> None:
         """Register a sync or async callback invoked as callback(chat_id, message_record)."""

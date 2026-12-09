@@ -16,7 +16,14 @@ from telethon.tl import types
 from tg_cadence.cli import main
 from tg_cadence.config import Settings
 from tg_cadence.db import ChatNotAllowedError, DenylistedChatError, SqliteStore
-from tg_cadence.models import MediaDownloadError, MediaMetadata, MessageReaction, MessageRecord
+from tg_cadence.models import (
+    MediaDownloadError,
+    MediaMetadata,
+    MessageReaction,
+    MessageRecord,
+    StickerRecord,
+    WritePolicyError,
+)
 from tg_cadence.tg_client import (
     EphemeralState,
     TelegramAdapter,
@@ -2799,3 +2806,246 @@ async def test_v18_sticker_ingestion_deterministic_ids_and_cached_set_resolution
             r_msg = await store.get_message(101, 15)
             assert r_msg is not None and r_msg.media_meta is not None
             assert r_msg.media_meta.sticker_set_name == "resolved_pack_501"
+
+
+async def test_v18_adapter_send_sticker_delivery_refresh_and_error_cases(
+    tmp_path: Path,
+) -> None:
+    class StickerSendClient(FakeTelethonClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.send_file_calls: list[dict[str, Any]] = []
+            self.send_file_errors: list[Exception] = []
+            self.next_msg_id = 700
+            self.messages_by_id: dict[tuple[int, int], Any] = {}
+
+        async def get_messages(
+            self,
+            entity: Any,
+            limit: int = 30,
+            *,
+            offset_id: int = 0,
+            add_offset: int = 0,
+            ids: Any = None,
+        ) -> Any:
+            chat_id = entity if isinstance(entity, int) else entity.id
+            if ids is not None:
+                self.get_messages_calls.append({"chat_id": chat_id, "ids": ids})
+                self._maybe_raise("get_messages")
+                if isinstance(ids, (list, tuple)):
+                    return [self.messages_by_id.get((chat_id, mid)) for mid in ids]
+                return self.messages_by_id.get((chat_id, int(ids)))
+            return await super().get_messages(
+                entity,
+                limit=limit,
+                offset_id=offset_id,
+                add_offset=add_offset,
+            )
+
+        async def send_file(
+            self,
+            chat_id: int,
+            file: Any,
+            *,
+            reply_to: int | None = None,
+        ) -> Any:
+            self.send_file_calls.append(
+                {
+                    "chat_id": chat_id,
+                    "file": file,
+                    "reply_to": reply_to,
+                }
+            )
+            if self.send_file_errors:
+                raise self.send_file_errors.pop(0)
+            self.next_msg_id += 1
+            msg_id = self.next_msg_id
+            return SimpleNamespace(
+                id=msg_id,
+                sender_id=self.me.id,
+                date=datetime.fromtimestamp(1_700_000_500 + msg_id, tz=timezone.utc),
+                out=True,
+                media=None,
+            )
+
+    alice = _make_user(101, first_name="Alice")
+    client = StickerSendClient(entities={101: alice})
+    clock = FakeClock()
+    settings = _settings(tmp_path, allowed_chat_ids=[101])
+    takeovers: list[tuple[int, str]] = []
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=int(clock.wall_time()))
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_9001",
+                document_id=9001,
+                access_hash=-123456,
+                file_reference=b"stale-ref-1",
+                sticker_set_id=501,
+                sticker_set_name="cat_memes",
+                sticker_emoji="💀",
+                mime_type="application/x-tgsticker",
+                animated=True,
+                source_chat_id=101,
+                source_msg_id=42,
+                updated_at=int(clock.wall_time()),
+            )
+        )
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_nosrc",
+                document_id=9002,
+                access_hash=222,
+                file_reference=b"ref-nosrc",
+                sticker_emoji="🙂",
+                mime_type="image/webp",
+                animated=False,
+                source_chat_id=None,
+                source_msg_id=None,
+                updated_at=int(clock.wall_time()),
+            )
+        )
+
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            adapter.on_human_takeover(lambda cid, reason: takeovers.append((cid, reason)))
+
+            # Validation & visibility failures
+            with pytest.raises(ValueError, match="integer"):
+                await adapter.send_sticker(True, "tg_doc_9001")  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="non-empty"):
+                await adapter.send_sticker(101, "   ")
+            with pytest.raises(ValueError, match="positive integer"):
+                await adapter.send_sticker(101, "tg_doc_9001", reply_to_msg_id=0)
+            with pytest.raises(ValueError, match="positive integer"):
+                await adapter.send_sticker(101, "tg_doc_9001", reply_to_msg_id=True)  # type: ignore[arg-type]
+            with pytest.raises(DenylistedChatError):
+                await adapter.send_sticker(777000, "tg_doc_9001")
+            with pytest.raises(ChatNotAllowedError):
+                await adapter.send_sticker(202, "tg_doc_9001")
+
+            # Missing sticker -> WritePolicyError("sticker_not_found")
+            with pytest.raises(WritePolicyError) as exc_missing:
+                await adapter.send_sticker(101, "tg_doc_unknown")
+            assert exc_missing.value.reason == "sticker_not_found"
+
+            # 1. Normal send_sticker
+            sent_id = await adapter.send_sticker(101, "tg_doc_9001", reply_to_msg_id=15)
+            assert sent_id == 701
+            assert adapter.ephemeral.is_daemon_sent(101, sent_id) is True
+            assert len(client.send_file_calls) == 1
+            call0 = client.send_file_calls[0]
+            assert call0["chat_id"] == 101
+            assert call0["reply_to"] == 15
+            assert isinstance(call0["file"], types.InputDocument)
+            assert call0["file"].id == 9001
+            assert call0["file"].access_hash == -123456
+            assert call0["file"].file_reference == b"stale-ref-1"
+
+            mirrored = await store.get_message(101, sent_id)
+            assert mirrored is not None
+            assert mirrored.origin == "daemon"
+            assert mirrored.is_outgoing is True
+            assert mirrored.media_type == "sticker"
+            assert mirrored.reply_to_msg_id == 15
+            assert mirrored.media_meta is not None
+            assert mirrored.media_meta.sticker_id == "tg_doc_9001"
+            assert mirrored.media_meta.sticker_emoji == "💀"
+            assert mirrored.media_meta.sticker_set_name == "cat_memes"
+            assert mirrored.media_meta.sticker_animated is True
+            assert mirrored.media_meta.mime_type == "application/x-tgsticker"
+
+            # 2. FileReferenceExpiredError -> refreshes via get_messages(source_chat_id, ids=source_msg_id) & retries once
+            refreshed_doc = types.Document(
+                id=9001,
+                access_hash=-999888,
+                file_reference=b"fresh-ref-2",
+                date=datetime.fromtimestamp(1_700_000_600, tz=timezone.utc),
+                mime_type="application/x-tgsticker",
+                size=512,
+                dc_id=1,
+                attributes=[
+                    types.DocumentAttributeSticker(
+                        alt="💀",
+                        stickerset=types.InputStickerSetID(id=501, access_hash=1),
+                    )
+                ],
+            )
+            client.messages_by_id[(101, 42)] = _make_msg(
+                101,
+                42,
+                text="",
+                media=types.MessageMediaDocument(document=refreshed_doc),
+            )
+            client.send_file_errors = [errors.FileReferenceExpiredError(request=None)]
+            sent_id2 = await adapter.send_sticker(101, "tg_doc_9001")
+            assert sent_id2 == 702
+            assert client.get_messages_calls[-1] == {"chat_id": 101, "ids": 42}
+            assert len(client.send_file_calls) == 3
+            retry_doc = client.send_file_calls[-1]["file"]
+            assert retry_doc.file_reference == b"fresh-ref-2"
+            assert retry_doc.access_hash == -999888
+
+            refreshed_row = await store.get_sticker("tg_doc_9001")
+            assert refreshed_row is not None
+            assert refreshed_row.file_reference == b"fresh-ref-2"
+            assert refreshed_row.access_hash == -999888
+
+            # 3. Outgoing echo for sent_id must NOT trigger human_takeover
+            echo_msg = _make_msg(
+                101,
+                sent_id,
+                out=True,
+                text="",
+                media=types.MessageMediaDocument(
+                    document=types.Document(
+                        id=9001,
+                        access_hash=-999888,
+                        file_reference=b"fresh-ref-2",
+                        date=datetime.fromtimestamp(1_700_000_500, tz=timezone.utc),
+                        mime_type="application/x-tgsticker",
+                        size=512,
+                        dc_id=1,
+                        attributes=[
+                            types.DocumentAttributeSticker(
+                                alt="💀",
+                                stickerset=types.InputStickerSetShortName(short_name="cat_memes"),
+                            ),
+                            types.DocumentAttributeAnimated(),
+                        ],
+                    )
+                ),
+            )
+            await client.emit(
+                events.NewMessage,
+                SimpleNamespace(is_private=True, is_group=False, is_channel=False, chat=alice, message=echo_msg),
+            )
+            assert takeovers == []
+
+            # 4. Twice-failing FileReferenceExpiredError only retries once, then raises
+            client.messages_by_id[(101, sent_id)] = _make_msg(
+                101,
+                sent_id,
+                text="",
+                media=types.MessageMediaDocument(document=refreshed_doc),
+            )
+            client.send_file_errors = [
+                errors.FileReferenceExpiredError(request=None),
+                errors.FileReferenceExpiredError(request=None),
+            ]
+            with pytest.raises(errors.FileReferenceExpiredError):
+                await adapter.send_sticker(101, "tg_doc_9001")
+
+            # 5. Missing source_chat_id/source_msg_id propagates FileReferenceExpiredError without get_messages
+            gm_count_before = len(client.get_messages_calls)
+            client.send_file_errors = [errors.FileReferenceExpiredError(request=None)]
+            with pytest.raises(errors.FileReferenceExpiredError):
+                await adapter.send_sticker(101, "tg_doc_nosrc")
+            assert len(client.get_messages_calls) == gm_count_before
