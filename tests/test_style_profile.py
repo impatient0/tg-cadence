@@ -29,6 +29,7 @@ from tg_cadence.models import (
     MessageRecord,
     OutboundBubble,
     OutboundJobRecord,
+    StickerRecord,
 )
 from tg_cadence.tg_client import TelegramAdapter
 from tg_cadence.webhook import WebhookDispatcher
@@ -847,6 +848,281 @@ async def test_webhook_peer_message_omits_style_profile_and_does_not_query_store
         finally:
             await adapter.close()
     await http_client.aclose()
+
+
+async def test_style_profile_quote_reply_resolves_consumed_and_older_peer_targets(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "quote_reply_resolve.db"
+    async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_500",
+                document_id=500,
+                access_hash=12345,
+                file_reference=b"\x01\x02",
+                sticker_set_id=77,
+                sticker_set_name="CatsPack",
+                sticker_emoji="😸",
+                mime_type="application/x-tgsticker",
+                animated=True,
+                source_chat_id=CHAT_ID,
+                source_msg_id=1,
+                updated_at=NOW - 200 * DAY,
+            )
+        )
+        # Peer sticker predates the 180d lookback window and leading_rows_desc cap;
+        # its sticker_set_name/animated metadata must still resolve via _load_sticker_meta_map.
+        await store.upsert_messages(
+            [
+                _msg(
+                    CHAT_ID,
+                    1,
+                    is_outgoing=False,
+                    origin="peer",
+                    text=None,
+                    media_type="sticker",
+                    media_meta=MediaMetadata(sticker_id="tg_doc_500"),
+                    ts=NOW - 200 * DAY,
+                ),
+                # Turn 1 consumes peer msg 2.
+                _msg(CHAT_ID, 2, is_outgoing=False, origin="peer", text="first question?", ts=NOW - 3_000),
+                _msg(CHAT_ID, 3, is_outgoing=True, origin="human", text="short answer", ts=NOW - 2_990),
+                # Turn 2 has zero pending peer burst (consumed by Turn 1), but quote-replies to msg 2.
+                _msg(
+                    CHAT_ID,
+                    4,
+                    is_outgoing=True,
+                    origin="human",
+                    text="actually adding one more detail",
+                    reply_to_msg_id=2,
+                    ts=NOW - 2_800,
+                ),
+                # Turn 3 has a new peer burst (msg 5) and owner quote-replies to msg 2 (consumed earlier)
+                # and to msg 1 (older sticker outside the 180d lookback window).
+                _msg(CHAT_ID, 5, is_outgoing=False, origin="peer", text="got it, thanks!", ts=NOW - 2_700),
+                _msg(
+                    CHAT_ID,
+                    6,
+                    is_outgoing=True,
+                    origin="human",
+                    text="re: first question again",
+                    reply_to_msg_id=2,
+                    ts=NOW - 2_690,
+                ),
+                _msg(
+                    CHAT_ID,
+                    7,
+                    is_outgoing=True,
+                    origin="human",
+                    text="haha that sticker",
+                    reply_to_msg_id=1,
+                    ts=NOW - 2_680,
+                ),
+            ]
+        )
+
+        # Single-turn mode: each turn resolves missing peer reply targets in chronological order.
+        single = await store.get_style_profile(CHAT_ID, lookback_days=180, now=NOW, max_exchange_turns=1)
+        assert single is not None
+        assert single.sample_size_turns == 3
+        s1, s2, s3 = single.candidates
+
+        assert s1.kind == "reaction_or_short"
+        assert [m.msg_id for m in s1.messages] == [2, 3]
+
+        assert s2.kind == "quote_reply"
+        assert [(m.msg_id, m.role, m.text) for m in s2.messages] == [
+            (2, "peer", "first question?"),
+            (4, "owner", "actually adding one more detail"),
+        ]
+
+        assert s3.kind == "quote_reply"
+        assert [m.msg_id for m in s3.messages] == [1, 2, 5, 6, 7]
+        assert s3.messages[0].role == "peer"
+        assert s3.messages[0].media_type == "sticker"
+        assert s3.messages[0].sticker_id == "tg_doc_500"
+        assert s3.messages[0].sticker_set_name == "CatsPack"
+        assert s3.messages[0].sticker_emoji == "😸"
+        assert s3.messages[0].sticker_animated is True
+
+        # Widened mode: Turn 2 and Turn 3 widen into one candidate; msg 2 is NOT duplicated.
+        widened = await store.get_style_profile(CHAT_ID, lookback_days=180, now=NOW, max_exchange_turns=6)
+        assert widened is not None
+        assert len(widened.candidates) == 2
+        w1, w2 = widened.candidates
+        assert [m.msg_id for m in w1.messages] == [2, 3]
+        assert w2.kind == "quote_reply"
+        assert [m.msg_id for m in w2.messages] == [1, 2, 4, 5, 6, 7]
+
+        # Enforce 30-message per-candidate cap when resolving an older peer target on a full turn.
+        db_cap = tmp_path / "quote_reply_cap.db"
+        async with SqliteStore(db_cap, owner_user_id=OWNER_ID) as cap_store:
+            batch: list[MessageRecord] = [
+                _msg(CHAT_ID, 1, is_outgoing=False, origin="peer", text="ancient peer target", ts=NOW - 50_000),
+                _msg(CHAT_ID, 2, is_outgoing=True, origin="human", text="turn 1", ts=NOW - 49_990),
+                _msg(CHAT_ID, 3, is_outgoing=True, origin="human", text="turn 2", ts=NOW - 40_000),
+            ]
+            # Turn 3 has 25 peer messages + 6 owner messages (31 > 30) and quote-replies to msg 1.
+            for idx in range(25):
+                batch.append(
+                    _msg(CHAT_ID, 10 + idx, is_outgoing=False, origin="peer", text=f"p{idx}", ts=NOW - 1000 + idx)
+                )
+            for idx in range(6):
+                batch.append(
+                    _msg(
+                        CHAT_ID,
+                        50 + idx,
+                        is_outgoing=True,
+                        origin="human",
+                        text=f"o{idx}",
+                        reply_to_msg_id=1 if idx == 0 else None,
+                        ts=NOW - 500 + idx * 5,
+                    )
+                )
+            await cap_store.upsert_messages(batch)
+            capped = await cap_store.get_style_profile(CHAT_ID, now=NOW, max_exchange_turns=1)
+            assert capped is not None
+            last_cand = capped.candidates[-1]
+            assert last_cand.kind == "quote_reply"
+            assert len(last_cand.messages) == 30
+            assert len({m.msg_id for m in last_cand.messages}) == 30
+            assert last_cand.messages[0].msg_id == 1
+            assert [m.msg_id for m in last_cand.messages if m.role == "owner"] == [50, 51, 52, 53, 54, 55]
+
+
+async def test_style_profile_dangling_peerless_reply_not_classified_as_quote_reply(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "dangling_quote.db"
+    async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
+        await store.upsert_messages(
+            [
+                # Same msg_id=999 exists in OTHER_CHAT_ID (must never leak across chats).
+                _msg(OTHER_CHAT_ID, 999, is_outgoing=False, origin="peer", text="wrong chat peer", ts=NOW - 6_000),
+                # Soft-deleted peer msg_id=10 in CHAT_ID (must not resolve).
+                _msg(CHAT_ID, 10, is_outgoing=False, origin="peer", text="deleted peer", ts=NOW - 5_500),
+                # Peerless owner reply to deleted msg 10 -> must fall back to owner_initiated.
+                _msg(
+                    CHAT_ID,
+                    11,
+                    is_outgoing=True,
+                    origin="human",
+                    text="replying to deleted msg",
+                    reply_to_msg_id=10,
+                    ts=NOW - 5_000,
+                ),
+                # Peerless owner reply to unmirrored / cross-chat msg 999 -> must fall back to owner_initiated.
+                _msg(
+                    CHAT_ID,
+                    12,
+                    is_outgoing=True,
+                    origin="human",
+                    text="replying to unmirrored msg",
+                    reply_to_msg_id=999,
+                    ts=NOW - 4_000,
+                ),
+                # Valid reply turn to satisfy min turns and add regular turns so max_candidates=3 tests stratification.
+                _msg(CHAT_ID, 13, is_outgoing=False, origin="peer", text="ping one", ts=NOW - 3_010),
+                _msg(CHAT_ID, 14, is_outgoing=True, origin="human", text="pong one with details", ts=NOW - 3_000),
+                _msg(CHAT_ID, 15, is_outgoing=False, origin="peer", text="ping two", ts=NOW - 2_010),
+                _msg(CHAT_ID, 16, is_outgoing=True, origin="human", text="pong two with details", ts=NOW - 2_000),
+                _msg(CHAT_ID, 17, is_outgoing=False, origin="peer", text="ping three", ts=NOW - 1_010),
+                _msg(CHAT_ID, 18, is_outgoing=True, origin="human", text="pong three with details", ts=NOW - 1_000),
+            ]
+        )
+        await store.connection.execute(
+            "UPDATE messages SET deleted_at = ? WHERE chat_id = ? AND msg_id = 10",
+            (NOW - 5_400, CHAT_ID),
+        )
+        await store.connection.commit()
+
+        profile = await store.get_style_profile(CHAT_ID, now=NOW, max_exchange_turns=1)
+        assert profile is not None
+        assert profile.sample_size_turns == 5
+        assert all(c.kind != "quote_reply" for c in profile.candidates)
+
+        by_owner_id = {m.msg_id: c for c in profile.candidates for m in c.messages if m.role == "owner"}
+        assert by_owner_id[11].kind == "owner_initiated"
+        assert [m.msg_id for m in by_owner_id[11].messages] == [11]
+        assert by_owner_id[12].kind == "owner_initiated"
+        assert [m.msg_id for m in by_owner_id[12].messages] == [12]
+
+        # Even under tight max_candidates=2 stratification, neither dangling reply is promoted as quote_reply.
+        stratified = await store.get_style_profile(
+            CHAT_ID, now=NOW, max_candidates=2, max_exchange_turns=1
+        )
+        assert stratified is not None
+        assert all(c.kind != "quote_reply" for c in stratified.candidates)
+
+
+async def test_style_profile_owner_self_reply_does_not_duplicate_owner_msgs_or_emit_peerless_quote_reply(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "self_reply.db"
+    async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
+        await store.upsert_messages(
+            [
+                # Turn 1: owner-initiated message msg 1.
+                _msg(CHAT_ID, 1, is_outgoing=True, origin="human", text="initial thought", ts=NOW - 5_000),
+                # Turn 2: cross-turn owner self-reply to msg 1 without any peer context.
+                _msg(
+                    CHAT_ID,
+                    2,
+                    is_outgoing=True,
+                    origin="human",
+                    text="following up on my thought",
+                    reply_to_msg_id=1,
+                    ts=NOW - 4_000,
+                ),
+                # Turn 3: intra-turn owner self-reply (msg 4 -> msg 3) without any peer context.
+                _msg(CHAT_ID, 3, is_outgoing=True, origin="human", text="second idea", ts=NOW - 3_000),
+                _msg(
+                    CHAT_ID,
+                    4,
+                    is_outgoing=True,
+                    origin="human",
+                    text="clarifying second idea",
+                    reply_to_msg_id=3,
+                    ts=NOW - 2_980,
+                ),
+                # Turn 4: peer burst + owner reply that quote-replies to older owner msg 1.
+                _msg(CHAT_ID, 5, is_outgoing=False, origin="peer", text="what did you mean?", ts=NOW - 1_010),
+                _msg(
+                    CHAT_ID,
+                    6,
+                    is_outgoing=True,
+                    origin="human",
+                    text="meant this part",
+                    reply_to_msg_id=1,
+                    ts=NOW - 1_000,
+                ),
+            ]
+        )
+
+        profile = await store.get_style_profile(CHAT_ID, now=NOW, max_exchange_turns=1)
+        assert profile is not None
+        assert profile.sample_size_turns == 4
+        c1, c2, c3, c4 = profile.candidates
+
+        assert c1.kind == "owner_initiated"
+        assert [m.msg_id for m in c1.messages] == [1]
+
+        # Cross-turn owner self-reply without peer context: NOT quote_reply, and msg 1 NOT duplicated.
+        assert c2.kind == "owner_initiated"
+        assert [m.msg_id for m in c2.messages] == [2]
+
+        # Intra-turn owner self-reply without peer context: NOT quote_reply.
+        assert c3.kind == "owner_initiated"
+        assert [m.msg_id for m in c3.messages] == [3, 4]
+
+        # Even when Turn 4 has peer context (msg 5), older owner msg 1 is NOT pulled into Turn 4.
+        assert [m.msg_id for m in c4.messages] == [5, 6]
+
+        # Global non-overlapping owner msg_id invariant across all candidates.
+        all_owner_ids = [m.msg_id for c in profile.candidates for m in c.messages if m.role == "owner"]
+        assert all_owner_ids == [1, 2, 3, 4, 6]
+        assert len(all_owner_ids) == len(set(all_owner_ids))
 
 
 async def test_style_profile_high_volume_multi_week_spreads_without_final_evening_domination(

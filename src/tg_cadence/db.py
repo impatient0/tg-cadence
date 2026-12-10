@@ -12,7 +12,7 @@ import re
 import statistics
 import time
 from collections import Counter
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -464,12 +464,18 @@ def _row_to_style_candidate_message(
 def _classify_candidate_kind(
     peer_messages: Sequence[StyleCandidateMessage],
     owner_messages: Sequence[StyleCandidateMessage],
+    *,
+    has_resolved_peer_reply_target: bool = False,
 ) -> StyleCandidateKind:
-    """Classify candidate snippet kind per Cadence Protocol v1.7 §4.2 and Envoy ADR 0012 §2."""
-    if any(msg.reply_to_msg_id is not None for msg in owner_messages):
-        return "quote_reply"
+    """Classify candidate snippet kind per Cadence Protocol v1.7 / v1.8 §4.2 and Envoy ADR 0012 §2."""
+    has_reply_to = any(msg.reply_to_msg_id is not None for msg in owner_messages)
     if not peer_messages:
+        # Cadence Protocol v1.8 §4.2: peerless owner replies without a resolvable peer target are owner_initiated.
+        if has_reply_to and has_resolved_peer_reply_target:
+            return "quote_reply"
         return "owner_initiated"
+    if has_reply_to:
+        return "quote_reply"
     if len(owner_messages) == 1:
         owner_text = (owner_messages[0].text or "").strip()
         has_owner_reaction = any(
@@ -711,24 +717,69 @@ def _select_style_candidates(
     ]
 
 
+def _collect_resolved_peer_targets(
+    owner_messages: Sequence[StyleCandidateMessage],
+    existing_msg_ids: set[int],
+    peer_reply_targets: Mapping[int, StyleCandidateMessage] | None,
+) -> list[StyleCandidateMessage]:
+    """Return deduplicated resolved peer reply targets absent from existing_msg_ids in chronological order."""
+    if not peer_reply_targets:
+        return []
+    targets: list[StyleCandidateMessage] = []
+    seen_ids: set[int] = set()
+    for msg in owner_messages:
+        rid = msg.reply_to_msg_id
+        if rid is None or rid in existing_msg_ids or rid in seen_ids:
+            continue
+        target = peer_reply_targets.get(rid)
+        if target is not None:
+            seen_ids.add(rid)
+            targets.append(target)
+    targets.sort(key=lambda m: (m.timestamp, m.msg_id))
+    return targets
+
+
 def _cap_single_turn_messages(
     turn: _SegmentedCandidateTurn,
     *,
     max_messages: int = _STYLE_MAX_SNIPPET_MESSAGES,
+    peer_reply_targets: Mapping[int, StyleCandidateMessage] | None = None,
 ) -> _SegmentedCandidateTurn:
-    total = len(turn.peer_messages) + len(turn.owner_messages)
-    if total <= max_messages:
-        return turn
     owner_kept = list(turn.owner_messages[-max_messages:])
-    peer_room = max(0, max_messages - len(owner_kept))
-    peer_kept = list(turn.peer_messages[-peer_room:]) if peer_room > 0 else []
+    owner_ids = {m.msg_id for m in owner_kept}
+    remaining_room = max(0, max_messages - len(owner_kept))
+    referenced_targets = _collect_resolved_peer_targets(
+        owner_kept,
+        owner_ids,
+        peer_reply_targets,
+    )
+    if len(referenced_targets) > remaining_room:
+        targets_kept = referenced_targets[-remaining_room:] if remaining_room > 0 else []
+    else:
+        targets_kept = referenced_targets
+    target_ids = {m.msg_id for m in targets_kept}
+
+    peer_room = max(0, remaining_room - len(targets_kept))
+    unreferenced_peers = [m for m in turn.peer_messages if m.msg_id not in target_ids]
+    peer_kept = unreferenced_peers[-peer_room:] if peer_room > 0 else []
+
+    in_turn_peer_ids = {p.msg_id for p in turn.peer_messages}
+    if (
+        len(turn.peer_messages) + len(turn.owner_messages) <= max_messages
+        and all(m.msg_id in in_turn_peer_ids for m in targets_kept)
+    ):
+        return turn
+
+    combined_msgs = [*targets_kept, *peer_kept, *owner_kept]
+    combined_msgs.sort(key=lambda m: (m.timestamp, m.msg_id))
+    all_peers = sorted([*targets_kept, *peer_kept], key=lambda m: (m.timestamp, m.msg_id))
     return _SegmentedCandidateTurn(
         kind=turn.kind,
-        peer_messages=peer_kept,
+        peer_messages=all_peers,
         owner_messages=owner_kept,
         start_ts=turn.start_ts,
         end_ts=turn.end_ts,
-        messages=tuple([*peer_kept, *owner_kept]),
+        messages=tuple(combined_msgs),
     )
 
 
@@ -738,21 +789,40 @@ def _widen_candidate_turns(
     max_exchange_turns: int,
     max_prompt_gap_sec: int,
     max_messages: int = _STYLE_MAX_SNIPPET_MESSAGES,
+    peer_reply_targets: Mapping[int, StyleCandidateMessage] | None = None,
 ) -> list[_SegmentedCandidateTurn]:
     """Widen contiguous gap-bounded alternating peer<->owner turns up to max_exchange_turns (Cadence Protocol v1.8 §4.2)."""
     if not segmented_turns:
         return []
     if max_exchange_turns <= 1:
-        return [_cap_single_turn_messages(t, max_messages=max_messages) for t in segmented_turns]
+        return [
+            _cap_single_turn_messages(
+                t,
+                max_messages=max_messages,
+                peer_reply_targets=peer_reply_targets,
+            )
+            for t in segmented_turns
+        ]
 
     widened: list[_SegmentedCandidateTurn] = []
     idx = 0
     total_turns = len(segmented_turns)
     while idx < total_turns:
-        first = _cap_single_turn_messages(segmented_turns[idx], max_messages=max_messages)
+        first = _cap_single_turn_messages(
+            segmented_turns[idx],
+            max_messages=max_messages,
+            peer_reply_targets=peer_reply_targets,
+        )
+        first_msgs = (
+            list(first.messages)
+            if first.messages is not None
+            else [*first.peer_messages, *first.owner_messages]
+        )
         block = [first]
-        turn_count = 1 if not first.peer_messages else 2
-        msg_count = len(first.peer_messages) + len(first.owner_messages)
+        extra_targets: list[StyleCandidateMessage] = []
+        block_msg_ids = {m.msg_id for m in first_msgs}
+        turn_count = 1 if not segmented_turns[idx].peer_messages else 2
+        msg_count = len(first_msgs)
 
         while idx + 1 < total_turns:
             nxt = segmented_turns[idx + 1]
@@ -764,24 +834,44 @@ def _widen_candidate_turns(
             if turn_count + 2 > max_exchange_turns:
                 break
             nxt_msgs = len(nxt.peer_messages) + len(nxt.owner_messages)
-            if msg_count + nxt_msgs > max_messages:
+            nxt_base_ids = {m.msg_id for m in nxt.peer_messages} | {
+                m.msg_id for m in nxt.owner_messages
+            }
+            nxt_extra_targets = _collect_resolved_peer_targets(
+                nxt.owner_messages,
+                block_msg_ids | nxt_base_ids,
+                peer_reply_targets,
+            )
+            if msg_count + nxt_msgs + len(nxt_extra_targets) > max_messages:
                 break
             block.append(nxt)
+            extra_targets.extend(nxt_extra_targets)
+            block_msg_ids.update(nxt_base_ids)
+            block_msg_ids.update(m.msg_id for m in nxt_extra_targets)
             turn_count += 2
-            msg_count += nxt_msgs
+            msg_count += nxt_msgs + len(nxt_extra_targets)
             idx += 1
 
         if len(block) == 1:
-            widened.append(block[0])
+            widened.append(first)
         else:
-            combined_msgs: list[StyleCandidateMessage] = []
-            combined_peer: list[StyleCandidateMessage] = []
-            combined_owner: list[StyleCandidateMessage] = []
-            for item in block:
+            combined_msgs: list[StyleCandidateMessage] = [*first_msgs]
+            combined_peer: list[StyleCandidateMessage] = [*first.peer_messages]
+            combined_owner: list[StyleCandidateMessage] = [*first.owner_messages]
+            seen_ids = {m.msg_id for m in combined_msgs}
+            for item in block[1:]:
                 combined_peer.extend(item.peer_messages)
                 combined_owner.extend(item.owner_messages)
-                combined_msgs.extend(item.peer_messages)
-                combined_msgs.extend(item.owner_messages)
+                for msg in (*item.peer_messages, *item.owner_messages):
+                    if msg.msg_id not in seen_ids:
+                        seen_ids.add(msg.msg_id)
+                        combined_msgs.append(msg)
+            for target in extra_targets:
+                if target.msg_id not in seen_ids:
+                    seen_ids.add(target.msg_id)
+                    combined_msgs.append(target)
+            if extra_targets:
+                combined_msgs.sort(key=lambda m: (m.timestamp, m.msg_id))
             combined_kind: StyleCandidateKind = (
                 "quote_reply"
                 if any(item.kind == "quote_reply" for item in block)
@@ -809,6 +899,7 @@ def _segment_candidate_turns(
     daemon_reactions: set[tuple[int, str]],
     max_prompt_gap_sec: int,
     sticker_meta_map: dict[str, tuple[str | None, str | None, bool]] | None = None,
+    peer_reply_targets: Mapping[int, StyleCandidateMessage] | None = None,
 ) -> list[_SegmentedCandidateTurn]:
     """Group <60s consecutive authentic owner bubbles into turns with <= max_prompt_gap_sec peer bursts (Cadence Protocol v1.7, Envoy ADR 0012 §2)."""
     turns: list[_SegmentedCandidateTurn] = []
@@ -822,9 +913,21 @@ def _segment_candidate_turns(
         nonlocal current_peer_burst, current_owner_msgs, first_owner_ts, last_owner_ts
         if current_owner_msgs:
             assert first_owner_ts is not None and last_owner_ts is not None
+            has_resolved_peer_reply_target = bool(
+                peer_reply_targets
+                and any(
+                    msg.reply_to_msg_id is not None
+                    and msg.reply_to_msg_id in peer_reply_targets
+                    for msg in current_owner_msgs
+                )
+            )
             turns.append(
                 _SegmentedCandidateTurn(
-                    kind=_classify_candidate_kind(current_peer_burst, current_owner_msgs),
+                    kind=_classify_candidate_kind(
+                        current_peer_burst,
+                        current_owner_msgs,
+                        has_resolved_peer_reply_target=has_resolved_peer_reply_target,
+                    ),
                     peer_messages=current_peer_burst,
                     owner_messages=current_owner_msgs,
                     start_ts=first_owner_ts,
@@ -3010,7 +3113,11 @@ class SqliteStore:
 
         async def _load_window(
             cutoff_ts: int,
-        ) -> tuple[list[_SegmentedCandidateTurn], list[aiosqlite.Row]]:
+        ) -> tuple[
+            list[_SegmentedCandidateTurn],
+            list[aiosqlite.Row],
+            dict[int, StyleCandidateMessage],
+        ]:
             # ADR 0002 §4 & Cadence Protocol v1.7 §4.2: exclude origin='daemon' and outbound_jobs.sent_msg_ids_json.
             async with conn.execute(
                 f"""
@@ -3039,7 +3146,7 @@ class SqliteStore:
                 owner_rows_desc = await cur.fetchall()
 
             if not owner_rows_desc:
-                return [], []
+                return [], [], {}
 
             owner_rows = list(reversed(owner_rows_desc))
             authentic_owner_text_ids = {
@@ -3048,7 +3155,7 @@ class SqliteStore:
                 if isinstance(row["text"], str) and row["text"].strip()
             }
             if not authentic_owner_text_ids:
-                return [], owner_rows
+                return [], owner_rows, {}
 
             min_ts = int(owner_rows[0]["timestamp"])
             min_msg_id = int(owner_rows[0]["msg_id"])
@@ -3092,12 +3199,62 @@ class SqliteStore:
                 window_dialog_rows = await cur.fetchall()
 
             dialog_rows = [*reversed(leading_rows_desc), *window_dialog_rows]
-            sticker_ids_in_dialog: set[str] = set()
+            dialog_rows_by_id = {int(row["msg_id"]): row for row in dialog_rows}
+            referenced_reply_ids: set[int] = set()
             for row in dialog_rows:
+                if int(row["msg_id"]) not in authentic_owner_text_ids:
+                    continue
+                raw_reply_to = row["reply_to_msg_id"]
+                if raw_reply_to is not None and not isinstance(raw_reply_to, bool):
+                    referenced_reply_ids.add(int(raw_reply_to))
+
+            missing_reply_ids = sorted(
+                rid for rid in referenced_reply_ids if rid not in dialog_rows_by_id
+            )
+            fetched_reply_rows: list[aiosqlite.Row] = []
+            if missing_reply_ids:
+                chunk_size = 500
+                for idx in range(0, len(missing_reply_ids), chunk_size):
+                    chunk = missing_reply_ids[idx : idx + chunk_size]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    async with conn.execute(
+                        f"""
+                        SELECT msg_id, is_outgoing, origin, text, media_type,
+                               {media_meta_col}, {reply_to_col}, timestamp, {reactions_col}
+                        FROM messages
+                        WHERE chat_id = ?
+                          {deleted_clause}
+                          AND is_outgoing = 0
+                          AND msg_id IN ({placeholders})
+                        """,
+                        [target_chat_id, *chunk],
+                    ) as cur:
+                        fetched_reply_rows.extend(await cur.fetchall())
+
+            sticker_ids_in_dialog: set[str] = set()
+            for row in (*dialog_rows, *fetched_reply_rows):
                 _, sid, _, _ = _parse_sticker_meta_fields(row["media_meta_json"])
                 if sid is not None:
                     sticker_ids_in_dialog.add(sid)
             sticker_meta_map = await self._load_sticker_meta_map(sticker_ids_in_dialog)
+
+            peer_reply_targets: dict[int, StyleCandidateMessage] = {}
+            for rid in referenced_reply_ids:
+                row = dialog_rows_by_id.get(rid)
+                if row is not None and not bool(row["is_outgoing"]):
+                    peer_reply_targets[rid] = _row_to_style_candidate_message(
+                        row,
+                        daemon_reactions=daemon_reactions,
+                        sticker_meta_map=sticker_meta_map,
+                    )
+            for row in fetched_reply_rows:
+                rid = int(row["msg_id"])
+                peer_reply_targets[rid] = _row_to_style_candidate_message(
+                    row,
+                    daemon_reactions=daemon_reactions,
+                    sticker_meta_map=sticker_meta_map,
+                )
+
             turns = _segment_candidate_turns(
                 dialog_rows,
                 authentic_owner_text_ids,
@@ -3105,16 +3262,19 @@ class SqliteStore:
                 daemon_reactions=daemon_reactions,
                 max_prompt_gap_sec=effective_max_prompt_gap_sec,
                 sticker_meta_map=sticker_meta_map,
+                peer_reply_targets=peer_reply_targets,
             )
-            return turns, owner_rows
+            return turns, owner_rows, peer_reply_targets
 
         primary_cutoff_ts = current_now - (validated_days * 86400)
         active_cutoff_ts = primary_cutoff_ts
-        segmented_turns, owner_rows = await _load_window(primary_cutoff_ts)
+        segmented_turns, owner_rows, peer_reply_targets = await _load_window(primary_cutoff_ts)
 
         if len(segmented_turns) < _STYLE_MIN_TURNS and validated_days < _STYLE_MAX_LOOKBACK_DAYS:
             fallback_cutoff_ts = current_now - (_STYLE_MAX_LOOKBACK_DAYS * 86400)
-            segmented_turns, owner_rows = await _load_window(fallback_cutoff_ts)
+            segmented_turns, owner_rows, peer_reply_targets = await _load_window(
+                fallback_cutoff_ts
+            )
             active_cutoff_ts = fallback_cutoff_ts
 
         if len(segmented_turns) < _STYLE_MIN_TURNS:
@@ -3187,6 +3347,7 @@ class SqliteStore:
             segmented_turns,
             max_exchange_turns=effective_max_exchange_turns,
             max_prompt_gap_sec=effective_max_prompt_gap_sec,
+            peer_reply_targets=peer_reply_targets,
         )
         candidates = _select_style_candidates(
             widened_turns,
