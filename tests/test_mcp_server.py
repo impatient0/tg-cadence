@@ -3307,6 +3307,9 @@ async def test_mcp_viewport_hold_and_leave_chat_on_multi_and_dialog(tmp_path: Pa
                         {"up_to_msg_id": 10, "hold_in_chat_sec": 30.0, "offline_delay_sec": 2.0},
                     )
                     assert not res_read.is_error
+                    await clock.advance_until(
+                        lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "viewport_hold"
+                    )
                     await clock.advance(0.1)
 
                     res_chat = await sess.call_tool("read_chat", {})
@@ -3338,6 +3341,9 @@ async def test_mcp_viewport_hold_and_leave_chat_on_multi_and_dialog(tmp_path: Pa
                         },
                     )
                     assert not res_typed.is_error
+                    await clock.advance_until(
+                        lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "pre_typing_delay"
+                    )
                     await clock.advance(1.0)
                     assert fake_client.typing_calls == []
                     await clock.advance(0.6)
@@ -3380,6 +3386,7 @@ async def test_mcp_viewport_hold_and_leave_chat_on_multi_and_dialog(tmp_path: Pa
                         },
                     )
                     assert not res_mcp_typed.is_error
+                    await clock.advance_until(lambda: len(fake_client.typing_calls) == 1)
                     await clock.advance(0.05)
                     assert len(fake_client.typing_calls) == 1
                     assert fake_client.typing_calls[0][0] == 101
