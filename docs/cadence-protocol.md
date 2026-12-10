@@ -9,9 +9,9 @@ description: Canonical Cadence Protocol v1 wire specification between Envoy and 
 > messenger transport servers (with `tg-cadence` as the `v1` reference implementation) implement it.
 > Copies vendored into connector repositories should mirror Envoy's copy verbatim and track the source commit via the header comment below.
 
-<!-- cadence-protocol-version: 1.8 -->
+<!-- cadence-protocol-version: 1.9 -->
 <!-- canonical-source: envoy -->
-<!-- synced-from: envoy@c8ce6dc -->
+<!-- synced-from: envoy@e8e6e1c -->
 
 ## 1. Overview & Roles
 
@@ -23,18 +23,18 @@ The **Cadence Protocol** defines the wire contract between **Envoy** (the LLM ru
   own all mutable per-chat settings (`tags`, `mode_override`, `external_peer_id`, `typing_patience`), `autonomy_paused` circuit-breaker state, and 3-tier behavioral takeover blackout windows (`takeover_cooldown.*`), receive signed raw webhooks (short-circuiting `ignore`, `observe_only`, and paused chats at ingress while optionally tracking observability-only `peer_typing` and `daemon_activity` state), mint scoped `"ro"` / `"rw"` single-chat tokens via `/mcp` `mint_dialog_token`, own typing-aware burst settling and continuous probabilistic `focus` attention/presence scheduling, resolve 3-tier behavioral policies (including policy-gated `early_read_before_llm` after pre-LLM media checks), run per-dialog LLM turns over isolated single-chat MCP sessions, process media metadata-first, synchronize long-term memory, and orchestrate owner escalations, brief manual Dashboard takeovers, and missions.
 - **Zero shared signing secret:**
   Envoy never holds the connector's token-signing secret;
-  it uses static scoped Bearer tokens for `/mcp` (`mode: "control"` for token minting, cross-chat job cancellation, and explicit `origin = "human"` manual sends) and `/mcp/ro` (`mode: "ro"` for inbox polling with optional rolling volume sums, passive history sync, cold-start `StyleProfile` lookup, and privacy-safe pacing-history sampling), plus short-lived single-chat Bearer tokens minted via `mint_dialog_token`.
+  it uses static scoped Bearer tokens for `/mcp` (`mode: "control"` for token minting, cross-chat job cancellation, and explicit `origin = "human"` manual sends) and `/mcp/ro` (`mode: "ro"` for inbox polling with optional rolling volume sums, passive history sync, cold-start `StyleProfile` lookup, sticker/emoji pragmatics context lookup, sticker thumbnail previews, and privacy-safe pacing-history sampling), plus short-lived single-chat Bearer tokens minted via `mint_dialog_token`.
 
 ---
 
 ## 2. Transport Surfaces & Authentication
 
-A `v1` connector exposes four HTTP surfaces on its private internal base URL (for example, `http://127.0.0.1:8765`), all authenticated with `Authorization: Bearer <token>`:
+A `v1` connector exposes five HTTP surfaces on its private internal base URL (for example, `http://127.0.0.1:8765`), all authenticated with `Authorization: Bearer <token>`:
 
 | Surface | Transport | Required Token Scope | Purpose |
 | :--- | :--- | :--- | :--- |
 | `POST /mcp` | MCP Streamable HTTP | `mode: "control"` (multi-chat) | Orchestrator control surface; Envoy calls `mint_dialog_token`, `cancel_outbound_jobs`, and `send_human_message` only. |
-| `POST /mcp/ro` | MCP Streamable HTTP | `mode: "ro"` (multi-chat) | Read-only inbox polling, passive history sync, cold-start `StyleProfile` lookup, and privacy-safe pacing-history sampling. |
+| `POST /mcp/ro` | MCP Streamable HTTP | `mode: "ro"` (multi-chat) | Read-only inbox polling, passive history sync, cold-start `StyleProfile` lookup, sticker/emoji pragmatics context lookup, and privacy-safe pacing-history sampling. |
 | `POST /mcp/dialog` | MCP Streamable HTTP | Single-chat token (`chats: [<chat_id>]`, `mode` in `{"ro", "rw"}`) | Isolated per-dialog runtime; **zero** tools accept a `chat_id` parameter. |
 | `GET /media/dialog/{msg_id}` | HTTP GET (binary stream) | Single-chat token (`chats: [<chat_id>]`) | On-demand attachment or thumbnail download (`?thumb_only=true`). |
 | `GET /media/sticker/{sticker_id}` | HTTP GET (binary stream) | Multi-chat `mode: "ro"` or `mode: "control"` token | (`v1.8`) Read-only sticker image or static preview thumbnail download (`?thumb_only=true`) keyed by opaque stable `sticker_id`. |
@@ -240,8 +240,8 @@ Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact
 | :--- | :--- | :--- | :--- |
 | `get_inbox_status` | `limit` (int, default `20`), `cursor` (str, opt), `unread_only` (bool, default `false`), `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `include_preview` (bool, default `true`), `preview_chars` (int, default `120`), `volume_window_days` (int `1..90`, opt, `v1.5`) | `InboxStatusResponse` | Cursor-paginated summary of visible private dialogs plus global owner presence; when `volume_window_days` is provided, populates `volume_chars` and `volume_min_msg_id` per dialog over `[now - window, now]`. |
 | `read_chat` | `chat_id` (int, req), `limit` (int, default `30`), `before_msg_id` (int, opt), `around_msg_id` (int, opt), `after_msg_id` (int, opt) | `ReadChatResponse` | Reads ordered messages without sending read receipts. |
-| `get_style_profile` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_candidates` (int `1..100`, opt, default `40`, `v1.7`), `max_prompt_gap_sec` (int `60..86400`, opt, default `1800`, `v1.7`), `max_exchange_turns` (int `1..12`, opt, default `6`, `v1.8`) | `StyleProfile \| null` | (`v1.7` / `v1.8`) Returns per-dialog authentic owner `metrics`, `latest_owner_msg_id`, `top_emojis`, `top_reactions`, and gap-bounded multi-turn `candidates` snippets widened up to `max_exchange_turns` alternating turns (retiring legacy `descriptors` and `sample_turns`) or `null` on cold start; omitted from `/mcp/dialog` and `read_chat`. |
-| `get_sticker_emoji_context` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_stickers` (int `1..50`, opt, default `15`), `max_emojis` (int `1..30`, opt, default `10`), `samples_per_item` (int `1..10`, opt, default `3`), `context_messages_before` (int `0..10`, opt, default `4`) | `StickerEmojiContextResponse` | (`v1.8`) Returns entity-grouped authentic owner sticker and recurring inline-emoji usage occurrences with surrounding context messages for Envoy's per-chat pragmatics curator; strictly excludes `origin = "daemon"` and deleted rows; omitted from `/mcp/dialog` and `/mcp`. |
+| `get_style_profile` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_candidates` (int `1..100`, opt, default `40`, `v1.7`), `max_prompt_gap_sec` (int `60..86400`, opt, default `1800`, `v1.7`), `max_exchange_turns` (int `1..12`, opt, default `6`, `v1.8`) | `StyleProfile \| null` | (`v1.7` / `v1.8` / `v1.9`) Returns per-dialog authentic owner `metrics`, `latest_owner_msg_id`, `top_emojis`, `top_reactions` (excluding daemon-placed reactions in `v1.9`), and gap-bounded multi-turn `candidates` snippets widened up to `max_exchange_turns` alternating turns plus `kind: "reaction"` pure reaction-only turns (`v1.9`) (retiring legacy `descriptors` and `sample_turns`) or `null` on cold start; omitted from `/mcp/dialog` and `read_chat`. |
+| `get_sticker_emoji_context` | `chat_id` (int, req), `lookback_days` (int `1..365`, opt, default `180`), `max_stickers` (int `1..50`, opt, default `15`), `max_emojis` (int `1..30`, opt, default `10`), `max_reactions` (int `1..30`, opt, default `10`, `v1.9`), `samples_per_item` (int `1..10`, opt, default `3`), `context_messages_before` (int `0..10`, opt, default `4`) | `StickerEmojiContextResponse` | (`v1.8` / `v1.9`) Returns entity-grouped authentic owner sticker, recurring inline-emoji, and owner-chosen reaction (`v1.9`) usage occurrences with surrounding context messages for Envoy's per-chat pragmatics curator; strictly excludes `origin = "daemon"`, daemon-placed reactions from `outbound_jobs`, and deleted rows; omitted from `/mcp/dialog` and `/mcp`. |
 | `get_pacing_history` | `chat_ids` (list[int], opt), `since` (int epoch sec, opt), `until` (int epoch sec, opt), `max_chats` (int, default `25`, max `100`), `max_messages_per_chat` (int, default `500`, max `2000`), `max_total_messages` (int, default `10000`, max `25000`) | `PacingHistoryResponse` | (`v1.4`) Returns bounded, privacy-safe chronological timing history (`msg_id`, `is_outgoing`, `origin`, `timestamp`, `char_len`, `ends_with_question`, zero plaintext bodies) for Envoy's pacing curve workbench; omitted from `/mcp/dialog` and `/mcp`. |
 
 #### `get_pacing_history` Invariants (`v1.4`)
@@ -263,28 +263,30 @@ Envoy uses `/mcp/ro` for passive memory sync, mission target validation, contact
 - **Structural fields without plaintext:**
   `char_len` is `len(text)` (`0` when `text` is `NULL`/empty), and `ends_with_question` is `true` iff `text` is non-empty and ends with `"?"` or `"？"` after stripping trailing whitespace.
 
-#### `get_style_profile` Invariants (`v1.7` / `v1.8`)
+#### `get_style_profile` Invariants (`v1.7` / `v1.8` / `v1.9`)
 
 - **Strictly mechanical extraction & zero MTProto I/O:**
   reads strictly from the local SQLite mirror (`messages` and `outbound_jobs`) without triggering Telegram network calls or read receipts, and emits zero English prompt prose (retiring `descriptors` and `sample_turns` in `v1.7`; Envoy owns prompt wording and LLM curation).
 - **Visibility fuses & validation bounds:**
   enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`, and rejects out-of-range `lookback_days` (`1..365`), `max_candidates` (`1..100`), `max_prompt_gap_sec` (`60..86400`), or `max_exchange_turns` (`1..12`) with an MCP tool error.
-- **Authentic owner hygiene:**
+- **Authentic owner hygiene (`v1.9` daemon-reaction exclusion):**
   excludes `deleted_at IS NOT NULL`, `origin = "daemon"`, and legacy outgoing `origin = "unknown"` rows listed in `outbound_jobs.sent_msg_ids_json` from both owner `metrics` and candidate snippets;
+  in `v1.9`, also excludes daemon-placed `(msg_id, emoji)` reaction pairs recorded in `outbound_jobs` (`job_type = 'send_reaction'`, `status IN ('sent', 'completed')`, non-null `payload.emoji`) when computing `top_reactions`, `reaction_rate`, and `kind: "reaction"` candidates;
   returns `null` when fewer than the connector's minimum authentic owner turns exist in the lookback window.
-- **Gap-bounded multi-turn candidate snippets (`v1.8`):**
+- **Gap-bounded multi-turn & reaction-only candidate snippets (`v1.8` / `v1.9`):**
   groups consecutive authentic owner bubbles (`< 60s` intra-turn gap) into turns and widens reply snippets up to `max_exchange_turns` contiguous alternating peer↔owner turns (each consecutive turn gap `<= max_prompt_gap_sec`, default `1800s`, capped at a `30`-message safety ceiling per candidate), avoiding overlapping owner turns across distinct candidates;
-  each snippet message preserves `msg_id`, `role` (`"peer"` | `"owner"`), `timestamp`, `text`, `reply_to_msg_id`, `media_type`, `sticker_emoji`, optional `v1.8` `sticker_id` / `sticker_set_name` / `sticker_animated`, and `reactions`, tags `kind` (`"reply"` | `"owner_initiated"` | `"quote_reply"` | `"reaction_or_short"`), and stratifies up to `max_candidates` across recency, multi-bubble replies, owner-initiated openers, and authentic quote-reply turns (`reply_to_msg_id != null`).
+  in `v1.9`, also extracts authentic owner reaction-only turns (non-deleted peer messages carrying at least one authentic non-daemon `chosen: true` reaction with no subsequent authentic owner message within `max_prompt_gap_sec`, paired with preceding context messages) tagged `kind: "reaction"`;
+  each snippet message preserves `msg_id`, `role` (`"peer"` | `"owner"`), `timestamp`, `text`, `reply_to_msg_id`, `media_type`, `sticker_emoji`, optional `v1.8` `sticker_id` / `sticker_set_name` / `sticker_animated`, and `reactions`, tags `kind` (`"reply"` | `"owner_initiated"` | `"quote_reply"` | `"reaction_or_short"` | `"reaction"`), and stratifies up to `max_candidates` across recency, multi-bubble replies, owner-initiated openers, authentic quote-reply turns (`reply_to_msg_id != null`), and authentic reaction-only turns (`v1.9`).
 
-#### `get_sticker_emoji_context` Invariants (`v1.8`)
+#### `get_sticker_emoji_context` Invariants (`v1.8` / `v1.9`)
 
 - **Strictly mechanical & zero MTProto I/O:**
   reads strictly from the local SQLite mirror (`messages`, `outbound_jobs`, and the connector's internal sticker metadata table) without triggering Telegram network calls or read receipts.
 - **Visibility fuses & validation bounds:**
-  enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`, and rejects out-of-range `lookback_days` (`1..365`), `max_stickers` (`1..50`), `max_emojis` (`1..30`), `samples_per_item` (`1..10`), or `context_messages_before` (`0..10`) with an MCP tool error.
-- **Authentic owner hygiene & entity grouping:**
-  excludes `deleted_at IS NOT NULL`, `origin = "daemon"`, and legacy `outbound_jobs.sent_msg_ids_json` messages when counting `owner_send_count` or selecting target occurrences;
-  groups owner stickers by opaque stable `sticker_id` (returning top `max_stickers` by frequency/recency with `sticker_set_name`, `sticker_emoji`, `animated`, `owner_send_count`, a representative `sample_msg_id` for media/thumbnail download, and up to `samples_per_item` context windows containing up to `context_messages_before` preceding messages plus the target owner message) and groups recurring inline owner emojis similarly (top `max_emojis` by frequency/recency).
+  enforces the immutable denylist, `DENYLISTED_CHAT_IDS`, and optional `ALLOWED_CHAT_IDS`, and rejects out-of-range `lookback_days` (`1..365`), `max_stickers` (`1..50`), `max_emojis` (`1..30`), `max_reactions` (`1..30`, `v1.9`), `samples_per_item` (`1..10`), or `context_messages_before` (`0..10`) with an MCP tool error.
+- **Authentic owner hygiene & entity grouping (`v1.9` reactions):**
+  excludes `deleted_at IS NOT NULL`, `origin = "daemon"`, and legacy `outbound_jobs.sent_msg_ids_json` messages when counting `owner_send_count` or selecting target sticker/emoji occurrences, and in `v1.9` excludes daemon-placed `(msg_id, emoji)` pairs recorded in `outbound_jobs` (`job_type = 'send_reaction'`, `status IN ('sent', 'completed')`, non-null `payload.emoji`) when counting `owner_reaction_count` or selecting target reaction occurrences;
+  groups owner stickers by opaque stable `sticker_id` (returning top `max_stickers` by frequency/recency with `sticker_set_name`, `sticker_emoji`, `animated`, `owner_send_count`, a representative `sample_msg_id` for media/thumbnail download, and up to `samples_per_item` context windows containing up to `context_messages_before` preceding messages plus the target owner message), groups recurring inline owner emojis similarly (top `max_emojis` by frequency/recency), and in `v1.9` groups authentic owner-chosen reactions (`chosen == true` on non-deleted messages in `lookback_days`, returning `sample_size_reaction_msgs` and top `max_reactions` by frequency/recency with `emoji`, `owner_reaction_count`, and up to `samples_per_item` context windows containing up to `context_messages_before` preceding messages ending with the reacted-to target message with `reactions[]` intact).
 
 ### 4.3 Isolated Single-Dialog Surface (`/mcp/dialog`)
 
@@ -499,7 +501,7 @@ Messages are returned in chronological order;
 }
 ```
 
-### `StyleProfile` (`get_style_profile`, `v1.7`)
+### `StyleProfile` (`get_style_profile`, `v1.7` / `v1.8`)
 
 ```json
 {
@@ -557,12 +559,13 @@ Messages are returned in chronological order;
 }
 ```
 
-### `StickerEmojiContextResponse` (`get_sticker_emoji_context`, `v1.8`)
+### `StickerEmojiContextResponse` (`get_sticker_emoji_context`, `v1.8` / `v1.9`)
 
 ```json
 {
   "chat_id": 1001,
   "sample_size_sticker_msgs": 18,
+  "sample_size_reaction_msgs": 14,
   "latest_owner_msg_id": 862710,
   "stickers": [
     {
@@ -638,6 +641,33 @@ Messages are returned in chronological order;
               "sticker_set_name": null,
               "sticker_animated": null,
               "reactions": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "reactions": [
+    {
+      "emoji": "🔥",
+      "owner_reaction_count": 6,
+      "samples": [
+        {
+          "messages": [
+            {
+              "msg_id": 862714,
+              "role": "peer",
+              "timestamp": 1796679500,
+              "text": "booked the ramen place for 8pm",
+              "reply_to_msg_id": null,
+              "media_type": null,
+              "sticker_emoji": null,
+              "sticker_id": null,
+              "sticker_set_name": null,
+              "sticker_animated": null,
+              "reactions": [
+                { "emoji": "🔥", "count": 1, "chosen": true }
+              ]
             }
           ]
         }
