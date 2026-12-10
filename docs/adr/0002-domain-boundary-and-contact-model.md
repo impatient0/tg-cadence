@@ -6,7 +6,7 @@ description: Defines the strict boundary between tg-cadence and external LLM age
 
 ## Status
 
-Accepted (`StyleProfile` turn sampling refined by [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md); mutable per-contact policy columns in §3–4 superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md)).
+Accepted (`StyleProfile` turn sampling refined by [ADR 0005](0005-cross-repo-delay-boundary-and-style-stratification.md) and [`docs/cadence-protocol.md`](../cadence-protocol.md) `v1.7`–`v1.8`; mutable per-contact policy columns in §3–4 superseded by [ADR 0006](0006-mechanical-transport-and-static-visibility-fuses.md); internal `stickers` / `sticker_sets` mirror tables and `MediaMetadata` sticker attributes added in [`docs/cadence-protocol.md`](../cadence-protocol.md) `v1.8`).
 
 ## Context
 

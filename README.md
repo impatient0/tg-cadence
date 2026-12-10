@@ -1,7 +1,7 @@
 # `tg-cadence`
 
 `tg-cadence` is a single-process, self-hosted Python 3.12+ (`asyncio`) Telegram DM daemon and Model Context Protocol (MCP) server built on MTProto (`telethon`) and SQLite (`WAL` + `FTS5`).
-It serves as the mechanical Cadence Protocol `v1.7` transport connector underneath Envoy—mirroring private Telegram conversations, executing humanized outbound MTProto cadence, and enforcing static safety fuses and capability-scoped token isolation.
+It serves as the mechanical Cadence Protocol `v1.8` transport connector underneath Envoy—mirroring private Telegram conversations, executing humanized outbound MTProto cadence, and enforcing static safety fuses and capability-scoped token isolation.
 
 ---
 
@@ -10,13 +10,13 @@ It serves as the mechanical Cadence Protocol `v1.7` transport connector undernea
 - **Passive, Zero-Receipt Mirroring:**
   Captures incoming and outgoing private Telegram DMs (including live edits, reactions, soft-deletes, and factual `last_human_message_at` timestamps) into a local SQLite database (with startup dialog sync, lazy historical backfill, and `trigram` FTS5 search) without ever sending implicit read receipts.
 - **Humanized Outbound Cadence & Guarded Self-Correction:**
-  Per-chat FIFO workers manage a unified `in_chat` viewport lifecycle (online transitions, automatic viewport read receipts with instant `0.1–0.3s` live in-chat acks, reading pauses scaled to unread message length, sticky `SetTypingRequest` multi-bubble typing at configurable `380–520 CPM`, `send_reaction`, guarded `edit_message` / `delete_message` restricted to recent `origin == 'daemon'` turns, `leave_chat` and `cancel_outbound_jobs` viewport controls, unconditional human-takeover collision aborts, and conditional offline teardown).
+  Per-chat FIFO workers manage a unified `in_chat` viewport lifecycle (online transitions, automatic viewport read receipts with instant `0.1–0.3s` live in-chat acks, reading pauses scaled to unread message length, sticky `SetTypingRequest` multi-bubble typing at configurable `380–520 CPM`, `send_reaction`, `send_sticker`, guarded `edit_message` / `delete_message` restricted to recent `origin == 'daemon'` turns, `leave_chat` and `cancel_outbound_jobs` viewport controls, unconditional human-takeover collision aborts, and conditional offline teardown).
 - **Dual MCP Surfaces, Authenticated Media Routes, & Stateless HMAC Capability Tokens:**
   - `/mcp` and read-only `/mcp/ro`:
-    Multi-chat surfaces for Envoy's connector—`/mcp` exposes `mint_dialog_token(chat_id, mode="ro"|"rw", ttl_sec=...)`, `cancel_outbound_jobs`, the synchronous owner-initiated `send_human_message`, and `chat_id`-addressed read/write tools, while `/mcp/ro` exposes strictly read-only tools (`get_inbox_status` with opt-in `volume_window_days`, `read_chat`, `search_chat_history`, `get_job_status`, `get_style_profile`, `get_message_media`, plus the `/mcp/ro`-only plaintext-free `get_pacing_history`).
+    Multi-chat surfaces for Envoy's connector—`/mcp` exposes `mint_dialog_token(chat_id, mode="ro"|"rw", ttl_sec=...)`, `cancel_outbound_jobs`, the synchronous owner-initiated `send_human_message`, and `chat_id`-addressed read/write tools, while `/mcp/ro` exposes strictly read-only tools (`get_inbox_status` with opt-in `volume_window_days`, `read_chat`, `search_chat_history`, `get_job_status`, `get_style_profile`, `get_message_media`, plus `/mcp/ro`-only `get_sticker_emoji_context` and plaintext-free `get_pacing_history`).
   - `/mcp/dialog`:
-    Single-dialog surface for isolated per-chat Envoy dialog actors—`get_inbox_status`, `get_style_profile`, `get_pacing_history`, `mint_dialog_token`, and `send_human_message` are omitted, no tool accepts a `chat_id` argument, and `chat_id` + capability `mode` (`ro` vs. `rw`) are bound server-side from a short-lived HMAC Bearer token.
-  - `/media/{chat_id}/{msg_id}` and `/media/dialog/{msg_id}` (plus `get_message_media` MCP tool):
+    Single-dialog surface for isolated per-chat Envoy dialog actors—`get_inbox_status`, `get_style_profile`, `get_sticker_emoji_context`, `get_pacing_history`, `mint_dialog_token`, and `send_human_message` are omitted, no tool accepts a `chat_id` argument, and `chat_id` + capability `mode` (`ro` vs. `rw`) are bound server-side from a short-lived HMAC Bearer token.
+  - `/media/{chat_id}/{msg_id}`, `/media/dialog/{msg_id}`, and `/media/sticker/{sticker_id}` (plus `get_message_media` MCP tool):
     On-demand, zero-read-receipt media byte and thumbnail retrieval backed by a bounded private disk cache and hard size ceilings (`MEDIA_MAX_BYTES` / `MEDIA_MCP_MAX_BYTES`) ([ADR 0002](docs/adr/0002-domain-boundary-and-contact-model.md), [ADR 0003](docs/adr/0003-dual-mcp-surfaces-and-hmac-tokens.md)).
 - **Immutable OTP Guard & Static Transport Safety Fuses:**
   Blocks Telegram OTP/service chats (`777000`, `42777`), `Saved Messages`, and non-allowlisted bots unconditionally, and enforces operator-configured static fuses (`DENYLISTED_CHAT_IDS`, optional `ALLOWED_CHAT_IDS`, and `READ_ONLY_MODE`) across ingestion, SQLite queries, `/media/*`, MCP endpoints, webhooks, and outbound writes ([ADR 0006](docs/adr/0006-mechanical-transport-and-static-visibility-fuses.md)).
@@ -74,7 +74,7 @@ tg-cadence/
 ## Documentation
 
 - [`AGENTS.md`](AGENTS.md) — Engineering rules, domain invariants, and verification gates.
-- [`docs/cadence-protocol.md`](docs/cadence-protocol.md) — Vendored Cadence Protocol `v1` (currently `v1.7`) wire specification (canonical source owned by Envoy; `tg-cadence` is the `v1` reference connector implementation).
+- [`docs/cadence-protocol.md`](docs/cadence-protocol.md) — Vendored Cadence Protocol `v1` (currently `v1.8`) wire specification (canonical source owned by Envoy; `tg-cadence` is the `v1` reference connector implementation).
 - [`docs/adr/README.md`](docs/adr/README.md) — Architecture Decision Records covering the SQLite schema, dual MCP surfaces, HMAC tokens, humanizer state machine, raw webhooks, and static transport fuses.
 - [`docs/backlog.md`](docs/backlog.md) — Actionability-tiered engineering backlog.
 

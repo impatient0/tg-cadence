@@ -157,7 +157,7 @@ Canonical specifications live in [`docs/adr/README.md`](docs/adr/README.md) and 
   `tg-cadence` contains zero LLM calls and zero secondary Telegram Bot API clients;
   persona, memory synthesis, digests, per-chat policy/access settings, and owner control channels live in Envoy ([ADR 0002](docs/adr/0002-domain-boundary-and-contact-model.md), [ADR 0006](docs/adr/0006-mechanical-transport-and-static-visibility-fuses.md)).
   `tg-cadence` implements the Cadence Protocol `v1` wire specification vendored at [`docs/cadence-protocol.md`](docs/cadence-protocol.md) (canonical source: Envoy);
-  wire-level MCP, webhook, or `/media/dialog` changes must remain compliant with it or be promoted back to Envoy's canonical spec and re-synced.
+  wire-level MCP, webhook, or `/media/...` changes must remain compliant with it or be promoted back to Envoy's canonical spec and re-synced.
 - **Single-process ownership:**
   One long-running `asyncio` process owns the Telethon client, the persistent `.session` file (`chmod 600`, initialized via interactive `tg-cadence auth`), the SQLite WAL connection, in-memory presence/queue/viewport state, and the `MCPServer` HTTP app;
   never share `.session` across processes or re-authenticate in a loop.
