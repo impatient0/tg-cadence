@@ -571,10 +571,11 @@ class _McpServiceContext:
         lookback_days: int | None = 180,
         max_stickers: int = 15,
         max_emojis: int = 10,
+        max_reactions: int = 10,
         samples_per_item: int = 3,
         context_messages_before: int = 4,
     ) -> StickerEmojiContextResponse:
-        # Cadence Protocol v1.8 §4.2: strictly local SQLite read, zero MTProto calls or read receipts.
+        # Cadence Protocol v1.8 / v1.9 §4.2: strictly local SQLite read, zero MTProto calls or read receipts.
         effective_lookback_days = lookback_days if lookback_days is not None else 180
         try:
             return await self.store.get_sticker_emoji_context(
@@ -582,6 +583,7 @@ class _McpServiceContext:
                 lookback_days=effective_lookback_days,
                 max_stickers=max_stickers,
                 max_emojis=max_emojis,
+                max_reactions=max_reactions,
                 samples_per_item=samples_per_item,
                 context_messages_before=context_messages_before,
             )
@@ -1511,7 +1513,7 @@ def _register_multi_chat_read_tools(server: MCPServer, service: _McpServiceConte
 
 
 def _register_ro_only_tools(server: MCPServer, service: _McpServiceContext) -> None:
-    # Cadence Protocol v1.4 / v1.8 §4.2: get_pacing_history and get_sticker_emoji_context are strictly registered on /mcp/ro only.
+    # Cadence Protocol v1.4 / v1.8 / v1.9 §4.2: get_pacing_history and get_sticker_emoji_context are strictly registered on /mcp/ro only.
     @server.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def get_pacing_history(
         chat_ids: list[StrictInt] | None = None,
@@ -1537,16 +1539,18 @@ def _register_ro_only_tools(server: MCPServer, service: _McpServiceContext) -> N
         lookback_days: StrictInt | None = 180,
         max_stickers: StrictInt = 15,
         max_emojis: StrictInt = 10,
+        max_reactions: StrictInt = 10,
         samples_per_item: StrictInt = 3,
         context_messages_before: StrictInt = 4,
     ) -> StickerEmojiContextResponse:
-        """Return entity-grouped authentic owner sticker and recurring inline-emoji usage with surrounding context."""
+        """Return entity-grouped authentic owner sticker, recurring inline-emoji, and reaction usage with surrounding context."""
         target_chat_id = service.authorize_multi_chat(chat_id)
         return await service.get_sticker_emoji_context(
             target_chat_id,
             lookback_days=lookback_days,
             max_stickers=max_stickers,
             max_emojis=max_emojis,
+            max_reactions=max_reactions,
             samples_per_item=samples_per_item,
             context_messages_before=context_messages_before,
         )

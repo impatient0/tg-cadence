@@ -1286,3 +1286,246 @@ async def test_style_profile_high_volume_multi_week_spreads_without_final_evenin
         final_day_count = sum(1 for c in skewed.candidates if c.messages[-1].timestamp >= NOW - DAY)
         assert final_day_count <= 16
         assert 40 - final_day_count >= 24
+
+
+async def test_style_profile_v19_reaction_candidates_hygiene_and_stratification(
+    tmp_path: Path,
+) -> None:
+    """Verify v1.9 kind='reaction' extraction, daemon-reaction exclusion ('sent'+'completed'), non-overlap, cold-start, and stratification."""
+    # 1. Cold-start preservation: < 3 authentic owner turns returns None even with many reaction-only turns
+    db_cold = tmp_path / "cold_rxn.db"
+    async with SqliteStore(db_cold, owner_user_id=OWNER_ID) as store:
+        await store.upsert_messages(
+            [
+                _msg(CHAT_ID, 1, is_outgoing=True, origin="human", text="turn 1", ts=NOW - 5000),
+                _msg(CHAT_ID, 2, is_outgoing=True, origin="human", text="turn 2", ts=NOW - 4000),
+                *[
+                    _msg(
+                        CHAT_ID,
+                        10 + i,
+                        is_outgoing=False,
+                        origin="peer",
+                        text=f"peer rxn {i}",
+                        ts=NOW - 3000 + i * 2000,
+                        reactions=[MessageReaction(emoji="🔥", count=1, chosen=True)],
+                    )
+                    for i in range(6)
+                ],
+            ]
+        )
+        assert await store.get_style_profile(CHAT_ID, now=NOW) is None
+
+    # 2. Extraction, context windowing, non-overlap, daemon exclusion, and 30-message cap
+    db_path = tmp_path / "rxn_candidates.db"
+    async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
+        msgs: list[MessageRecord] = [
+            # Base 3 authentic text turns (so profile activates)
+            _msg(CHAT_ID, 1, is_outgoing=False, origin="peer", text="q1", ts=NOW - 50_000),
+            _msg(
+                CHAT_ID,
+                2,
+                is_outgoing=True,
+                origin="human",
+                text="reply 1",
+                ts=NOW - 49_990,
+            ),
+            # msg 3 has authentic reaction 👍 AND an owner reply 20s later -> must NOT emit kind='reaction'
+            _msg(
+                CHAT_ID,
+                3,
+                is_outgoing=False,
+                origin="peer",
+                text="q2 reacted+replied",
+                ts=NOW - 40_000,
+                reactions=[MessageReaction(emoji="👍", count=1, chosen=True)],
+            ),
+            _msg(CHAT_ID, 4, is_outgoing=True, origin="human", text="reply 2", ts=NOW - 39_980),
+            _msg(CHAT_ID, 5, is_outgoing=False, origin="peer", text="q3", ts=NOW - 30_000),
+            _msg(CHAT_ID, 6, is_outgoing=True, origin="human", text="reply 3", ts=NOW - 29_990),
+            # Reaction-only burst A: gap > 1800s from msg 6, preceded by old stale msg (gap > 1800s) + fresh context msg
+            _msg(CHAT_ID, 10, is_outgoing=False, origin="peer", text="stale peer msg", ts=NOW - 20_000),
+            _msg(CHAT_ID, 11, is_outgoing=False, origin="peer", text="guess what", ts=NOW - 15_000),
+            _msg(
+                CHAT_ID,
+                12,
+                is_outgoing=False,
+                origin="peer",
+                text="got the tickets!",
+                ts=NOW - 14_990,
+                reactions=[MessageReaction(emoji="🔥", count=1, chosen=True)],
+            ),
+            # Daemon reply after msg 12 does NOT suppress kind='reaction' and must NOT appear in context
+            _msg(CHAT_ID, 13, is_outgoing=True, origin="daemon", text="daemon msg", ts=NOW - 14_950),
+            # Consecutive reacted peer messages in same burst (msg 14 & 15) -> non-overlapping targets!
+            _msg(
+                CHAT_ID,
+                14,
+                is_outgoing=False,
+                origin="peer",
+                text="first news",
+                ts=NOW - 10_000,
+                reactions=[MessageReaction(emoji="❤️", count=1, chosen=True)],
+            ),
+            _msg(
+                CHAT_ID,
+                15,
+                is_outgoing=False,
+                origin="peer",
+                text="second news",
+                ts=NOW - 9_990,
+                reactions=[MessageReaction(emoji="👍", count=1, chosen=True)],
+            ),
+            # Peer msg 16 has daemon-sent ('sent') 🚀 AND authentic 😂, followed by no owner message
+            _msg(
+                CHAT_ID,
+                16,
+                is_outgoing=False,
+                origin="peer",
+                text="funny launch",
+                ts=NOW - 6_000,
+                reactions=[
+                    MessageReaction(emoji="🚀", count=2, chosen=True),
+                    MessageReaction(emoji="😂", count=1, chosen=True),
+                ],
+            ),
+            # Peer msg 17 has ONLY daemon-completed ('completed') 🚀 -> must NOT emit kind='reaction'
+            _msg(
+                CHAT_ID,
+                17,
+                is_outgoing=False,
+                origin="peer",
+                text="daemon only rxn",
+                ts=NOW - 3_000,
+                reactions=[MessageReaction(emoji="🚀", count=1, chosen=True)],
+            ),
+            # Peer msg 18 has authentic ❤️ with aborted_human_takeover job -> MUST remain authentic!
+            _msg(
+                CHAT_ID,
+                18,
+                is_outgoing=False,
+                origin="peer",
+                text="aborted rxn job",
+                ts=NOW - 1_000,
+                reactions=[MessageReaction(emoji="❤️", count=1, chosen=True)],
+            ),
+            # Soft-deleted reacted peer msg 19 -> excluded!
+            MessageRecord(
+                chat_id=CHAT_ID,
+                msg_id=19,
+                sender_id=CHAT_ID,
+                is_outgoing=False,
+                origin="peer",
+                text="deleted reacted",
+                timestamp=NOW - 500,
+                deleted_at=NOW - 400,
+                reactions=[MessageReaction(emoji="🔥", count=1, chosen=True)],
+                ingested_at=NOW - 500,
+            ),
+        ]
+        await store.upsert_messages(msgs)
+
+        await store.connection.executemany(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, payload_json, status, sent_msg_ids_json, created_at, updated_at
+            ) VALUES (?, ?, 'send_reaction', ?, ?, '[]', ?, ?)
+            """,
+            [
+                ("j-sent", CHAT_ID, json.dumps({"msg_id": 16, "emoji": "🚀"}), "sent", NOW - 6000, NOW - 6000),
+                ("j-comp", CHAT_ID, json.dumps({"msg_id": 17, "emoji": "🚀"}), "completed", NOW - 3000, NOW - 3000),
+                ("j-abort", CHAT_ID, json.dumps({"msg_id": 18, "emoji": "❤️"}), "aborted_human_takeover", NOW - 1000, NOW - 1000),
+                ("j-null", CHAT_ID, json.dumps({"msg_id": 18, "emoji": None}), "completed", NOW - 999, NOW - 999),
+            ],
+        )
+        await store.connection.commit()
+
+        profile = await store.get_style_profile(CHAT_ID, now=NOW, max_exchange_turns=1)
+        assert profile is not None
+        # sample_size_turns remains 3 authentic owner turns
+        assert profile.sample_size_turns == 3
+
+        # top_reactions & reaction_rate exclude daemon-sent/completed 🚀 on msg 16 & 17:
+        # authentic reacted peer msgs: 3 (👍), 12 (🔥), 14 (❤️), 15 (👍), 16 (😂), 18 (❤️) -> 6 / 11
+        assert profile.metrics.reaction_rate == pytest.approx(6 / 11, abs=1e-4)
+        assert "🚀" not in profile.top_reactions
+        assert set(profile.top_reactions) == {"👍", "❤️"}
+
+        rxn_cands = [c for c in profile.candidates if c.kind == "reaction"]
+        rxn_msg_id_lists = [[m.msg_id for m in c.messages] for c in rxn_cands]
+        assert rxn_msg_id_lists == [
+            [11, 12],
+            [14],
+            [15],
+            [16],
+            [18],
+        ]
+        # msg 3 (already replied to) and msg 17 (daemon-only reaction) must not appear in kind='reaction'
+        assert all(3 not in ids and 17 not in ids and 13 not in ids and 19 not in ids for ids in rxn_msg_id_lists)
+
+        # msg 16 preserves authentic 😂 and strips daemon 'sent' 🚀 (leaving count=1, chosen=False)
+        cand_16 = next(c for c in rxn_cands if c.messages[-1].msg_id == 16)
+        assert cand_16.messages[-1].reactions == [
+            MessageReaction(emoji="🚀", count=1, chosen=False),
+            MessageReaction(emoji="😂", count=1, chosen=True),
+        ]
+
+        # Global non-overlapping messages across ALL candidates (both owner and reaction target msgs)
+        all_cand_msg_ids = [m.msg_id for c in profile.candidates for m in c.messages]
+        assert len(all_cand_msg_ids) == len(set(all_cand_msg_ids))
+
+    # 3. 30-message ceiling on reaction-only burst & stratified share reservation under tight max_candidates
+    db_strat = tmp_path / "rxn_strat.db"
+    async with SqliteStore(db_strat, owner_user_id=OWNER_ID) as store:
+        batch: list[MessageRecord] = []
+        mid = 1
+        # 25 text turns spread across 5 days
+        for i in range(25):
+            ts = NOW - (5 - i // 5) * DAY + (i % 5) * 3600
+            batch.append(_msg(CHAT_ID, mid, is_outgoing=False, origin="peer", text=f"ping {i}", ts=ts - 15))
+            mid += 1
+            batch.append(_msg(CHAT_ID, mid, is_outgoing=True, origin="human", text=f"text reply {i}", ts=ts))
+            mid += 1
+        # 1 long 35-message peer burst ending in a reaction (tests 30-message ceiling)
+        burst_base = NOW - 2 * DAY + 25_000
+        for b in range(35):
+            rxns = [MessageReaction(emoji="🔥", count=1, chosen=True)] if b == 34 else None
+            batch.append(
+                _msg(CHAT_ID, mid, is_outgoing=False, origin="peer", text=f"burst {b}", ts=burst_base + b * 5, reactions=rxns)
+            )
+            mid += 1
+        # 5 more standalone reaction-only turns
+        for r in range(5):
+            ts = NOW - (5 - r) * DAY + 20_000
+            batch.append(
+                _msg(
+                    CHAT_ID,
+                    mid,
+                    is_outgoing=False,
+                    origin="peer",
+                    text=f"solo rxn {r}",
+                    ts=ts,
+                    reactions=[MessageReaction(emoji="👍", count=1, chosen=True)],
+                )
+            )
+            mid += 1
+        await store.upsert_messages(batch)
+
+        strat_prof = await store.get_style_profile(
+            CHAT_ID, now=NOW, max_candidates=10, max_exchange_turns=1
+        )
+        assert strat_prof is not None
+        assert len(strat_prof.candidates) == 10
+        assert all(len(c.messages) <= 30 for c in strat_prof.candidates)
+        rxn_count = sum(1 for c in strat_prof.candidates if c.kind == "reaction")
+        assert rxn_count >= 2
+        assert rxn_count < 10
+        # Verify 30-message cap on the long burst if selected (or check uncapped max_candidates=40)
+        full_prof = await store.get_style_profile(
+            CHAT_ID, now=NOW, max_candidates=40, max_exchange_turns=1
+        )
+        assert full_prof is not None
+        burst_cand = next(c for c in full_prof.candidates if c.messages[-1].text == "burst 34")
+        assert burst_cand.kind == "reaction"
+        assert len(burst_cand.messages) == 30
+        assert burst_cand.messages[0].text == "burst 5"
+        assert burst_cand.messages[-1].text == "burst 34"

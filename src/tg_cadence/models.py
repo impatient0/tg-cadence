@@ -451,7 +451,14 @@ class SearchChatHistoryResponse(BaseModel):
     matches: list[SearchMatch] = Field(default_factory=list)
 
 
-StyleCandidateKind = Literal["reply", "owner_initiated", "quote_reply", "reaction_or_short"]
+# Cadence Protocol v1.7 / v1.9 §4.2: candidate snippet kind enum including v1.9 pure reaction-only turns.
+StyleCandidateKind = Literal[
+    "reply",
+    "owner_initiated",
+    "quote_reply",
+    "reaction_or_short",
+    "reaction",
+]
 StyleMessageRole = Literal["peer", "owner"]
 
 
@@ -538,14 +545,24 @@ class EmojiContextItem(BaseModel):
     samples: list[StickerEmojiContextSample] = Field(default_factory=list)
 
 
+class ReactionContextItem(BaseModel):
+    """Entity-grouped authentic owner reaction entry with usage samples (Cadence Protocol v1.9 §5)."""
+
+    emoji: str = Field(min_length=1)
+    owner_reaction_count: StrictInt = Field(ge=1)
+    samples: list[StickerEmojiContextSample] = Field(default_factory=list)
+
+
 class StickerEmojiContextResponse(BaseModel):
-    """Response payload for /mcp/ro get_sticker_emoji_context (Cadence Protocol v1.8 §4.2, §5)."""
+    """Response payload for /mcp/ro get_sticker_emoji_context (Cadence Protocol v1.8 / v1.9 §4.2, §5)."""
 
     chat_id: StrictInt = Field(gt=0)
     sample_size_sticker_msgs: StrictInt = Field(ge=0)
+    sample_size_reaction_msgs: StrictInt = Field(default=0, ge=0)
     latest_owner_msg_id: StrictInt | None = None
     stickers: list[StickerContextItem] = Field(default_factory=list)
     emojis: list[EmojiContextItem] = Field(default_factory=list)
+    reactions: list[ReactionContextItem] = Field(default_factory=list)
 
 
 class PacingHistoryMessage(BaseModel):
