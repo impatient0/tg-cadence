@@ -88,7 +88,10 @@ _RETIRED_CONTACT_COLUMNS: frozenset[str] = frozenset(
 _KNOWN_ORIGINS: frozenset[str] = frozenset({"human", "daemon", "peer"})
 
 _STYLE_MAX_LOOKBACK_DAYS = 365
-_STYLE_SCAN_LIMIT = 300
+# Scan enough recent authentic owner messages so multi-week history stays visible on high-volume chats
+# without breaking contiguous turn/exchange segmentation (Cadence Protocol v1.8 §4.2).
+_STYLE_SCAN_LIMIT = 3000
+_STYLE_RECENT_TARGET_FRAC = 0.375
 _STYLE_PRECEDING_BURST_LIMIT = 100
 _STYLE_TURN_GAP_SEC = 60
 _STYLE_SESSION_GAP_SEC = 3600
@@ -506,7 +509,7 @@ def _select_style_candidates(
     *,
     max_candidates: int = _STYLE_DEFAULT_CANDIDATES,
 ) -> list[StyleCandidateSnippet]:
-    """Select recency-, session-, kind-, and shape-stratified snippets in chronological order (Cadence Protocol v1.7, ADR 0005 §3)."""
+    """Select recency-, day-, session-, kind-, and shape-stratified snippets in chronological order (Cadence Protocol v1.7 / v1.8 §4.2, ADR 0005 §3)."""
     total = len(segmented_turns)
     target_count = min(max_candidates, total)
     if total <= target_count:
@@ -522,22 +525,39 @@ def _select_style_candidates(
             )
         num_sessions = session_ids[-1] + 1
 
-        # Partition recent (~1/3) vs older (~2/3) by sessions when multiple sessions exist so a single
-        # dense recent thread cannot crowd out older sessions; fall back to index split for 1 session.
-        if num_sessions >= 2:
+        # Bucket turns into 24h windows anchored at the latest turn so a single dense evening
+        # (even spanning UTC midnight or multiple <1h-separated sessions) stays in one day bucket.
+        max_end_ts = max(turn.end_ts for turn in segmented_turns)
+        day_ids = [max(0, (max_end_ts - turn.start_ts) // 86400) for turn in segmented_turns]
+        unique_days_chrono = sorted(set(day_ids), reverse=True)
+        num_days = len(unique_days_chrono)
+
+        # Partition recent (~1/3) vs older (~2/3) by active days when >= 2 days exist (falling back to
+        # sessions or turn index on single-day fixtures) and soften recent target to ~37.5% so one dense
+        # evening cannot crowd out earlier weeks.
+        if num_days >= 2:
+            recent_day_count = max(1, round(num_days / 3))
+            recent_day_set = set(unique_days_chrono[-recent_day_count:])
+            older_indices = [idx for idx in range(total) if day_ids[idx] not in recent_day_set]
+            recent_indices = [idx for idx in range(total) if day_ids[idx] in recent_day_set]
+            per_day_cap: int | None = max(1, math.ceil(target_count / num_days))
+            per_session_cap: int | None = max(1, math.ceil(target_count / num_sessions))
+        elif num_sessions >= 2:
             recent_sessions = max(1, round(num_sessions / 3))
             split_session = num_sessions - recent_sessions
             older_indices = [idx for idx in range(total) if session_ids[idx] < split_session]
             recent_indices = [idx for idx in range(total) if session_ids[idx] >= split_session]
-            per_session_cap: int | None = max(1, math.ceil(target_count / num_sessions))
+            per_day_cap = None
+            per_session_cap = max(1, math.ceil(target_count / num_sessions))
         else:
             recent_size = max(1, round(total / 3))
             split_idx = total - recent_size
             older_indices = list(range(0, split_idx))
             recent_indices = list(range(split_idx, total))
+            per_day_cap = None
             per_session_cap = None
 
-        recent_target = min(len(recent_indices), round(target_count * 0.6))
+        recent_target = min(len(recent_indices), round(target_count * _STYLE_RECENT_TARGET_FRAC))
         older_target = target_count - recent_target
         if older_target > len(older_indices):
             older_target = len(older_indices)
@@ -551,6 +571,7 @@ def _select_style_candidates(
 
         selected_set: set[int] = set()
         used_keys: set[str] = set()
+        day_counts: Counter[int] = Counter()
         session_counts: Counter[int] = Counter()
         kind_counts: Counter[str] = Counter()
         bucket_counts: Counter[str] = Counter()
@@ -564,6 +585,7 @@ def _select_style_candidates(
             other_pool_kinds: set[str],
             prefer_latest: bool,
             session_cap: int | None,
+            day_cap: int | None,
             allow_duplicates: bool,
         ) -> int:
             if limit <= 0 or not pool:
@@ -574,9 +596,12 @@ def _select_style_candidates(
 
             while picked_here < limit:
                 best_pos: int | None = None
-                best_score: tuple[int, int, int, int, int, int, int, int] | None = None
+                best_score: tuple[int, int, int, int, int, int, int, int, int] | None = None
                 for pos, idx in enumerate(pool):
                     if idx in selected_set:
+                        continue
+                    day_id = day_ids[idx]
+                    if day_cap is not None and day_counts[day_id] >= day_cap:
                         continue
                     sess_id = session_ids[idx]
                     if session_cap is not None and session_counts[sess_id] >= session_cap:
@@ -600,6 +625,7 @@ def _select_style_candidates(
                         unseen_kind,
                         pool_exclusive_unseen_kind,
                         1 if bucket_counts[bucket] == 0 else 0,
+                        -day_counts[day_id],
                         -session_counts[sess_id],
                         -kind_counts[kind],
                         -bucket_counts[bucket],
@@ -617,6 +643,7 @@ def _select_style_candidates(
                 selected_set.add(chosen_idx)
                 picked_positions.append(best_pos)
                 picked_here += 1
+                day_counts[day_ids[chosen_idx]] += 1
                 session_counts[session_ids[chosen_idx]] += 1
                 kind_counts[kinds[chosen_idx]] += 1
                 bucket_counts[buckets[chosen_idx]] += 1
@@ -626,12 +653,13 @@ def _select_style_candidates(
 
             return picked_here
 
-        for session_cap, allow_duplicates, respect_targets in (
-            (per_session_cap, False, True),
-            (None, False, True),
-            (None, False, False),
-            (per_session_cap, True, True),
-            (None, True, False),
+        for session_cap, day_cap, allow_duplicates, respect_targets in (
+            (per_session_cap, per_day_cap, False, True),
+            (None, per_day_cap, False, True),
+            (None, None, False, True),
+            (None, None, False, False),
+            (per_session_cap, per_day_cap, True, True),
+            (None, None, True, False),
         ):
             if len(selected_set) >= target_count:
                 break
@@ -646,6 +674,7 @@ def _select_style_candidates(
                 other_pool_kinds=older_kinds,
                 prefer_latest=True,
                 session_cap=session_cap,
+                day_cap=day_cap,
                 allow_duplicates=allow_duplicates,
             )
             older_need = (
@@ -659,6 +688,7 @@ def _select_style_candidates(
                 other_pool_kinds=recent_kinds,
                 prefer_latest=False,
                 session_cap=session_cap,
+                day_cap=day_cap,
                 allow_duplicates=allow_duplicates,
             )
 
