@@ -19,7 +19,7 @@ from telethon.tl import types
 
 from tg_cadence.auth import mint_dialog_token, mint_token
 from tg_cadence.config import Settings
-from tg_cadence.db import DenylistedChatError, SqliteStore
+from tg_cadence.db import _STYLE_SCAN_LIMIT, DenylistedChatError, SqliteStore
 from tg_cadence.mcp_server import create_asgi_app
 from tg_cadence.models import (
     IMMUTABLE_DENYLIST_CHAT_IDS,
@@ -261,7 +261,7 @@ async def test_style_profile_excludes_soft_deleted_messages_when_column_exists(t
         assert all(_peer_texts(c) == [] for c in profile.candidates)
 
 
-async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_300_cap(tmp_path: Path) -> None:
+async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_scan_cap(tmp_path: Path) -> None:
     db_path = tmp_path / "lookback.db"
     async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
         # 2 turns at 200 days ago (outside 180d, inside 365d) + 3 turns at 400 days ago (>365d).
@@ -303,10 +303,11 @@ async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_300_cap(t
         primary_texts = [t for c in primary_profile.candidates for t in _owner_texts(c)]
         assert primary_texts == ["recent 1", "recent 2", "recent 3"]
 
-    # Verify 300-message scan cap in a fresh chat.
-    db_path2 = tmp_path / "cap300.db"
+    # Verify the old 300-message bottleneck is lifted and the raised _STYLE_SCAN_LIMIT caps huge histories.
+    assert _STYLE_SCAN_LIMIT >= 2500
+    db_path2 = tmp_path / "scan_cap.db"
     async with SqliteStore(db_path2, owner_user_id=OWNER_ID) as store:
-        msgs = [
+        msgs_350 = [
             _msg(
                 CHAT_ID,
                 i,
@@ -317,11 +318,29 @@ async def test_style_profile_lookback_dormant_fallback_365_ceiling_and_300_cap(t
             )
             for i in range(1, 351)
         ]
-        await store.upsert_messages(msgs)
+        await store.upsert_messages(msgs_350)
+        uncapped = await store.get_style_profile(CHAT_ID, lookback_days=180, now=NOW)
+        assert uncapped is not None
+        assert uncapped.sample_size_turns == 350
+        assert uncapped.latest_owner_msg_id == 350
+        assert len(uncapped.candidates) == 40
+
+        extra_msgs = [
+            _msg(
+                CHAT_ID,
+                i,
+                is_outgoing=True,
+                origin="human",
+                text=f"turn {i}",
+                ts=NOW - 400_000 + i * 120,
+            )
+            for i in range(351, _STYLE_SCAN_LIMIT + 51)
+        ]
+        await store.upsert_messages(extra_msgs)
         capped = await store.get_style_profile(CHAT_ID, lookback_days=180, now=NOW)
         assert capped is not None
-        assert capped.sample_size_turns == 300
-        assert capped.latest_owner_msg_id == 350
+        assert capped.sample_size_turns == _STYLE_SCAN_LIMIT
+        assert capped.latest_owner_msg_id == _STYLE_SCAN_LIMIT + 50
         assert len(capped.candidates) == 40
         sampled_texts = [t for c in capped.candidates for t in _owner_texts(c)]
         assert all(int(text.split()[1]) >= 51 for text in sampled_texts)
@@ -456,7 +475,7 @@ async def test_style_profile_gap_bounded_peer_bursts_quote_replies_and_stratific
         assert sampled_bubbles.count("ок") <= 1
         recent_texts = set(turns_data[-6:])
         recent_sampled_count = sum(1 for text in sampled_bubbles if text in recent_texts)
-        assert recent_sampled_count >= 4
+        assert recent_sampled_count == 3
 
         widened_strat = await store.get_style_profile(CHAT_ID, now=NOW, max_candidates=8)
         assert widened_strat is not None
@@ -1105,3 +1124,165 @@ async def test_style_profile_owner_self_reply_does_not_duplicate_owner_msgs_or_e
         assert all_owner_ids == [1, 2, 3, 4, 6]
         assert len(all_owner_ids) == len(set(all_owner_ids))
 
+
+async def test_style_profile_high_volume_multi_week_spreads_without_final_evening_domination(
+    tmp_path: Path,
+) -> None:
+    """High-volume multi-week chats (>600 authentic owner messages + dense final evening) must retain older weeks and stay <=50% on final day."""
+    db_path = tmp_path / "multiweek.db"
+    async with SqliteStore(db_path, owner_user_id=OWNER_ID) as store:
+        msgs: list[MessageRecord] = []
+        mid = 1
+
+        # Older weeks: 12 active days spread across weeks 1..4 (days 27, 25, 23, 19, 17, 15, 12, 10, 8, 5, 3, 2 ago),
+        # with 28 distinct authentic owner turns per day = 336 owner messages.
+        older_days_ago = [27, 25, 23, 19, 17, 15, 12, 10, 8, 5, 3, 2]
+        for day_idx, days_ago in enumerate(older_days_ago):
+            day_base = NOW - days_ago * DAY - 3600
+            for turn_i in range(28):
+                ts = day_base + turn_i * 120
+                peer_id = mid
+                msgs.append(
+                    _msg(
+                        CHAT_ID,
+                        peer_id,
+                        is_outgoing=False,
+                        origin="peer",
+                        text=f"week prompt d{days_ago} t{turn_i}",
+                        ts=ts - 15,
+                    )
+                )
+                mid += 1
+                reply_to = peer_id if turn_i % 9 == 0 else None
+                msgs.append(
+                    _msg(
+                        CHAT_ID,
+                        mid,
+                        is_outgoing=True,
+                        origin="human" if turn_i % 2 == 0 else "unknown",
+                        text=f"older d{days_ago} reply {turn_i}",
+                        reply_to_msg_id=reply_to,
+                        ts=ts,
+                    )
+                )
+                mid += 1
+
+        # Dense final evening within the last 10 hours: 450 authentic owner messages split across
+        # two evening bursts (plus a daemon message and a soft-deleted owner message to verify v1.8 hygiene).
+        final_evening_start = NOW - 10 * 3600
+        burst1_end = final_evening_start + 149 * 65
+        for idx in range(450):
+            if idx < 150:
+                ts = final_evening_start + idx * 65
+            else:
+                ts = burst1_end + 3700 + (idx - 150) * 65
+            msgs.append(
+                _msg(
+                    CHAT_ID,
+                    mid,
+                    is_outgoing=False,
+                    origin="peer",
+                    text=f"evening ping {idx}",
+                    ts=ts - 10,
+                )
+            )
+            mid += 1
+            msgs.append(
+                _msg(
+                    CHAT_ID,
+                    mid,
+                    is_outgoing=True,
+                    origin="human",
+                    text=f"evening reply {idx}",
+                    ts=ts,
+                )
+            )
+            mid += 1
+
+        daemon_msg_id = mid
+        msgs.append(
+            _msg(
+                CHAT_ID,
+                daemon_msg_id,
+                is_outgoing=True,
+                origin="daemon",
+                text="daemon evening leak",
+                ts=NOW - 30,
+            )
+        )
+        mid += 1
+        deleted_msg_id = mid
+        msgs.append(
+            _msg(
+                CHAT_ID,
+                deleted_msg_id,
+                is_outgoing=True,
+                origin="human",
+                text="deleted evening leak",
+                ts=NOW - 20,
+            )
+        )
+        await store.upsert_messages(msgs)
+        await store.connection.execute(
+            "UPDATE messages SET deleted_at = ? WHERE chat_id = ? AND msg_id = ?",
+            (NOW - 10, CHAT_ID, deleted_msg_id),
+        )
+        await store.connection.commit()
+
+        for exchange_turns in (1, 6):
+            profile = await store.get_style_profile(
+                CHAT_ID,
+                lookback_days=30,
+                now=NOW,
+                max_candidates=40,
+                max_exchange_turns=exchange_turns,
+            )
+            assert profile is not None
+            assert profile.sample_size_turns == 336 + 450
+            assert len(profile.candidates) == 40
+            assert all(len(c.messages) <= 30 for c in profile.candidates)
+
+            owner_ids = [m.msg_id for c in profile.candidates for m in c.messages if m.role == "owner"]
+            assert len(owner_ids) == len(set(owner_ids))
+            sampled_texts = [t for c in profile.candidates for t in _owner_texts(c)]
+            assert "daemon evening leak" not in sampled_texts
+            assert "deleted evening leak" not in sampled_texts
+
+            candidate_end_ts = [c.messages[-1].timestamp for c in profile.candidates]
+            final_day_count = sum(1 for ts in candidate_end_ts if ts >= NOW - DAY)
+            assert final_day_count <= 20, f"Final day dominated: {final_day_count}/40"
+
+            # All 4 weeks must be represented across the sampled candidates.
+            assert any(NOW - 28 * DAY <= ts < NOW - 21 * DAY for ts in candidate_end_ts)
+            assert any(NOW - 21 * DAY <= ts < NOW - 14 * DAY for ts in candidate_end_ts)
+            assert any(NOW - 14 * DAY <= ts < NOW - 7 * DAY for ts in candidate_end_ts)
+            assert any(NOW - 7 * DAY <= ts < NOW - DAY for ts in candidate_end_ts)
+            assert any(ts >= NOW - DAY for ts in candidate_end_ts)
+
+    # Edge case: only 2 active days (1 older day 14d ago + 1 dense final day with 3 separate sessions).
+    db_path2 = tmp_path / "two_days_skew.db"
+    async with SqliteStore(db_path2, owner_user_id=OWNER_ID) as store:
+        msgs2: list[MessageRecord] = []
+        mid = 1
+        for i in range(120):
+            ts = NOW - 14 * DAY - 10_000 + i * 70
+            msgs2.append(_msg(CHAT_ID, mid, is_outgoing=True, origin="human", text=f"older {i}", ts=ts))
+            mid += 1
+        final_start = NOW - 18 * 3600
+        for sess in range(3):
+            sess_base = final_start + sess * 6 * 3600
+            for j in range(180):
+                ts = sess_base + j * 65
+                msgs2.append(
+                    _msg(CHAT_ID, mid, is_outgoing=True, origin="human", text=f"final s{sess} t{j}", ts=ts)
+                )
+                mid += 1
+
+        await store.upsert_messages(msgs2)
+        skewed = await store.get_style_profile(CHAT_ID, lookback_days=30, now=NOW, max_candidates=40)
+        assert skewed is not None
+        assert skewed.sample_size_turns == 120 + 540
+        assert len(skewed.candidates) == 40
+        final_day_count = sum(1 for c in skewed.candidates if c.messages[-1].timestamp >= NOW - DAY)
+        assert final_day_count <= 16
+        assert 40 - final_day_count >= 24
