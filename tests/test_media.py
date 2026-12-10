@@ -33,6 +33,7 @@ from tg_cadence.models import (
     MediaDownloadError,
     MediaMetadata,
     MessageRecord,
+    StickerRecord,
 )
 from tg_cadence.tg_client import TelegramAdapter
 
@@ -1488,3 +1489,502 @@ async def test_v18_animated_sticker_thumbnail_selection_and_pillow_transcoding(
                     assert r_jpg.status_code == 200
                     assert r_jpg.headers["content-type"] == "image/jpeg"
                     assert r_jpg.content == jpeg_bytes
+
+
+class FakeStickerMediaClient(FakeMediaClient):
+    """FakeMediaClient extended with download_file and GetStickerSetRequest support for sticker media tests."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.doc_blobs: dict[tuple[int, str], bytes] = {}
+        self.doc_thumb_blobs: dict[int, bytes] = {}
+        self.doc_exceptions: dict[tuple[int, bytes], Exception] = {}
+        self.sticker_sets: dict[str, list[types.Document]] = {}
+        self.download_file_calls: list[dict[str, Any]] = []
+        self.rpc_calls: list[Any] = []
+
+    async def __call__(self, request: Any) -> Any:
+        self.rpc_calls.append(request)
+        stickerset = getattr(request, "stickerset", None)
+        short_name = getattr(stickerset, "short_name", None)
+        if isinstance(short_name, str) and short_name in self.sticker_sets:
+            return SimpleNamespace(documents=self.sticker_sets[short_name])
+        raise ValueError(f"Unknown RPC request {request!r}")
+
+    async def download_file(
+        self,
+        input_location: Any,
+        file: Any = None,
+        *,
+        progress_callback: Any = None,
+    ) -> bytes | None:
+        doc_id = getattr(input_location, "id", 0)
+        file_ref = getattr(input_location, "file_reference", b"")
+        thumb_size = getattr(input_location, "thumb_size", "")
+        self.download_file_calls.append(
+            {
+                "id": doc_id,
+                "access_hash": getattr(input_location, "access_hash", 0),
+                "file_reference": file_ref,
+                "thumb_size": thumb_size,
+                "file": file,
+            }
+        )
+        exc = self.doc_exceptions.get((doc_id, file_ref))
+        if exc is not None:
+            raise exc
+        blob = self.doc_blobs.get((doc_id, thumb_size))
+        if blob is None:
+            return None
+        if progress_callback is not None:
+            progress_callback(len(blob), len(blob))
+        return blob
+
+    async def download_media(
+        self,
+        message: Any,
+        file: Any = None,
+        *,
+        thumb: Any = None,
+        progress_callback: Any = None,
+    ) -> bytes | None:
+        if isinstance(message, types.Document):
+            self.download_media_calls.append(
+                {"document_id": message.id, "file": file, "thumb": thumb}
+            )
+            blob = self.doc_thumb_blobs.get(message.id) if thumb is not None else self.doc_blobs.get((message.id, ""))
+            if blob is None:
+                return None
+            if progress_callback is not None:
+                progress_callback(len(blob), len(blob))
+            return blob
+        return await super().download_media(
+            message,
+            file=file,
+            thumb=thumb,
+            progress_callback=progress_callback,
+        )
+
+
+async def test_http_media_sticker_auth_and_validation(tmp_path: Path) -> None:
+    clock = FakeClock()
+    settings = _make_settings(tmp_path, read_only_mode=True)
+    client = FakeStickerMediaClient()
+    webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8Lstatic-sticker"
+    client.doc_blobs[(5001, "")] = webp_bytes
+
+    async with SqliteStore(settings.db_path, owner_user_id=OWNER_ID) as store:
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="stk_static_1",
+                document_id=5001,
+                access_hash=9001,
+                file_reference=b"ref-1",
+                mime_type="image/webp",
+                animated=False,
+                updated_at=1_700_000_000,
+            )
+        )
+
+        # Adapter unavailable -> 503
+        app_no_adapter = create_asgi_app(settings, store, adapter=None)
+        wild_ro = mint_token(MCP_SECRET, "*", "ro")
+        wild_control = mint_token(MCP_SECRET, "*", "control")
+        wild_rw = mint_token(MCP_SECRET, "*", "rw")
+        multi_ro = mint_token(MCP_SECRET, [101, 202], "ro")
+        single_ro = mint_dialog_token(MCP_SECRET, 101, mode="ro")
+        single_rw = mint_dialog_token(MCP_SECRET, 101, mode="rw")
+        expired_ro = mint_token(MCP_SECRET, "*", "ro", exp=1_000_000_000)
+
+        async with app_no_adapter.router.lifespan_context(app_no_adapter):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_no_adapter),
+                base_url="http://testserver",
+            ) as http:
+                r_503 = await http.get(
+                    "/media/sticker/stk_static_1",
+                    headers={"Authorization": f"Bearer {wild_ro}"},
+                )
+                assert r_503.status_code == 503
+                assert r_503.json()["error"] == "adapter_unavailable"
+
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            app = create_asgi_app(settings, store, adapter=adapter)
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as http:
+                    # 401: missing, malformed, and expired tokens
+                    r_no_auth = await http.get("/media/sticker/stk_static_1")
+                    assert r_no_auth.status_code == 401
+                    assert r_no_auth.json()["error"] == "unauthorized"
+
+                    r_bad_auth = await http.get(
+                        "/media/sticker/stk_static_1",
+                        headers={"Authorization": "Bearer not-a-token"},
+                    )
+                    assert r_bad_auth.status_code == 401
+                    assert r_bad_auth.json()["error"] == "unauthorized"
+
+                    r_expired = await http.get(
+                        "/media/sticker/stk_static_1",
+                        headers={"Authorization": f"Bearer {expired_ro}"},
+                    )
+                    assert r_expired.status_code == 401
+                    assert r_expired.json()["error"] == "unauthorized"
+
+                    # 403: single-chat dialog tokens, multi-chat subset tokens, and wildcard rw tokens
+                    for forbidden_tok in (single_ro, single_rw, multi_ro, wild_rw):
+                        r_403 = await http.get(
+                            "/media/sticker/stk_static_1",
+                            headers={"Authorization": f"Bearer {forbidden_tok}"},
+                        )
+                        assert r_403.status_code == 403
+                        assert r_403.json()["error"] == "forbidden"
+
+                    # 400: blank, whitespace, oversized sticker_id, or invalid thumb_only
+                    for bad_url in (
+                        "/media/sticker/",
+                        "/media/sticker/%20",
+                        f"/media/sticker/{'a' * 257}",
+                        "/media/sticker/stk_static_1?thumb_only=maybe",
+                    ):
+                        r_400 = await http.get(
+                            bad_url,
+                            headers={"Authorization": f"Bearer {wild_ro}"},
+                        )
+                        assert r_400.status_code == 400
+                        assert r_400.json()["error"] == "invalid_request"
+
+                    # 200: both wildcard 'ro' and wildcard 'control' tokens succeed
+                    for allowed_tok in (wild_ro, wild_control):
+                        r_ok = await http.get(
+                            "/media/sticker/stk_static_1",
+                            headers={"Authorization": f"Bearer {allowed_tok}"},
+                        )
+                        assert r_ok.status_code == 200
+                        assert r_ok.content == webp_bytes
+                        assert r_ok.headers["content-type"] == "image/webp"
+
+
+async def test_http_media_sticker_static_animated_thumbs_cache_and_read_only_mode(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    settings = _make_settings(tmp_path, read_only_mode=True, media_max_bytes=128, media_mcp_max_bytes=128)
+    client = FakeStickerMediaClient(entities={101: _make_user(101, first_name="Alice")})
+
+    webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8Lstatic-webp"
+    tgs_bytes = b"\x1f\x8b\x08\x00animated-lottie-payload"
+    tgs_thumb_jpeg = b"\xff\xd8\xff\xe0animated-thumb-jpeg\xff\xd9"
+    huge_webm_bytes = b"\x1a\x45\xdf\xa3" + (b"x" * 200)
+
+    tgs_thumb_size = types.PhotoSize(type="m", w=128, h=128, size=len(tgs_thumb_jpeg))
+    tgs_msg = _make_document_message(
+        101,
+        10,
+        mime_type="application/x-tgsticker",
+        size=len(tgs_bytes),
+        attributes=[
+            types.DocumentAttributeSticker(alt="😂", stickerset=types.InputStickerSetEmpty()),
+            types.DocumentAttributeAnimated(),
+        ],
+        thumbs=[types.PhotoSizeEmpty(type="x"), tgs_thumb_size],
+    )
+    tgs_doc_id = tgs_msg.media.document.id
+
+    webm_no_thumb_msg = _make_document_message(
+        101,
+        11,
+        mime_type="video/webm",
+        size=len(huge_webm_bytes),
+        attributes=[
+            types.DocumentAttributeSticker(alt="🔥", stickerset=types.InputStickerSetEmpty()),
+            types.DocumentAttributeVideo(duration=2, w=512, h=512),
+        ],
+        thumbs=[types.PhotoSizeEmpty(type="x")],
+        video_thumbs=[types.VideoSize(type="v", w=128, h=128, size=32)],
+    )
+    webm_doc_id = webm_no_thumb_msg.media.document.id
+
+    client.messages[(101, 10)] = tgs_msg
+    client.messages[(101, 11)] = webm_no_thumb_msg
+    client.doc_blobs[(6001, "")] = webp_bytes
+    client.doc_blobs[(tgs_doc_id, "")] = tgs_bytes
+    client.doc_blobs[(webm_doc_id, "")] = huge_webm_bytes
+    client.doc_thumb_blobs[tgs_doc_id] = tgs_thumb_jpeg
+
+    async with SqliteStore(settings.db_path, owner_user_id=OWNER_ID) as store:
+        await store.upsert_stickers(
+            [
+                StickerRecord(
+                    sticker_id="stk_webp",
+                    document_id=6001,
+                    access_hash=111,
+                    file_reference=b"ref-webp",
+                    mime_type="image/webp",
+                    animated=False,
+                    source_chat_id=101,
+                    source_msg_id=9,
+                    updated_at=1_700_000_000,
+                ),
+                StickerRecord(
+                    sticker_id="stk_tgs",
+                    document_id=tgs_doc_id,
+                    access_hash=222,
+                    file_reference=b"ref-tgs",
+                    mime_type="application/x-tgsticker",
+                    animated=True,
+                    source_chat_id=101,
+                    source_msg_id=10,
+                    updated_at=1_700_000_000,
+                ),
+                StickerRecord(
+                    sticker_id="stk_webm_nothumb",
+                    document_id=webm_doc_id,
+                    access_hash=333,
+                    file_reference=b"ref-webm",
+                    mime_type="video/webm",
+                    animated=True,
+                    source_chat_id=101,
+                    source_msg_id=11,
+                    updated_at=1_700_000_000,
+                ),
+            ]
+        )
+
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            app = create_asgi_app(settings, store, adapter=adapter)
+            wild_ro = mint_token(MCP_SECRET, "*", "ro")
+
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as http:
+                    # 1. Unknown sticker_id -> 404 sticker_not_found
+                    r_missing = await http.get(
+                        "/media/sticker/does_not_exist?thumb_only=true",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_missing.status_code == 404
+                    assert r_missing.json()["error"] == "sticker_not_found"
+
+                    # 2. Static .webp sticker -> 200 image/webp, cached on repeat
+                    r_webp = await http.get(
+                        "/media/sticker/stk_webp?thumb_only=true",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_webp.status_code == 200
+                    assert r_webp.headers["content-type"] == "image/webp"
+                    assert r_webp.headers["cache-control"] == "private, max-age=86400"
+                    assert r_webp.headers["x-tg-cadence-media-type"] == "sticker"
+                    assert r_webp.headers["x-tg-cadence-thumb"] == "false"
+                    assert r_webp.content == webp_bytes
+                    assert len(client.download_file_calls) == 1
+
+                    # Repeat request hits in-memory LRU cache (zero extra MTProto calls)
+                    r_webp_cached = await http.get(
+                        "/media/sticker/stk_webp?thumb_only=false",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_webp_cached.status_code == 200
+                    assert r_webp_cached.content == webp_bytes
+                    assert len(client.download_file_calls) == 1
+
+                    # 3. Animated .tgs sticker with ?thumb_only=true -> 200 static thumbnail, cached on repeat
+                    r_tgs_thumb = await http.get(
+                        "/media/sticker/stk_tgs?thumb_only=true",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_tgs_thumb.status_code == 200
+                    assert r_tgs_thumb.headers["content-type"] == "image/jpeg"
+                    assert r_tgs_thumb.headers["cache-control"] == "private, max-age=86400"
+                    assert r_tgs_thumb.headers["x-tg-cadence-media-type"] == "sticker"
+                    assert r_tgs_thumb.headers["x-tg-cadence-thumb"] == "true"
+                    assert r_tgs_thumb.content == tgs_thumb_jpeg
+                    assert len(client.download_media_calls) == 1
+
+                    r_tgs_thumb_cached = await http.get(
+                        "/media/sticker/stk_tgs?thumb_only=true",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_tgs_thumb_cached.status_code == 200
+                    assert r_tgs_thumb_cached.content == tgs_thumb_jpeg
+                    assert len(client.download_media_calls) == 1
+
+                    # 4. Animated .tgs with ?thumb_only=false -> 200 raw .tgs bytes
+                    r_tgs_raw = await http.get(
+                        "/media/sticker/stk_tgs?thumb_only=false",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_tgs_raw.status_code == 200
+                    assert r_tgs_raw.headers["content-type"] == "application/x-tgsticker"
+                    assert r_tgs_raw.headers["x-tg-cadence-media-type"] == "sticker"
+                    assert r_tgs_raw.headers["x-tg-cadence-thumb"] == "false"
+                    assert r_tgs_raw.content == tgs_bytes
+
+                    # 5. Animated .webm without raster thumbnail + ?thumb_only=true -> 404 media_unavailable
+                    r_no_thumb = await http.get(
+                        "/media/sticker/stk_webm_nothumb?thumb_only=true",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_no_thumb.status_code == 404
+                    assert r_no_thumb.json()["error"] == "media_unavailable"
+                    assert "No static thumbnail available" in r_no_thumb.json()["detail"]
+
+                    # 6. Oversized .webm with ?thumb_only=false -> 413 media_too_large
+                    r_too_large = await http.get(
+                        "/media/sticker/stk_webm_nothumb?thumb_only=false",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_too_large.status_code == 413
+                    assert r_too_large.json()["error"] == "media_too_large"
+
+                    # Zero read receipts emitted across all sticker media requests
+                    assert client.send_read_acknowledge_calls == []
+
+
+async def test_http_media_sticker_file_ref_refresh_and_deleted_source(tmp_path: Path) -> None:
+    clock = FakeClock()
+    settings = _make_settings(tmp_path)
+    client = FakeStickerMediaClient(entities={101: _make_user(101, first_name="Alice")})
+
+    webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8Lrefreshed-webp"
+    thumb_webp = b"RIFF\x18\x00\x00\x00WEBPVP8Lset-thumb-webp"
+
+    # 1. Static sticker with expired file_reference that refreshes from source message
+    refreshed_msg = _make_document_message(
+        101,
+        20,
+        mime_type="image/webp",
+        size=len(webp_bytes),
+        attributes=[
+            types.DocumentAttributeSticker(alt="😎", stickerset=types.InputStickerSetEmpty())
+        ],
+    )
+    refreshed_msg.media.document.id = 7001
+    refreshed_msg.media.document.access_hash = 777
+    refreshed_msg.media.document.file_reference = b"fresh-ref"
+    client.messages[(101, 20)] = refreshed_msg
+    client.doc_exceptions[(7001, b"stale-ref")] = errors.FileReferenceExpiredError(request=None)
+    client.doc_blobs[(7001, "")] = webp_bytes
+
+    # 2. Static sticker with expired file_reference and deleted source message (unrefreshable)
+    client.doc_exceptions[(7002, b"dead-ref")] = errors.FileReferenceExpiredError(request=None)
+
+    # 3. Animated sticker whose source message was deleted, resolved via GetStickerSetRequest
+    set_doc = types.Document(
+        id=7003,
+        access_hash=888,
+        file_reference=b"set-fresh-ref",
+        date=datetime.fromtimestamp(1_700_000_100, tz=timezone.utc),
+        mime_type="application/x-tgsticker",
+        size=64,
+        dc_id=1,
+        attributes=[
+            types.DocumentAttributeSticker(alt="🎉", stickerset=types.InputStickerSetEmpty()),
+            types.DocumentAttributeAnimated(),
+        ],
+        thumbs=[types.PhotoSize(type="m", w=128, h=128, size=len(thumb_webp))],
+    )
+    client.sticker_sets["party_pack"] = [set_doc]
+    client.doc_thumb_blobs[7003] = thumb_webp
+
+    async with SqliteStore(settings.db_path, owner_user_id=OWNER_ID) as store:
+        await store.upsert_stickers(
+            [
+                StickerRecord(
+                    sticker_id="stk_refreshable",
+                    document_id=7001,
+                    access_hash=777,
+                    file_reference=b"stale-ref",
+                    mime_type="image/webp",
+                    animated=False,
+                    source_chat_id=101,
+                    source_msg_id=20,
+                    updated_at=1_700_000_000,
+                ),
+                StickerRecord(
+                    sticker_id="stk_dead_ref",
+                    document_id=7002,
+                    access_hash=778,
+                    file_reference=b"dead-ref",
+                    mime_type="image/webp",
+                    animated=False,
+                    source_chat_id=101,
+                    source_msg_id=21,
+                    updated_at=1_700_000_000,
+                ),
+                StickerRecord(
+                    sticker_id="stk_deleted_msg_set_fallback",
+                    document_id=7003,
+                    access_hash=888,
+                    file_reference=b"old-set-ref",
+                    sticker_set_name="party_pack",
+                    mime_type="application/x-tgsticker",
+                    animated=True,
+                    source_chat_id=101,
+                    source_msg_id=22,
+                    updated_at=1_700_000_000,
+                ),
+            ]
+        )
+
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            app = create_asgi_app(settings, store, adapter=adapter)
+            wild_ro = mint_token(MCP_SECRET, "*", "ro")
+
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as http:
+                    # 1. Refreshes expired file_reference and succeeds
+                    r_refreshed = await http.get(
+                        "/media/sticker/stk_refreshable",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_refreshed.status_code == 200
+                    assert r_refreshed.content == webp_bytes
+                    updated_rec = await store.get_sticker("stk_refreshable")
+                    assert updated_rec is not None
+                    assert updated_rec.file_reference == b"fresh-ref"
+
+                    # 2. Unrefreshable expired file_reference -> 404 media_unavailable
+                    r_dead = await http.get(
+                        "/media/sticker/stk_dead_ref",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_dead.status_code == 404
+                    assert r_dead.json()["error"] == "media_unavailable"
+
+                    # 3. Animated sticker with deleted source msg falls back to GetStickerSetRequest
+                    r_set = await http.get(
+                        "/media/sticker/stk_deleted_msg_set_fallback?thumb_only=true",
+                        headers={"Authorization": f"Bearer {wild_ro}"},
+                    )
+                    assert r_set.status_code == 200
+                    assert r_set.headers["content-type"] == "image/webp"
+                    assert r_set.headers["x-tg-cadence-thumb"] == "true"
+                    assert r_set.content == thumb_webp
+                    assert client.send_read_acknowledge_calls == []

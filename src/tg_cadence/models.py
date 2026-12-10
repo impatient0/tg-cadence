@@ -172,6 +172,7 @@ MediaDownloadErrorReason = Literal[
     "media_type_unsupported",
     "media_too_large",
     "media_unavailable",
+    "sticker_not_found",
 ]
 
 

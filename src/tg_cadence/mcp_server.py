@@ -1239,9 +1239,28 @@ _MEDIA_ERROR_STATUS: dict[MediaDownloadErrorReason, int] = {
     "message_deleted": 404,
     "no_media": 404,
     "media_unavailable": 404,
+    "sticker_not_found": 404,
     "media_too_large": 413,
     "media_type_unsupported": 415,
 }
+
+_MAX_STICKER_ID_LEN = 256
+
+
+def _validate_sticker_id(raw: str) -> str:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > _MAX_STICKER_ID_LEN
+        or any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ("/", "\\")
+            for ch in raw
+        )
+    ):
+        raise ValueError(
+            f"sticker_id must be a non-blank opaque identifier (1-{_MAX_STICKER_ID_LEN} chars, no whitespace or slashes)"
+        )
+    return raw
 
 
 def _parse_thumb_only_query(request: Request) -> bool:
@@ -1337,6 +1356,61 @@ async def _serve_media_http(
     if disposition is not None:
         headers["Content-Disposition"] = disposition
 
+    return Response(
+        content=media.data,
+        status_code=200,
+        media_type=media.mime_type,
+        headers=headers,
+    )
+
+
+async def _serve_sticker_media_http(
+    service: _McpServiceContext,
+    sticker_id: str,
+    request: Request,
+) -> Response:
+    try:
+        cleaned_sticker_id = _validate_sticker_id(sticker_id)
+        thumb_only = _parse_thumb_only_query(request)
+    except ValueError as exc:
+        return JSONResponse(
+            {"error": "invalid_request", "detail": str(exc)},
+            status_code=400,
+        )
+
+    if service.adapter is None:
+        return JSONResponse(
+            {"error": "adapter_unavailable", "detail": "Telegram adapter is not available"},
+            status_code=503,
+        )
+
+    try:
+        media = await service.adapter.download_sticker_media(
+            cleaned_sticker_id,
+            max_bytes=service.settings.media_max_bytes,
+            thumb_only=thumb_only,
+        )
+    except MediaDownloadError as exc:
+        return JSONResponse(
+            {"error": exc.reason, "detail": exc.detail},
+            status_code=_MEDIA_ERROR_STATUS.get(exc.reason, 500),
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            {"error": "invalid_request", "detail": str(exc)},
+            status_code=400,
+        )
+    except (RuntimeError, RPCError) as exc:
+        return JSONResponse(
+            {"error": "adapter_unavailable", "detail": str(exc)},
+            status_code=503,
+        )
+
+    headers = {
+        "Cache-Control": "private, max-age=86400",
+        "X-Tg-Cadence-Media-Type": "sticker",
+        "X-Tg-Cadence-Thumb": "true" if media.is_thumb else "false",
+    }
     return Response(
         content=media.data,
         status_code=200,
@@ -1931,6 +2005,20 @@ def create_asgi_app(
             return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
         return await _serve_media_http(service, chat_id, msg_id, request)
 
+    async def media_sticker_endpoint(request: Request) -> Response:
+        claims = get_current_claims()
+        # Read-only cross-chat sticker retrieval requires a wildcard 'ro' or 'control' token (ADR 0003 §2C).
+        if claims.chats != "*" or claims.mode not in ("ro", "control"):
+            return JSONResponse(
+                {
+                    "error": "forbidden",
+                    "detail": "Sticker media route requires a wildcard ('*') token with mode 'ro' or 'control'",
+                },
+                status_code=403,
+            )
+        sticker_id = str(request.path_params.get("sticker_id", ""))
+        return await _serve_sticker_media_http(service, sticker_id, request)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         async with contextlib.AsyncExitStack() as stack:
@@ -1948,6 +2036,8 @@ def create_asgi_app(
             Route("/mcp/dialog", endpoint=dialog_endpoint),
             Route("/mcp/dialog/", endpoint=dialog_endpoint),
             Route("/media/dialog/{msg_id:int}", endpoint=media_dialog_endpoint, methods=["GET"]),
+            Route("/media/sticker/", endpoint=media_sticker_endpoint, methods=["GET"]),
+            Route("/media/sticker/{sticker_id:str}", endpoint=media_sticker_endpoint, methods=["GET"]),
             Route("/media/{chat_id:int}/{msg_id:int}", endpoint=media_chat_endpoint, methods=["GET"]),
         ],
         middleware=[
