@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import heapq
 import json
 import random
 import time
@@ -23,6 +22,7 @@ from telethon.tl import types
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.messages import SendReactionRequest, SetTypingRequest
 
+from _clock import VirtualClock
 from tg_cadence import cli
 from tg_cadence.auth import mint_dialog_token, mint_token, verify_token
 from tg_cadence.config import Settings, load_settings
@@ -59,99 +59,6 @@ class FakeClock:
     async def sleep(self, seconds: float) -> None:
         self.mono += seconds
         self.wall += seconds
-
-
-class VirtualClock:
-    """Deterministic virtual clock and asyncio sleeper for zero-wall-time humanizer MCP tests."""
-
-    def __init__(self, start_mono: float = 1000.0, start_wall: float = 1_700_000_000.0) -> None:
-        self.now_mono = start_mono
-        self.now_wall = start_wall
-        self._seq = 0
-        self._sleepers: list[tuple[float, int, asyncio.Future[None]]] = []
-
-    def monotonic(self) -> float:
-        return self.now_mono
-
-    def wall_time(self) -> float:
-        return self.now_wall
-
-    async def sleep(self, delay: float) -> None:
-        if delay <= 0:
-            await asyncio.sleep(0)
-            return
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[None] = loop.create_future()
-        self._seq += 1
-        heapq.heappush(self._sleepers, (self.now_mono + delay, self._seq, fut))
-        try:
-            await fut
-        except asyncio.CancelledError:
-            if not fut.done():
-                fut.cancel()
-            raise
-
-    async def flush(self, *, settle_sec: float = 0.015) -> None:
-        for _ in range(4):
-            await asyncio.sleep(0)
-        if settle_sec > 0:
-            await asyncio.sleep(settle_sec)
-        for _ in range(4):
-            await asyncio.sleep(0)
-
-    def _peek_next_wake(self) -> float | None:
-        while self._sleepers:
-            wake_at, _, fut = self._sleepers[0]
-            if fut.done():
-                heapq.heappop(self._sleepers)
-                continue
-            return wake_at
-        return None
-
-    async def advance(self, delta: float) -> None:
-        target = self.now_mono + delta
-        await self.flush()
-        while True:
-            wake_at = self._peek_next_wake()
-            if wake_at is None or wake_at > target + 1e-12:
-                break
-            _, _, fut = heapq.heappop(self._sleepers)
-            step = max(0.0, wake_at - self.now_mono)
-            self.now_mono = wake_at
-            self.now_wall += step
-            if not fut.done():
-                fut.set_result(None)
-            await self.flush()
-        remaining = max(0.0, target - self.now_mono)
-        self.now_mono = target
-        self.now_wall += remaining
-        await self.flush()
-
-    async def advance_until(
-        self,
-        predicate: Callable[[], bool],
-        *,
-        max_time: float = 120.0,
-    ) -> None:
-        deadline = self.now_mono + max_time
-        await self.flush()
-        while not predicate():
-            next_wake = self._peek_next_wake()
-            if next_wake is None:
-                for _ in range(25):
-                    await asyncio.sleep(0.005)
-                    if predicate():
-                        return
-                    next_wake = self._peek_next_wake()
-                    if next_wake is not None:
-                        break
-            if next_wake is None or next_wake > deadline:
-                raise AssertionError(
-                    f"Condition not met within {max_time}s virtual time "
-                    f"(now={self.now_mono:.3f}, next_wake={next_wake})"
-                )
-            step = max(0.0, next_wake - self.now_mono)
-            await self.advance(step)
 
 
 class DeterministicRandom(random.Random):
@@ -1648,7 +1555,12 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
                         assert read_now.structured_content["active_outbound_job"]["job_id"] == job_id_1
 
                         # Advance virtual clock until send_message finishes.
-                        await clock.advance_until(lambda: len(fake_client.send_message_calls) == 1)
+                        await clock.advance_until(
+                            lambda: (
+                                len(fake_client.send_message_calls) == 1
+                                and humanizer._chats[101].active_job is None
+                            )
+                        )
                         await clock.flush()
 
                         assert fake_client.send_message_calls[0]["chat_id"] == 101
@@ -1676,7 +1588,10 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
                         mar_job_id = mar_res.structured_content["job_id"]
 
                         await clock.advance_until(
-                            lambda: len(fake_client.send_read_acknowledge_calls) == 2
+                            lambda: (
+                                len(fake_client.send_read_acknowledge_calls) == 2
+                                and humanizer._chats[202].active_job is None
+                            )
                         )
                         await clock.flush()
 
@@ -1706,7 +1621,10 @@ async def test_mcp_write_tools_send_message_mark_as_read_cancel_jobs_multi_and_d
                         assert not dlg_mar.is_error
                         assert dlg_mar.structured_content["status"] == "queued"
                         await clock.advance_until(
-                            lambda: len(fake_client.send_read_acknowledge_calls) == 3
+                            lambda: (
+                                len(fake_client.send_read_acknowledge_calls) == 3
+                                and humanizer._chats[101].active_job is None
+                            )
                         )
                         await clock.flush()
                         c101_mar = await store.get_contact(101)
@@ -2923,7 +2841,12 @@ async def test_mcp_read_chat_exposes_daemon_chat_focus_on_multi_and_dialog(
                         assert r1_dlg.structured_content["last_daemon_in_chat_at"] is None
 
                         # 3. Complete send_message -> daemon_in_chat is False, last_daemon_in_chat_at stamped.
-                        await clock.advance_until(lambda: len(fake_client.send_message_calls) == 1)
+                        await clock.advance_until(
+                            lambda: (
+                                len(fake_client.send_message_calls) == 1
+                                and humanizer._chats[101].active_job is None
+                            )
+                        )
                         await clock.flush()
                         expected_exit_ts = int(clock.wall_time())
 
@@ -4646,7 +4569,12 @@ async def test_v16_mcp_per_bubble_send_message_and_read_chat_human_takeover_unti
                             {"text": "ans 2", "reply_to_msg_id": 12},
                         ]
 
-                        await clock.advance_until(lambda: len(fake_client.send_message_calls) == 3)
+                        await clock.advance_until(
+                            lambda: (
+                                len(fake_client.send_message_calls) == 3
+                                and humanizer._chats[101].active_job is None
+                            )
+                        )
                         assert [c["reply_to"] for c in fake_client.send_message_calls] == [10, None, 12]
 
                         # 3. human_takeover_until on /mcp/ro and /mcp/dialog read_chat via UpdateDraftMessage

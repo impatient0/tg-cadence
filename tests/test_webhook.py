@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import heapq
 import hmac
 import json
 import logging
@@ -19,6 +18,7 @@ import pytest
 from telethon import events
 from telethon.tl import types
 
+from _clock import VirtualClock
 from tg_cadence import cli
 from tg_cadence.config import Settings
 from tg_cadence.db import SqliteStore
@@ -45,74 +45,11 @@ WEBHOOK_SECRET = "whsec-super-secret-signing-key"
 WEBHOOK_URL = "https://agent.example.com/hooks/tg-cadence"
 
 
-class FakeClock:
-    """Deterministic virtual clock and asyncio sleeper for zero-wall-time webhook tests."""
+class FakeClock(VirtualClock):
+    """Deterministic virtual clock with webhook-suite default wall-clock epoch."""
 
     def __init__(self, start_mono: float = 1000.0, start_wall: float = 1_795_392_600.0) -> None:
-        self.now_mono = start_mono
-        self.now_wall = start_wall
-        self._seq = 0
-        self._sleepers: list[tuple[float, int, asyncio.Future[None]]] = []
-        self.sleep_calls: list[float] = []
-
-    def monotonic(self) -> float:
-        return self.now_mono
-
-    def wall_time(self) -> float:
-        return self.now_wall
-
-    async def sleep(self, delay: float) -> None:
-        self.sleep_calls.append(delay)
-        if delay <= 0:
-            await asyncio.sleep(0)
-            return
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[None] = loop.create_future()
-        self._seq += 1
-        heapq.heappush(self._sleepers, (self.now_mono + delay, self._seq, fut))
-        try:
-            await fut
-        except asyncio.CancelledError:
-            if not fut.done():
-                fut.cancel()
-            raise
-
-    async def flush(self, *, settle_sec: float = 0.015) -> None:
-        for _ in range(4):
-            await asyncio.sleep(0)
-        if settle_sec > 0:
-            await asyncio.sleep(settle_sec)
-        for _ in range(4):
-            await asyncio.sleep(0)
-
-    def _peek_next_wake(self) -> float | None:
-        while self._sleepers:
-            wake_at, _, fut = self._sleepers[0]
-            if fut.done():
-                heapq.heappop(self._sleepers)
-                continue
-            return wake_at
-        return None
-
-    async def advance(self, seconds: float) -> None:
-        target = self.now_mono + max(0.0, seconds)
-        await self.flush()
-        while True:
-            wake_at = self._peek_next_wake()
-            if wake_at is None or wake_at > target + 1e-12:
-                break
-            _, _, fut = heapq.heappop(self._sleepers)
-            delta = max(0.0, wake_at - self.now_mono)
-            self.now_mono = wake_at
-            self.now_wall += delta
-            if not fut.done():
-                fut.set_result(None)
-            await self.flush()
-        if target > self.now_mono:
-            delta = target - self.now_mono
-            self.now_mono = target
-            self.now_wall += delta
-        await self.flush()
+        super().__init__(start_mono=start_mono, start_wall=start_wall)
 
 
 class StubTelethonClient:

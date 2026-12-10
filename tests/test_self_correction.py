@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import heapq
 import random
 import sqlite3
 from collections.abc import AsyncIterator, Callable
@@ -23,6 +22,7 @@ from telethon.tl import types
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.messages import SetTypingRequest
 
+from _clock import VirtualClock
 from tg_cadence.auth import mint_dialog_token, mint_token
 from tg_cadence.config import Settings
 from tg_cadence.db import DenylistedChatError, SqliteStore
@@ -45,98 +45,6 @@ OWNER_ID = 999_000
 PEER_ID = 101_001
 PEER_ID_2 = 202_002
 MCP_SECRET = "s" * 32
-
-
-class VirtualClock:
-    """Deterministic virtual clock and asyncio sleeper for zero-wall-time M4.3 tests."""
-
-    def __init__(self, start_mono: float = 1000.0, start_wall: float = 1_700_000_000.0) -> None:
-        self.now_mono = start_mono
-        self.now_wall = start_wall
-        self._seq = 0
-        self._sleepers: list[tuple[float, int, asyncio.Future[None]]] = []
-
-    def monotonic(self) -> float:
-        return self.now_mono
-
-    def wall_time(self) -> float:
-        return self.now_wall
-
-    async def sleep(self, delay: float) -> None:
-        if delay <= 0:
-            await asyncio.sleep(0)
-            return
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[None] = loop.create_future()
-        self._seq += 1
-        heapq.heappush(self._sleepers, (self.now_mono + delay, self._seq, fut))
-        try:
-            await fut
-        except asyncio.CancelledError:
-            if not fut.done():
-                fut.cancel()
-            raise
-
-    async def flush(self, *, settle_sec: float = 0.015) -> None:
-        for _ in range(4):
-            await asyncio.sleep(0)
-        if settle_sec > 0:
-            await asyncio.sleep(settle_sec)
-        for _ in range(4):
-            await asyncio.sleep(0)
-
-    def _peek_next_wake(self) -> float | None:
-        while self._sleepers:
-            wake_at, _, fut = self._sleepers[0]
-            if fut.done():
-                heapq.heappop(self._sleepers)
-                continue
-            return wake_at
-        return None
-
-    async def advance(self, delta: float) -> None:
-        target = self.now_mono + delta
-        await self.flush()
-        while True:
-            wake_at = self._peek_next_wake()
-            if wake_at is None or wake_at > target + 1e-12:
-                break
-            _, _, fut = heapq.heappop(self._sleepers)
-            step = max(0.0, wake_at - self.now_mono)
-            self.now_mono = wake_at
-            self.now_wall += step
-            if not fut.done():
-                fut.set_result(None)
-            await self.flush()
-        remaining = max(0.0, target - self.now_mono)
-        self.now_mono = target
-        self.now_wall += remaining
-        await self.flush()
-
-    async def advance_until(
-        self,
-        predicate: Callable[[], bool],
-        *,
-        max_time: float = 60.0,
-    ) -> None:
-        deadline = self.now_mono + max_time
-        await self.flush()
-        while not predicate():
-            next_wake = self._peek_next_wake()
-            if next_wake is None:
-                for _ in range(25):
-                    await asyncio.sleep(0.005)
-                    if predicate():
-                        return
-                    next_wake = self._peek_next_wake()
-                    if next_wake is not None:
-                        break
-            if next_wake is None or next_wake > deadline:
-                raise AssertionError(
-                    f"Condition not met within {max_time}s virtual time "
-                    f"(now={self.now_mono:.3f}, next_wake={next_wake})"
-                )
-            await self.advance(max(0.0, next_wake - self.now_mono))
 
 
 class MidpointRandom(random.Random):
@@ -730,7 +638,10 @@ async def test_humanized_edit_and_delete_lifecycle_zero_typing_and_interrupts() 
         await clock.advance(0.25)
         assert client.read_acks[-1][:2] == (PEER_ID, 12)
 
-        await clock.advance_until(lambda: len(client.edited_messages) == 1, max_time=10.0)
+        await clock.advance_until(
+            lambda: len(client.edited_messages) == 1 and humanizer._chats[PEER_ID].active_job is None,
+            max_time=10.0,
+        )
         assert client.typing_events == []  # zero typing status for edit_message
         assert client.edited_messages[0]["chat_id"] == PEER_ID
         assert client.edited_messages[0]["msg_id"] == 10
@@ -773,7 +684,10 @@ async def test_humanized_edit_and_delete_lifecycle_zero_typing_and_interrupts() 
 
         t_del_start = clock.now_mono
         r_del = await humanizer.enqueue_delete_message(PEER_ID, 11)
-        await clock.advance_until(lambda: len(client.deleted_messages) == 1, max_time=10.0)
+        await clock.advance_until(
+            lambda: len(client.deleted_messages) == 1 and humanizer._chats[PEER_ID].active_job is None,
+            max_time=10.0,
+        )
         assert client.typing_events == []
         assert client.deleted_messages[0]["chat_id"] == PEER_ID
         assert client.deleted_messages[0]["msg_ids"] == [11]
@@ -938,7 +852,11 @@ async def test_mcp_self_correction_surfaces_auth_firewall_and_end_to_end() -> No
                 del_job_id = res_del.structured_content["job_id"]
 
                 await clock.advance_until(
-                    lambda: len(client.edited_messages) == 1 and len(client.deleted_messages) == 1,
+                    lambda: (
+                        len(client.edited_messages) == 1
+                        and len(client.deleted_messages) == 1
+                        and humanizer._chats[PEER_ID].active_job is None
+                    ),
                     max_time=20.0,
                 )
 
@@ -966,7 +884,13 @@ async def test_mcp_self_correction_surfaces_auth_firewall_and_end_to_end() -> No
                     "edit_message", {"chat_id": PEER_ID_2, "msg_id": 200, "text": "bob fixed"}
                 )
                 assert not res_bob.is_error
-                await clock.advance_until(lambda: len(client.edited_messages) == 2, max_time=20.0)
+                await clock.advance_until(
+                    lambda: (
+                        len(client.edited_messages) == 2
+                        and humanizer._chats[PEER_ID_2].active_job is None
+                    ),
+                    max_time=20.0,
+                )
                 bob_msg = await store.get_message(PEER_ID_2, 200)
                 assert bob_msg is not None and bob_msg.text == "bob fixed"
     finally:
