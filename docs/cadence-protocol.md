@@ -11,7 +11,7 @@ description: Canonical Cadence Protocol v1 wire specification between Envoy and 
 
 <!-- cadence-protocol-version: 1.8 -->
 <!-- canonical-source: envoy -->
-<!-- synced-from: envoy@9cdc89e -->
+<!-- synced-from: envoy@c8ce6dc -->
 
 ## 1. Overview & Roles
 
@@ -37,6 +37,7 @@ A `v1` connector exposes four HTTP surfaces on its private internal base URL (fo
 | `POST /mcp/ro` | MCP Streamable HTTP | `mode: "ro"` (multi-chat) | Read-only inbox polling, passive history sync, cold-start `StyleProfile` lookup, and privacy-safe pacing-history sampling. |
 | `POST /mcp/dialog` | MCP Streamable HTTP | Single-chat token (`chats: [<chat_id>]`, `mode` in `{"ro", "rw"}`) | Isolated per-dialog runtime; **zero** tools accept a `chat_id` parameter. |
 | `GET /media/dialog/{msg_id}` | HTTP GET (binary stream) | Single-chat token (`chats: [<chat_id>]`) | On-demand attachment or thumbnail download (`?thumb_only=true`). |
+| `GET /media/sticker/{sticker_id}` | HTTP GET (binary stream) | Multi-chat `mode: "ro"` or `mode: "control"` token | (`v1.8`) Read-only sticker image or static preview thumbnail download (`?thumb_only=true`) keyed by opaque stable `sticker_id`. |
 
 ### Auth & Isolation Invariants
 
@@ -750,6 +751,8 @@ When a write tool fails a mechanical or safety check, the connector MUST return 
 
 Envoy evaluates media policies strictly on webhook / `read_chat` metadata **before** fetching any attachment bytes.
 When downloading an approved attachment or escalation thumbnail, Envoy calls `GET /media/dialog/{msg_id}` (or `?thumb_only=true`) against the connector base URL with `Authorization: Bearer <dialog_mcp_token>`.
+For Dashboard sticker previews keyed by opaque `sticker_id` (`v1.8`), Envoy calls `GET /media/sticker/{sticker_id}?thumb_only=true` with a multi-chat `mode: "ro"` or `mode: "control"` Bearer token (`Authorization: Bearer <ro_or_control_token>`);
+this route is strictly read-only (works under `READ_ONLY_MODE=true`, emits zero read receipts or viewport opens), returns static `.webp` bytes or JPEG/WebP preview thumbnails for animated `.tgs` / `.webm` stickers (`X-Tg-Cadence-Media-Type: sticker`, `X-Tg-Cadence-Thumb: "true" | "false"`, `Cache-Control: private, max-age=86400` or `private, no-store`), and returns `404 {"error": "sticker_not_found", ...}` when `sticker_id` is unknown or `404 {"error": "media_unavailable", ...}` when no static thumbnail exists.
 
 ### Success Response (`200 OK`)
 
@@ -775,7 +778,7 @@ Non-2xx responses return JSON `{"error": "<reason>", "detail": "..."}` with:
 | `400` | `invalid_request` |
 | `401` | unauthorized / expired token |
 | `403` | `forbidden`, `denylisted_chat`, `chat_not_allowed` |
-| `404` | `message_not_found`, `message_deleted`, `no_media`, `media_unavailable` |
+| `404` | `message_not_found`, `message_deleted`, `no_media`, `sticker_not_found`, `media_unavailable` |
 | `413` | `media_too_large` (Envoy also enforces its own streaming byte cap) |
 | `415` | `media_type_unsupported` |
 | `503` | `adapter_unavailable` |
