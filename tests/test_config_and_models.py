@@ -20,6 +20,7 @@ from tg_cadence.models import (
     HumanTakeoverWebhookPayload,
     InboxDialogSummary,
     MediaMetadata,
+    MessageReaction,
     MessageRecord,
     MintedDialogTokenResponse,
     OutboundJobQueuedResponse,
@@ -27,6 +28,7 @@ from tg_cadence.models import (
     OutboundJobRecord,
     PeerMessageWebhookPayload,
     PeerTypingWebhookPayload,
+    ReactionContextItem,
     ReadChatResponse,
     SendHumanMessageResponse,
     StickerContextItem,
@@ -1106,9 +1108,63 @@ def test_v18_sticker_mirror_and_context_models() -> None:
     )
     dumped = resp.model_dump(mode="json")
     assert dumped["chat_id"] == 1001
+    assert dumped["sample_size_reaction_msgs"] == 0
+    assert dumped["reactions"] == []
     assert dumped["stickers"][0]["sticker_id"] == "tg_doc_9001"
     assert dumped["stickers"][0]["samples"][0]["messages"][1]["sticker_animated"] is True
     assert dumped["emojis"][0]["emoji"] == "✨"
+
+    reaction_snippet = StyleCandidateSnippet(
+        snippet_id="s2",
+        kind="reaction",
+        messages=[
+            StyleCandidateMessage(
+                msg_id=862714,
+                role="peer",
+                timestamp=1796679500,
+                text="booked the ramen place for 8pm",
+                reactions=[MessageReaction(emoji="🔥", count=1, chosen=True)],
+            )
+        ],
+    )
+    assert reaction_snippet.kind == "reaction"
+    assert reaction_snippet.messages[0].reactions[0].chosen is True
+
+    resp_v19 = StickerEmojiContextResponse(
+        chat_id=1001,
+        sample_size_sticker_msgs=0,
+        sample_size_reaction_msgs=14,
+        latest_owner_msg_id=None,
+        reactions=[
+            ReactionContextItem(
+                emoji="🔥",
+                owner_reaction_count=6,
+                samples=[
+                    StickerEmojiContextSample(
+                        messages=reaction_snippet.messages,
+                    )
+                ],
+            )
+        ],
+    )
+    dumped_v19 = resp_v19.model_dump(mode="json")
+    assert dumped_v19["sample_size_reaction_msgs"] == 14
+    assert dumped_v19["reactions"][0]["emoji"] == "🔥"
+    assert dumped_v19["reactions"][0]["owner_reaction_count"] == 6
+    assert dumped_v19["reactions"][0]["samples"][0]["messages"][0]["reactions"] == [
+        {"emoji": "🔥", "count": 1, "chosen": True}
+    ]
+
+    with pytest.raises(ValidationError):
+        ReactionContextItem(emoji="", owner_reaction_count=1)
+    with pytest.raises(ValidationError):
+        ReactionContextItem(emoji="🔥", owner_reaction_count=0)
+    with pytest.raises(ValidationError):
+        StickerEmojiContextResponse(
+            chat_id=1001,
+            sample_size_sticker_msgs=0,
+            sample_size_reaction_msgs=-1,
+        )
 
     for bad_chat in (0, -1, True):
         with pytest.raises(ValidationError):

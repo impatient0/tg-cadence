@@ -2942,9 +2942,11 @@ async def test_get_sticker_emoji_context_db_grouping_hygiene_and_validation(tmp_
         empty = await store.get_sticker_emoji_context(101, now=now)
         assert empty.chat_id == 101
         assert empty.sample_size_sticker_msgs == 0
+        assert empty.sample_size_reaction_msgs == 0
         assert empty.latest_owner_msg_id is None
         assert empty.stickers == []
         assert empty.emojis == []
+        assert empty.reactions == []
 
         # Populate conversation with authentic, daemon, legacy-daemon, deleted, peer, and >180d msgs
         msgs: list[MessageRecord] = [
@@ -3061,6 +3063,10 @@ async def test_get_sticker_emoji_context_db_grouping_hygiene_and_validation(tmp_
             {"max_emojis": 0},
             {"max_emojis": 31},
             {"max_emojis": True},
+            {"max_reactions": 0},
+            {"max_reactions": 31},
+            {"max_reactions": True},
+            {"max_reactions": False},
             {"samples_per_item": 0},
             {"samples_per_item": 11},
             {"samples_per_item": True},
@@ -3114,3 +3120,209 @@ async def test_get_sticker_emoji_context_db_grouping_hygiene_and_validation(tmp_
         dumped_json = ctx.model_dump_json()
         for forbidden in ("document_id", "access_hash", "file_reference"):
             assert forbidden not in dumped_json
+
+
+async def test_get_sticker_emoji_context_v19_reactions_hygiene_and_reaction_only_chats(
+    tmp_path: Path,
+) -> None:
+    """Verify v1.9 reaction grouping, rare self-reactions, reaction-only chats, and outbound_jobs exclusion."""
+    now = 1_800_000_000
+    db_path = tmp_path / "sticker_ctx_v19.db"
+
+    def _rxn_msg(
+        msg_id: int,
+        *,
+        is_outgoing: bool,
+        origin: str,
+        text: str,
+        timestamp: int,
+        reactions: list[MessageReaction] | None = None,
+        deleted_at: int | None = None,
+    ) -> MessageRecord:
+        return MessageRecord(
+            chat_id=101,
+            msg_id=msg_id,
+            sender_id=999 if is_outgoing else 101,
+            is_outgoing=is_outgoing,
+            origin=origin,  # type: ignore[arg-type]
+            text=text,
+            timestamp=timestamp,
+            deleted_at=deleted_at,
+            reactions=reactions or [],
+            ingested_at=timestamp,
+        )
+
+    async with SqliteStore(db_path, owner_user_id=999) as store:
+        await store.upsert_contact(101, display_name="Alice", now=now)
+
+        # Reaction-only chat: zero authentic owner text/sticker messages, only peer msgs with owner reactions
+        await store.upsert_messages(
+            [
+                # Ancient peer msg > 180d with chosen reaction -> excluded from 180d lookback
+                _rxn_msg(
+                    1,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="ancient msg",
+                    timestamp=now - 200 * 86400,
+                    reactions=[MessageReaction(emoji="👍", count=1, chosen=True)],
+                ),
+                # Soft-deleted peer msg -> excluded!
+                _rxn_msg(
+                    2,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="deleted peer",
+                    timestamp=now - 2000,
+                    deleted_at=now - 1900,
+                    reactions=[MessageReaction(emoji="👍", count=1, chosen=True)],
+                ),
+                # Preceding context msg (unreacted)
+                _rxn_msg(3, is_outgoing=False, origin="peer", text="context before", timestamp=now - 1000),
+                # Peer msg 4: authentic 👍 (count=1 qualifies!) + peer-only 🎉 (chosen=False ignored)
+                _rxn_msg(
+                    4,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="booked ramen for 8pm",
+                    timestamp=now - 990,
+                    reactions=[
+                        MessageReaction(emoji="👍", count=1, chosen=True),
+                        MessageReaction(emoji="🎉", count=2, chosen=False),
+                    ],
+                ),
+                # Peer msg 5: daemon-placed 🔥 ('completed') -> excluded, plus authentic ❤️ -> kept!
+                _rxn_msg(
+                    5,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="shipped the build",
+                    timestamp=now - 900,
+                    reactions=[
+                        MessageReaction(emoji="🔥", count=1, chosen=True),
+                        MessageReaction(emoji="❤️", count=1, chosen=True),
+                    ],
+                ),
+                # Peer msg 6: daemon-placed 🚀 ('sent', count=2 with peer also reacting) -> stripped from owner!
+                _rxn_msg(
+                    6,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="rocket launch",
+                    timestamp=now - 800,
+                    reactions=[MessageReaction(emoji="🚀", count=2, chosen=True)],
+                ),
+                # Peer msg 7: aborted/failed/cancelled/null-emoji/malformed-json send_reaction jobs -> NOT excluded!
+                _rxn_msg(
+                    7,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="aborted job msg",
+                    timestamp=now - 700,
+                    reactions=[MessageReaction(emoji="❤️", count=1, chosen=True)],
+                ),
+                _rxn_msg(
+                    8,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="failed job msg",
+                    timestamp=now - 600,
+                    reactions=[MessageReaction(emoji="😂", count=1, chosen=True)],
+                ),
+                # Daemon message (origin='daemon', excluded from owner_rows) with rare authentic owner self-reaction
+                _rxn_msg(
+                    9,
+                    is_outgoing=True,
+                    origin="daemon",
+                    text="daemon message",
+                    timestamp=now - 500,
+                    reactions=[MessageReaction(emoji="😂", count=1, chosen=True)],
+                ),
+            ]
+        )
+
+        await store.connection.executemany(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, payload_json, status, sent_msg_ids_json, created_at, updated_at
+            ) VALUES (?, ?, 'send_reaction', ?, ?, '[]', ?, ?)
+            """,
+            [
+                ("rxn-completed", 101, json.dumps({"msg_id": 5, "emoji": "🔥"}), "completed", now - 900, now - 900),
+                ("rxn-sent", 101, json.dumps({"msg_id": 6, "emoji": "🚀"}), "sent", now - 800, now - 800),
+                ("rxn-aborted-takeover", 101, json.dumps({"msg_id": 7, "emoji": "❤️"}), "aborted_human_takeover", now - 700, now - 700),
+                ("rxn-aborted-new", 101, json.dumps({"msg_id": 7, "emoji": "❤️"}), "aborted_new_message", now - 699, now - 699),
+                ("rxn-failed", 101, json.dumps({"msg_id": 8, "emoji": "😂"}), "failed", now - 600, now - 600),
+                ("rxn-cancelled", 101, json.dumps({"msg_id": 8, "emoji": "😂"}), "cancelled", now - 599, now - 599),
+                ("rxn-queued", 101, json.dumps({"msg_id": 8, "emoji": "😂"}), "queued", now - 598, now - 598),
+                ("rxn-inprog", 101, json.dumps({"msg_id": 8, "emoji": "😂"}), "in_progress", now - 597, now - 597),
+                ("rxn-null-emoji", 101, json.dumps({"msg_id": 7, "emoji": None}), "completed", now - 695, now - 695),
+                ("rxn-malformed", 101, "{not-valid-json", "completed", now - 694, now - 694),
+            ],
+        )
+        await store.connection.commit()
+
+        # Reaction-only chat returns accurate reaction context despite zero authentic owner msgs
+        ctx = await store.get_sticker_emoji_context(
+            101, now=now, max_reactions=10, samples_per_item=3, context_messages_before=1
+        )
+        assert ctx.sample_size_sticker_msgs == 0
+        assert ctx.sample_size_reaction_msgs == 5  # msgs 4, 5, 7, 8, 9
+        assert ctx.latest_owner_msg_id is None
+        assert ctx.stickers == []
+        assert ctx.emojis == []
+
+        # Ordered by frequency desc then recency desc:
+        # 😂 (count=2, latest=9), ❤️ (count=2, latest=7), 👍 (count=1, latest=4)
+        assert [(r.emoji, r.owner_reaction_count) for r in ctx.reactions] == [
+            ("😂", 2),
+            ("❤️", 2),
+            ("👍", 1),
+        ]
+        # Newest sample first on 😂 (msg 9 then msg 8), with 1 preceding non-deleted message
+        laugh_samples = ctx.reactions[0].samples
+        assert [m.msg_id for m in laugh_samples[0].messages] == [8, 9]
+        assert laugh_samples[0].messages[-1].reactions == [
+            MessageReaction(emoji="😂", count=1, chosen=True)
+        ]
+        assert [m.msg_id for m in laugh_samples[1].messages] == [7, 8]
+
+        # On msg 5, daemon 🔥 is stripped and only authentic ❤️ remains in target reactions[]
+        heart_samples = ctx.reactions[1].samples
+        assert [m.msg_id for m in heart_samples[0].messages] == [6, 7]
+        assert [m.msg_id for m in heart_samples[1].messages] == [4, 5]
+        assert heart_samples[1].messages[-1].reactions == [
+            MessageReaction(emoji="❤️", count=1, chosen=True)
+        ]
+
+        # On msg 4, peer reaction 🎉 remains intact alongside authentic 👍
+        thumbs_samples = ctx.reactions[2].samples
+        assert [m.msg_id for m in thumbs_samples[0].messages] == [3, 4]
+        assert thumbs_samples[0].messages[-1].reactions == [
+            MessageReaction(emoji="👍", count=1, chosen=True),
+            MessageReaction(emoji="🎉", count=2, chosen=False),
+        ]
+
+        # max_reactions=2 caps to top 2; context_messages_before=0 includes target message only
+        ctx_capped = await store.get_sticker_emoji_context(
+            101, now=now, max_reactions=2, samples_per_item=1, context_messages_before=0
+        )
+        assert [r.emoji for r in ctx_capped.reactions] == ["😂", "❤️"]
+        assert len(ctx_capped.reactions[0].samples) == 1
+        assert [m.msg_id for m in ctx_capped.reactions[0].samples[0].messages] == [9]
+
+        # Rare authentic self-reaction on an owner-origin='human' message also counts
+        await store.upsert_message(
+            _rxn_msg(
+                10,
+                is_outgoing=True,
+                origin="human",
+                text="self note",
+                timestamp=now - 100,
+                reactions=[MessageReaction(emoji="🫡", count=1, chosen=True)],
+            )
+        )
+        ctx_self = await store.get_sticker_emoji_context(101, now=now, max_reactions=10)
+        assert ctx_self.latest_owner_msg_id == 10
+        assert ctx_self.sample_size_reaction_msgs == 6
+        assert ("🫡", 1) in [(r.emoji, r.owner_reaction_count) for r in ctx_self.reactions]

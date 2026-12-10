@@ -32,6 +32,7 @@ from tg_cadence.mcp_server import create_asgi_app
 from tg_cadence.models import (
     IMMUTABLE_DENYLIST_CHAT_IDS,
     MediaMetadata,
+    MessageReaction,
     MessageRecord,
     OutboundBubble,
     OutboundJobRecord,
@@ -4741,7 +4742,9 @@ async def test_mcp_ro_get_sticker_emoji_context_end_to_end(tmp_path: Path) -> No
                 payload = res.structured_content
                 assert payload["chat_id"] == 101
                 assert payload["sample_size_sticker_msgs"] == 1
+                assert payload["sample_size_reaction_msgs"] == 0
                 assert payload["latest_owner_msg_id"] == 5
+                assert payload["reactions"] == []
                 assert len(payload["stickers"]) == 1
                 assert payload["stickers"][0]["sticker_id"] == "tg_doc_cat"
                 assert payload["stickers"][0]["sticker_set_name"] == "cat_memes_pack"
@@ -4778,6 +4781,10 @@ async def test_mcp_ro_get_sticker_emoji_context_end_to_end(tmp_path: Path) -> No
                     {"chat_id": 101, "max_emojis": 0},
                     {"chat_id": 101, "max_emojis": 31},
                     {"chat_id": 101, "max_emojis": True},
+                    {"chat_id": 101, "max_reactions": 0},
+                    {"chat_id": 101, "max_reactions": 31},
+                    {"chat_id": 101, "max_reactions": True},
+                    {"chat_id": 101, "max_reactions": False},
                     {"chat_id": 101, "samples_per_item": 0},
                     {"chat_id": 101, "samples_per_item": 11},
                     {"chat_id": 101, "samples_per_item": False},
@@ -4967,3 +4974,126 @@ async def test_mcp_send_sticker_multi_dialog_ro_and_enforcement(tmp_path: Path) 
                         )
                         assert ro_err.is_error
                         assert "[read_only_mode]" in ro_err.content[0].text
+
+
+async def test_mcp_ro_v19_reaction_pragmatics_and_style_profile(tmp_path: Path) -> None:
+    """Verify /mcp/ro v1.9 get_sticker_emoji_context reactions[] and get_style_profile kind='reaction'."""
+    settings = _make_settings(tmp_path)
+    now_ts = int(time.time())
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=now_ts)
+        await store.upsert_contact(102, display_name="Bob", now=now_ts)
+
+        # Chat 101: 3 base text turns + reaction-only turns + daemon send_reaction exclusion ('sent' + 'completed')
+        await store.upsert_messages(
+            [
+                MessageRecord(chat_id=101, msg_id=1, sender_id=101, is_outgoing=False, origin="peer", text="hey", timestamp=now_ts - 10_000, ingested_at=now_ts - 10_000),
+                MessageRecord(chat_id=101, msg_id=2, sender_id=OWNER_ID, is_outgoing=True, origin="human", text="hi there", timestamp=now_ts - 9_990, ingested_at=now_ts - 9_990),
+                MessageRecord(chat_id=101, msg_id=3, sender_id=101, is_outgoing=False, origin="peer", text="free?", timestamp=now_ts - 8_000, ingested_at=now_ts - 8_000),
+                MessageRecord(chat_id=101, msg_id=4, sender_id=OWNER_ID, is_outgoing=True, origin="human", text="yep", timestamp=now_ts - 7_990, ingested_at=now_ts - 7_990),
+                MessageRecord(chat_id=101, msg_id=5, sender_id=101, is_outgoing=False, origin="peer", text="cool", timestamp=now_ts - 6_000, ingested_at=now_ts - 6_000),
+                MessageRecord(chat_id=101, msg_id=6, sender_id=OWNER_ID, is_outgoing=True, origin="human", text="on my way", timestamp=now_ts - 5_990, ingested_at=now_ts - 5_990),
+                # Reaction-only peer burst (msg 7 + msg 8 with authentic 🔥)
+                MessageRecord(chat_id=101, msg_id=7, sender_id=101, is_outgoing=False, origin="peer", text="guess what", timestamp=now_ts - 2_000, ingested_at=now_ts - 2_000),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=8,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="booked ramen for 8pm",
+                    timestamp=now_ts - 1_990,
+                    reactions=[MessageReaction(emoji="🔥", count=1, chosen=True)],
+                    ingested_at=now_ts - 1_990,
+                ),
+                # Daemon 'sent' reaction on msg 9 -> must be excluded from both endpoints
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=9,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="daemon reacted only",
+                    timestamp=now_ts - 500,
+                    reactions=[MessageReaction(emoji="🚀", count=1, chosen=True)],
+                    ingested_at=now_ts - 500,
+                ),
+                # Chat 102: reaction-only chat (zero owner messages!)
+                MessageRecord(chat_id=102, msg_id=1, sender_id=102, is_outgoing=False, origin="peer", text="before", timestamp=now_ts - 300, ingested_at=now_ts - 300),
+                MessageRecord(
+                    chat_id=102,
+                    msg_id=2,
+                    sender_id=102,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="only reaction here",
+                    timestamp=now_ts - 290,
+                    reactions=[MessageReaction(emoji="❤️", count=1, chosen=True)],
+                    ingested_at=now_ts - 290,
+                ),
+            ]
+        )
+        await store.connection.execute(
+            """
+            INSERT INTO outbound_jobs (
+                job_id, chat_id, job_type, payload_json, status, sent_msg_ids_json, created_at, updated_at
+            ) VALUES (?, ?, 'send_reaction', ?, 'sent', '[]', ?, ?)
+            """,
+            ("mcp-rxn-sent", 101, json.dumps({"msg_id": 9, "emoji": "🚀"}), now_ts - 500, now_ts - 500),
+        )
+        await store.connection.commit()
+
+        app = create_asgi_app(settings, store)
+        wild_ro = mint_token(MCP_SECRET, "*", "ro")
+
+        async with app.router.lifespan_context(app):
+            async with _open_mcp_session(app, "/mcp/ro", wild_ro) as sess_ro:
+                # 1. get_sticker_emoji_context on chat 101
+                ctx_101 = await sess_ro.call_tool(
+                    "get_sticker_emoji_context",
+                    {"chat_id": 101, "max_reactions": 5, "context_messages_before": 1},
+                )
+                assert not ctx_101.is_error
+                p101 = ctx_101.structured_content
+                assert p101["sample_size_reaction_msgs"] == 1
+                assert len(p101["reactions"]) == 1
+                assert p101["reactions"][0]["emoji"] == "🔥"
+                assert p101["reactions"][0]["owner_reaction_count"] == 1
+                assert [m["msg_id"] for m in p101["reactions"][0]["samples"][0]["messages"]] == [7, 8]
+                assert p101["reactions"][0]["samples"][0]["messages"][-1]["reactions"] == [
+                    {"emoji": "🔥", "count": 1, "chosen": True}
+                ]
+
+                # 2. get_sticker_emoji_context on reaction-only chat 102
+                ctx_102 = await sess_ro.call_tool(
+                    "get_sticker_emoji_context",
+                    {"chat_id": 102, "max_reactions": 10},
+                )
+                assert not ctx_102.is_error
+                p102 = ctx_102.structured_content
+                assert p102["sample_size_sticker_msgs"] == 0
+                assert p102["sample_size_reaction_msgs"] == 1
+                assert p102["latest_owner_msg_id"] is None
+                assert [r["emoji"] for r in p102["reactions"]] == ["❤️"]
+
+                # 3. get_style_profile on chat 101 includes kind='reaction' and excludes daemon 'sent' 🚀
+                sp_101 = await sess_ro.call_tool(
+                    "get_style_profile",
+                    {"chat_id": 101, "max_exchange_turns": 1},
+                )
+                assert not sp_101.is_error
+                sp_result = sp_101.structured_content["result"]
+                rxn_cands = [c for c in sp_result["candidates"] if c["kind"] == "reaction"]
+                assert len(rxn_cands) == 1
+                assert [m["msg_id"] for m in rxn_cands[0]["messages"]] == [7, 8]
+                assert rxn_cands[0]["messages"][-1]["reactions"] == [
+                    {"emoji": "🔥", "count": 1, "chosen": True}
+                ]
+                assert "🚀" not in sp_result["top_reactions"]
+                assert sp_result["metrics"]["reaction_rate"] == pytest.approx(1 / 6, abs=1e-4)
+
+                # 4. get_style_profile on reaction-only chat 102 stays null (cold start)
+                sp_102 = await sess_ro.call_tool("get_style_profile", {"chat_id": 102})
+                assert not sp_102.is_error
+                assert sp_102.structured_content == {"result": None}

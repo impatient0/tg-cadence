@@ -11,6 +11,7 @@ import math
 import re
 import statistics
 import time
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from tg_cadence.models import (
     PacingHistoryChat,
     PacingHistoryMessage,
     PacingHistoryResponse,
+    ReactionContextItem,
     ReadChatResponse,
     SearchChatHistoryResponse,
     SearchMatch,
@@ -117,6 +119,9 @@ _STICKER_CTX_DEFAULT_STICKERS = 15
 _STICKER_CTX_MIN_EMOJIS = 1
 _STICKER_CTX_MAX_EMOJIS = 30
 _STICKER_CTX_DEFAULT_EMOJIS = 10
+_STICKER_CTX_MIN_REACTIONS = 1
+_STICKER_CTX_MAX_REACTIONS = 30
+_STICKER_CTX_DEFAULT_REACTIONS = 10
 _STICKER_CTX_MIN_SAMPLES = 1
 _STICKER_CTX_MAX_SAMPLES = 10
 _STICKER_CTX_DEFAULT_SAMPLES = 3
@@ -403,8 +408,8 @@ def _parse_style_reactions(
         if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 1:
             continue
         chosen = entry.get("chosen") is True
-        # Cadence Protocol v1.7 §4.2: exclude completed daemon send_reaction markers from owner style evidence.
-        if not is_outgoing and chosen and (msg_id, emoji) in daemon_reactions:
+        # Cadence Protocol v1.7 / v1.9 §4.2: exclude daemon-placed send_reaction markers from owner style evidence.
+        if chosen and (msg_id, emoji) in daemon_reactions:
             if raw_count <= 1:
                 continue
             reactions.append(MessageReaction(emoji=emoji, count=raw_count - 1, chosen=False))
@@ -498,7 +503,9 @@ def _candidate_dedup_key(turn: _SegmentedCandidateTurn) -> str | None:
 
 
 def _classify_candidate_bucket(turn: _SegmentedCandidateTurn) -> str:
-    """Classify candidate turn into shape/kind bucket for stratified sampling (Cadence Protocol v1.7, ADR 0005 §3)."""
+    """Classify candidate turn into shape/kind bucket for stratified sampling (Cadence Protocol v1.7 / v1.9, ADR 0005 §3)."""
+    if turn.kind == "reaction":
+        return "reaction"
     if turn.kind == "quote_reply":
         return "quote_reply"
     if turn.kind == "owner_initiated":
@@ -658,6 +665,67 @@ def _select_style_candidates(
                     used_keys.add(dkey)
 
             return picked_here
+
+        # Cadence Protocol v1.9 §4.2: reserve a stratified share of max_candidates for kind: "reaction"
+        # when reaction-only turns exist, bounded by recent/older balance so recent bursts cannot dominate.
+        reaction_indices = [idx for idx in range(total) if kinds[idx] == "reaction"]
+        non_reaction_count = total - len(reaction_indices)
+        if target_count >= 2 and reaction_indices and non_reaction_count > 0:
+            rxn_quota = min(len(reaction_indices), max(1, target_count // 5))
+            recent_rxn_pool = [idx for idx in recent_indices if kinds[idx] == "reaction"]
+            older_rxn_pool = [idx for idx in older_indices if kinds[idx] == "reaction"]
+
+            ideal_recent_rxn = round(rxn_quota * (recent_target / target_count))
+            recent_rxn_need = min(len(recent_rxn_pool), recent_target, ideal_recent_rxn)
+            older_rxn_need = min(len(older_rxn_pool), older_target, rxn_quota - recent_rxn_need)
+            remaining_rxn_quota = rxn_quota - (recent_rxn_need + older_rxn_need)
+            if remaining_rxn_quota > 0:
+                extra_older = min(
+                    len(older_rxn_pool) - older_rxn_need,
+                    older_target - older_rxn_need,
+                    remaining_rxn_quota,
+                )
+                older_rxn_need += extra_older
+                remaining_rxn_quota -= extra_older
+            if remaining_rxn_quota > 0:
+                extra_recent = min(
+                    len(recent_rxn_pool) - recent_rxn_need,
+                    recent_target - recent_rxn_need,
+                    remaining_rxn_quota,
+                )
+                recent_rxn_need += extra_recent
+
+            recent_rxn_picked = 0
+            older_rxn_picked = 0
+            for session_cap, day_cap in (
+                (per_session_cap, per_day_cap),
+                (None, per_day_cap),
+                (None, None),
+            ):
+                if recent_rxn_picked < recent_rxn_need:
+                    picked = _pick_from_pool(
+                        recent_rxn_pool,
+                        recent_rxn_need - recent_rxn_picked,
+                        other_pool_kinds=older_kinds,
+                        prefer_latest=True,
+                        session_cap=session_cap,
+                        day_cap=day_cap,
+                        allow_duplicates=True,
+                    )
+                    recent_rxn_picked += picked
+                    recent_picked += picked
+                if older_rxn_picked < older_rxn_need:
+                    picked = _pick_from_pool(
+                        older_rxn_pool,
+                        older_rxn_need - older_rxn_picked,
+                        other_pool_kinds=recent_kinds,
+                        prefer_latest=False,
+                        session_cap=session_cap,
+                        day_cap=day_cap,
+                        allow_duplicates=True,
+                    )
+                    older_rxn_picked += picked
+                    older_picked += picked
 
         for session_cap, day_cap, allow_duplicates, respect_targets in (
             (per_session_cap, per_day_cap, False, True),
@@ -2140,13 +2208,15 @@ class SqliteStore:
         return daemon_sent_msg_ids
 
     async def _load_daemon_reactions(self, chat_id: int) -> set[tuple[int, str]]:
+        # Cadence Protocol v1.9 §4.2: exclude daemon-placed send_reaction (msg_id, emoji) pairs
+        # across both terminal success statuses ('sent', 'completed'), mirroring sent_msg_ids_json.
         conn = self.connection
         daemon_reactions: set[tuple[int, str]] = set()
         async with conn.execute(
             """
-            SELECT payload_json, reply_to_msg_id
+            SELECT payload_json
             FROM outbound_jobs
-            WHERE chat_id = ? AND job_type = 'send_reaction' AND status = 'completed'
+            WHERE chat_id = ? AND job_type = 'send_reaction' AND status IN ('sent', 'completed')
             """,
             (chat_id,),
         ) as cur:
@@ -2162,16 +2232,15 @@ class SqliteStore:
             if not isinstance(payload_obj, dict):
                 continue
             target_mid = payload_obj.get("msg_id")
-            if target_mid is None:
-                target_mid = job_row["reply_to_msg_id"]
             emoji = payload_obj.get("emoji")
             if (
                 isinstance(target_mid, int)
                 and not isinstance(target_mid, bool)
                 and isinstance(emoji, str)
-                and emoji
             ):
-                daemon_reactions.add((target_mid, emoji))
+                stripped = emoji.strip()
+                if stripped:
+                    daemon_reactions.add((target_mid, stripped))
         return daemon_reactions
 
     async def count_messages_after(self, chat_id: int, msg_id: int) -> int:
@@ -3117,6 +3186,8 @@ class SqliteStore:
             list[_SegmentedCandidateTurn],
             list[aiosqlite.Row],
             dict[int, StyleCandidateMessage],
+            list[aiosqlite.Row],
+            dict[str, tuple[str | None, str | None, bool]],
         ]:
             # ADR 0002 §4 & Cadence Protocol v1.7 §4.2: exclude origin='daemon' and outbound_jobs.sent_msg_ids_json.
             async with conn.execute(
@@ -3146,7 +3217,7 @@ class SqliteStore:
                 owner_rows_desc = await cur.fetchall()
 
             if not owner_rows_desc:
-                return [], [], {}
+                return [], [], {}, [], {}
 
             owner_rows = list(reversed(owner_rows_desc))
             authentic_owner_text_ids = {
@@ -3155,7 +3226,7 @@ class SqliteStore:
                 if isinstance(row["text"], str) and row["text"].strip()
             }
             if not authentic_owner_text_ids:
-                return [], owner_rows, {}
+                return [], owner_rows, {}, [], {}
 
             min_ts = int(owner_rows[0]["timestamp"])
             min_msg_id = int(owner_rows[0]["msg_id"])
@@ -3264,17 +3335,27 @@ class SqliteStore:
                 sticker_meta_map=sticker_meta_map,
                 peer_reply_targets=peer_reply_targets,
             )
-            return turns, owner_rows, peer_reply_targets
+            return turns, owner_rows, peer_reply_targets, dialog_rows, sticker_meta_map
 
         primary_cutoff_ts = current_now - (validated_days * 86400)
         active_cutoff_ts = primary_cutoff_ts
-        segmented_turns, owner_rows, peer_reply_targets = await _load_window(primary_cutoff_ts)
+        (
+            segmented_turns,
+            owner_rows,
+            peer_reply_targets,
+            dialog_rows,
+            sticker_meta_map,
+        ) = await _load_window(primary_cutoff_ts)
 
         if len(segmented_turns) < _STYLE_MIN_TURNS and validated_days < _STYLE_MAX_LOOKBACK_DAYS:
             fallback_cutoff_ts = current_now - (_STYLE_MAX_LOOKBACK_DAYS * 86400)
-            segmented_turns, owner_rows, peer_reply_targets = await _load_window(
-                fallback_cutoff_ts
-            )
+            (
+                segmented_turns,
+                owner_rows,
+                peer_reply_targets,
+                dialog_rows,
+                sticker_meta_map,
+            ) = await _load_window(fallback_cutoff_ts)
             active_cutoff_ts = fallback_cutoff_ts
 
         if len(segmented_turns) < _STYLE_MIN_TURNS:
@@ -3285,57 +3366,209 @@ class SqliteStore:
         )
         sticker_count = sum(1 for row in owner_rows if row["media_type"] == "sticker")
 
+        widened_turns = _widen_candidate_turns(
+            segmented_turns,
+            max_exchange_turns=effective_max_exchange_turns,
+            max_prompt_gap_sec=effective_max_prompt_gap_sec,
+            peer_reply_targets=peer_reply_targets,
+        )
+
         reaction_rate = 0.0
         top_reactions: list[str] = []
+        reaction_turns: list[_SegmentedCandidateTurn] = []
         if has_reactions_json:
             async with conn.execute(
                 f"""
-                SELECT msg_id, reactions_json
+                SELECT msg_id, is_outgoing, origin, text, media_type,
+                       {media_meta_col}, {reply_to_col}, timestamp, reactions_json
                 FROM messages
                 WHERE chat_id = ?
                   AND timestamp >= ?
                   {deleted_clause}
                   AND is_outgoing = 0
-                ORDER BY timestamp DESC, msg_id DESC
+                ORDER BY timestamp ASC, msg_id ASC
                 """,
                 (target_chat_id, active_cutoff_ts),
             ) as cur:
                 peer_rows = await cur.fetchall()
 
+            qualifying_reaction_rows: list[aiosqlite.Row] = []
             if peer_rows and any(
                 isinstance(row["reactions_json"], str) and row["reactions_json"].strip() != ""
                 for row in peer_rows
             ):
+                owner_positions = [
+                    (int(row["timestamp"]), int(row["msg_id"])) for row in owner_rows
+                ]
+                min_owner_pos = (
+                    owner_positions[0] if len(owner_rows) == _STYLE_SCAN_LIMIT else None
+                )
                 reaction_counts: Counter[str] = Counter()
                 reacted_peer_count = 0
                 for peer_row in peer_rows:
-                    raw_reactions = peer_row["reactions_json"]
-                    if not raw_reactions:
-                        continue
-                    try:
-                        entries = json.loads(raw_reactions)
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-                    if not isinstance(entries, list):
-                        continue
                     peer_msg_id = int(peer_row["msg_id"])
-                    peer_has_authentic = False
-                    for entry in entries:
-                        if not isinstance(entry, dict) or entry.get("chosen") is not True:
-                            continue
-                        emoji = entry.get("emoji")
-                        if not isinstance(emoji, str) or not emoji:
-                            continue
-                        if (peer_msg_id, emoji) in daemon_reactions:
-                            continue
+                    peer_ts = int(peer_row["timestamp"])
+                    parsed_rxns = _parse_style_reactions(
+                        peer_row["reactions_json"],
+                        msg_id=peer_msg_id,
+                        is_outgoing=False,
+                        daemon_reactions=daemon_reactions,
+                    )
+                    chosen_emojis = list(
+                        dict.fromkeys(r.emoji for r in parsed_rxns if r.chosen)
+                    )
+                    if not chosen_emojis:
+                        continue
+                    reacted_peer_count += 1
+                    for emoji in chosen_emojis:
                         reaction_counts[emoji] += 1
-                        peer_has_authentic = True
-                    if peer_has_authentic:
-                        reacted_peer_count += 1
+
+                    # Cadence Protocol v1.9 §4.2: extract authentic owner reaction-only turns
+                    # (no subsequent authentic owner message within max_prompt_gap_sec).
+                    if min_owner_pos is not None and (peer_ts, peer_msg_id) < min_owner_pos:
+                        continue
+                    next_owner_idx = bisect_right(owner_positions, (peer_ts, peer_msg_id))
+                    has_subsequent_owner_msg = (
+                        next_owner_idx < len(owner_positions)
+                        and (owner_positions[next_owner_idx][0] - peer_ts)
+                        <= effective_max_prompt_gap_sec
+                    )
+                    if not has_subsequent_owner_msg:
+                        qualifying_reaction_rows.append(peer_row)
+
                 reaction_rate = reacted_peer_count / len(peer_rows)
                 top_reactions = [
                     emoji for emoji, count in reaction_counts.most_common() if count >= 2
                 ][:5]
+
+            if qualifying_reaction_rows:
+                text_turn_msg_ids: set[int] = set()
+                for wt in widened_turns:
+                    wt_msgs = (
+                        wt.messages
+                        if wt.messages is not None
+                        else (*wt.peer_messages, *wt.owner_messages)
+                    )
+                    for msg in wt_msgs:
+                        text_turn_msg_ids.add(msg.msg_id)
+
+                remaining_reaction_rows = [
+                    qrow
+                    for qrow in qualifying_reaction_rows
+                    if int(qrow["msg_id"]) not in text_turn_msg_ids
+                ]
+                if remaining_reaction_rows:
+                    max_owner_ts = int(owner_rows[-1]["timestamp"])
+                    max_owner_msg_id = int(owner_rows[-1]["msg_id"])
+                    async with conn.execute(
+                        f"""
+                        SELECT msg_id, is_outgoing, origin, text, media_type,
+                               {media_meta_col}, {reply_to_col}, timestamp, {reactions_col}
+                        FROM messages
+                        WHERE chat_id = ?
+                          {deleted_clause}
+                          AND (timestamp > ? OR (timestamp = ? AND msg_id > ?))
+                        ORDER BY timestamp ASC, msg_id ASC
+                        """,
+                        (target_chat_id, max_owner_ts, max_owner_ts, max_owner_msg_id),
+                    ) as cur:
+                        trailing_rows = await cur.fetchall()
+
+                    timeline_rows = [*dialog_rows, *trailing_rows]
+                    timeline_idx_by_id = {
+                        int(row["msg_id"]): idx for idx, row in enumerate(timeline_rows)
+                    }
+
+                    pending_windows: list[list[aiosqlite.Row]] = []
+                    claimed_reaction_msg_ids: set[int] = set()
+                    extra_sticker_ids: set[str] = set()
+
+                    for qrow in remaining_reaction_rows:
+                        q_mid = int(qrow["msg_id"])
+                        q_ts = int(qrow["timestamp"])
+                        if q_mid in text_turn_msg_ids or q_mid in claimed_reaction_msg_ids:
+                            continue
+
+                        t_idx = timeline_idx_by_id.get(q_mid)
+                        if t_idx is not None:
+                            candidate_slice = timeline_rows[
+                                max(0, t_idx - (_STYLE_MAX_SNIPPET_MESSAGES - 1)) : t_idx + 1
+                            ]
+                        else:
+                            async with conn.execute(
+                                f"""
+                                SELECT msg_id, is_outgoing, origin, text, media_type,
+                                       {media_meta_col}, {reply_to_col}, timestamp, {reactions_col}
+                                FROM messages
+                                WHERE chat_id = ?
+                                  {deleted_clause}
+                                  AND (timestamp < ? OR (timestamp = ? AND msg_id <= ?))
+                                ORDER BY timestamp DESC, msg_id DESC
+                                LIMIT ?
+                                """,
+                                (
+                                    target_chat_id,
+                                    q_ts,
+                                    q_ts,
+                                    q_mid,
+                                    _STYLE_MAX_SNIPPET_MESSAGES,
+                                ),
+                            ) as cur:
+                                slice_desc = await cur.fetchall()
+                            candidate_slice = list(reversed(slice_desc))
+
+                        window_desc: list[aiosqlite.Row] = [qrow]
+                        next_ts = q_ts
+                        for prev_row in reversed(candidate_slice[:-1]):
+                            if len(window_desc) >= _STYLE_MAX_SNIPPET_MESSAGES:
+                                break
+                            prev_mid = int(prev_row["msg_id"])
+                            prev_ts = int(prev_row["timestamp"])
+                            if bool(prev_row["is_outgoing"]):
+                                break
+                            if (
+                                prev_mid in text_turn_msg_ids
+                                or prev_mid in claimed_reaction_msg_ids
+                            ):
+                                break
+                            if (next_ts - prev_ts) > effective_max_prompt_gap_sec:
+                                break
+                            window_desc.append(prev_row)
+                            next_ts = prev_ts
+
+                        window_rows = list(reversed(window_desc))
+                        for wrow in window_rows:
+                            claimed_reaction_msg_ids.add(int(wrow["msg_id"]))
+                            _, wsid, _, _ = _parse_sticker_meta_fields(wrow["media_meta_json"])
+                            if wsid is not None and wsid not in sticker_meta_map:
+                                extra_sticker_ids.add(wsid)
+                        pending_windows.append(window_rows)
+
+                    if extra_sticker_ids:
+                        sticker_meta_map = {
+                            **sticker_meta_map,
+                            **(await self._load_sticker_meta_map(extra_sticker_ids)),
+                        }
+
+                    for window_rows in pending_windows:
+                        cand_msgs = [
+                            _row_to_style_candidate_message(
+                                r,
+                                daemon_reactions=daemon_reactions,
+                                sticker_meta_map=sticker_meta_map,
+                            )
+                            for r in window_rows
+                        ]
+                        reaction_turns.append(
+                            _SegmentedCandidateTurn(
+                                kind="reaction",
+                                peer_messages=cand_msgs,
+                                owner_messages=[],
+                                start_ts=cand_msgs[0].timestamp,
+                                end_ts=cand_msgs[-1].timestamp,
+                                messages=tuple(cand_msgs),
+                            )
+                        )
 
         metrics, top_emojis = _compute_style_metrics(
             segmented_turns,
@@ -3343,14 +3576,16 @@ class SqliteStore:
             total_owner_messages=len(owner_rows),
             reaction_rate=reaction_rate,
         )
-        widened_turns = _widen_candidate_turns(
-            segmented_turns,
-            max_exchange_turns=effective_max_exchange_turns,
-            max_prompt_gap_sec=effective_max_prompt_gap_sec,
-            peer_reply_targets=peer_reply_targets,
+        all_candidate_turns = sorted(
+            [*widened_turns, *reaction_turns],
+            key=lambda t: (
+                t.start_ts,
+                t.end_ts,
+                t.messages[-1].msg_id if t.messages else 0,
+            ),
         )
         candidates = _select_style_candidates(
-            widened_turns,
+            all_candidate_turns,
             max_candidates=effective_max_candidates,
         )
         return StyleProfile(
@@ -3369,11 +3604,12 @@ class SqliteStore:
         lookback_days: int | None = _STICKER_CTX_DEFAULT_LOOKBACK_DAYS,
         max_stickers: int = _STICKER_CTX_DEFAULT_STICKERS,
         max_emojis: int = _STICKER_CTX_DEFAULT_EMOJIS,
+        max_reactions: int = _STICKER_CTX_DEFAULT_REACTIONS,
         samples_per_item: int = _STICKER_CTX_DEFAULT_SAMPLES,
         context_messages_before: int = _STICKER_CTX_DEFAULT_CONTEXT_BEFORE,
         now: int | None = None,
     ) -> StickerEmojiContextResponse:
-        """Return entity-grouped authentic owner sticker and recurring inline-emoji usage with context windows (Cadence Protocol v1.8 §4.2, §5)."""
+        """Return entity-grouped authentic owner sticker, recurring inline-emoji, and reaction usage with context windows (Cadence Protocol v1.8 / v1.9 §4.2, §5)."""
         conn = self.connection
         target_chat_id = self._require_allowed_chat_id(chat_id)
         if target_chat_id <= 0:
@@ -3407,6 +3643,15 @@ class SqliteStore:
         ):
             raise ValueError(
                 f"max_emojis must be between {_STICKER_CTX_MIN_EMOJIS} and {_STICKER_CTX_MAX_EMOJIS}"
+            )
+
+        validated_max_reactions = _validate_int(max_reactions, "max_reactions")
+        if (
+            validated_max_reactions < _STICKER_CTX_MIN_REACTIONS
+            or validated_max_reactions > _STICKER_CTX_MAX_REACTIONS
+        ):
+            raise ValueError(
+                f"max_reactions must be between {_STICKER_CTX_MIN_REACTIONS} and {_STICKER_CTX_MAX_REACTIONS}"
             )
 
         validated_samples = _validate_int(samples_per_item, "samples_per_item")
@@ -3483,16 +3728,28 @@ class SqliteStore:
         ) as cur:
             owner_rows = await cur.fetchall()
 
-        if not owner_rows:
-            return StickerEmojiContextResponse(
-                chat_id=target_chat_id,
-                sample_size_sticker_msgs=0,
-                latest_owner_msg_id=None,
-                stickers=[],
-                emojis=[],
-            )
+        reaction_candidate_rows: list[aiosqlite.Row] = []
+        if has_reactions_json:
+            async with conn.execute(
+                f"""
+                SELECT msg_id, is_outgoing, origin, text, media_type,
+                       {media_meta_col}, {reply_to_col}, timestamp, reactions_json
+                FROM messages
+                WHERE chat_id = ?
+                  AND timestamp >= ?
+                  {deleted_clause}
+                  AND reactions_json IS NOT NULL
+                  AND reactions_json != ''
+                  AND reactions_json != '[]'
+                ORDER BY timestamp ASC, msg_id ASC
+                """,
+                (target_chat_id, cutoff_ts),
+            ) as cur:
+                reaction_candidate_rows = await cur.fetchall()
 
-        latest_owner_msg_id = max(int(row["msg_id"]) for row in owner_rows)
+        latest_owner_msg_id = (
+            max(int(row["msg_id"]) for row in owner_rows) if owner_rows else None
+        )
         sample_size_sticker_msgs = sum(
             1 for row in owner_rows if row["media_type"] == "sticker"
         )
@@ -3511,6 +3768,24 @@ class SqliteStore:
             if isinstance(text, str) and text.strip():
                 for emoji in dict.fromkeys(_extract_emojis(text)):
                     emoji_groups.setdefault(emoji, []).append(row)
+
+        # Cadence Protocol v1.9 §4.2: scan non-deleted messages (peer + rare self-reactions)
+        # carrying >= 1 authentic non-daemon chosen=True reaction; reactions require no >= 2 threshold.
+        sample_size_reaction_msgs = 0
+        reaction_groups: dict[str, list[aiosqlite.Row]] = {}
+        for row in reaction_candidate_rows:
+            parsed_rxns = _parse_style_reactions(
+                row["reactions_json"],
+                msg_id=int(row["msg_id"]),
+                is_outgoing=bool(row["is_outgoing"]),
+                daemon_reactions=daemon_reactions,
+            )
+            chosen_emojis = list(dict.fromkeys(r.emoji for r in parsed_rxns if r.chosen))
+            if not chosen_emojis:
+                continue
+            sample_size_reaction_msgs += 1
+            for emoji in chosen_emojis:
+                reaction_groups.setdefault(emoji, []).append(row)
 
         ranked_stickers = sorted(
             sticker_groups.items(),
@@ -3533,6 +3808,16 @@ class SqliteStore:
             ),
         )[:validated_max_emojis]
 
+        ranked_reactions = sorted(
+            reaction_groups.items(),
+            key=lambda kv: (
+                -len(kv[1]),
+                -int(kv[1][-1]["timestamp"]),
+                -int(kv[1][-1]["msg_id"]),
+                kv[0],
+            ),
+        )[:validated_max_reactions]
+
         selected_target_rows: dict[int, aiosqlite.Row] = {}
         for _, rows in ranked_stickers:
             for target_row in rows[-validated_samples:]:
@@ -3540,9 +3825,16 @@ class SqliteStore:
         for _, rows in ranked_emojis:
             for target_row in rows[-validated_samples:]:
                 selected_target_rows[int(target_row["msg_id"])] = target_row
+        for _, rows in ranked_reactions:
+            for target_row in rows[-validated_samples:]:
+                target_mid = int(target_row["msg_id"])
+                selected_target_rows[target_mid] = target_row
+                _, rsid, _, _ = _parse_sticker_meta_fields(target_row["media_meta_json"])
+                if rsid is not None:
+                    sticker_ids_seen.add(rsid)
 
         preceding_by_target: dict[int, list[aiosqlite.Row]] = {}
-        if validated_context_before > 0:
+        if validated_context_before > 0 and selected_target_rows:
             for target_msg_id, target_row in selected_target_rows.items():
                 target_ts = int(target_row["timestamp"])
                 async with conn.execute(
@@ -3572,7 +3864,11 @@ class SqliteStore:
                         sticker_ids_seen.add(bsid)
                 preceding_by_target[target_msg_id] = before_asc
 
-        sticker_meta_map = await self._load_sticker_meta_map(sticker_ids_seen)
+        sticker_meta_map = (
+            await self._load_sticker_meta_map(sticker_ids_seen)
+            if sticker_ids_seen
+            else {}
+        )
 
         def _build_sample(target_row: aiosqlite.Row) -> StickerEmojiContextSample:
             target_mid = int(target_row["msg_id"])
@@ -3636,12 +3932,25 @@ class SqliteStore:
                 )
             )
 
+        reaction_items: list[ReactionContextItem] = []
+        for emoji, rows in ranked_reactions:
+            sample_rows = list(reversed(rows[-validated_samples:]))
+            reaction_items.append(
+                ReactionContextItem(
+                    emoji=emoji,
+                    owner_reaction_count=len(rows),
+                    samples=[_build_sample(r) for r in sample_rows],
+                )
+            )
+
         return StickerEmojiContextResponse(
             chat_id=target_chat_id,
             sample_size_sticker_msgs=sample_size_sticker_msgs,
+            sample_size_reaction_msgs=sample_size_reaction_msgs,
             latest_owner_msg_id=latest_owner_msg_id,
             stickers=sticker_items,
             emojis=emoji_items,
+            reactions=reaction_items,
         )
 
     async def get_pacing_history(
