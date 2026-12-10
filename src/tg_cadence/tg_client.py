@@ -847,6 +847,50 @@ class _MediaCache:
         self._write_private_file(meta_path, meta_payload)
 
 
+DEFAULT_STICKER_MEDIA_CACHE_ENTRIES = 200
+DEFAULT_STICKER_MEDIA_CACHE_MAX_BYTES = 10 * 1024 * 1024
+
+
+class _StickerMediaCache:
+    """Bounded in-memory LRU cache for immutable sticker media bytes keyed by (sticker_id, want_thumb)."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_STICKER_MEDIA_CACHE_ENTRIES,
+        max_bytes: int = DEFAULT_STICKER_MEDIA_CACHE_MAX_BYTES,
+    ) -> None:
+        self._max_entries = max(0, max_entries)
+        self._max_bytes = max(0, max_bytes)
+        self._entries: OrderedDict[tuple[str, bool], DownloadedMedia] = OrderedDict()
+        self._total_bytes = 0
+
+    def get(self, key: tuple[str, bool]) -> DownloadedMedia | None:
+        item = self._entries.get(key)
+        if item is None:
+            return None
+        self._entries.move_to_end(key)
+        return item
+
+    def put(self, key: tuple[str, bool], item: DownloadedMedia) -> None:
+        if self._max_entries <= 0 or self._max_bytes <= 0:
+            return
+        item_size = len(item.data)
+        if item_size > self._max_bytes:
+            return
+        existing = self._entries.pop(key, None)
+        if existing is not None:
+            self._total_bytes -= len(existing.data)
+        while self._entries and (
+            len(self._entries) >= self._max_entries
+            or (self._total_bytes + item_size) > self._max_bytes
+        ):
+            _, evicted = self._entries.popitem(last=False)
+            self._total_bytes -= len(evicted.data)
+        self._entries[key] = item
+        self._total_bytes += item_size
+
+
 class TelegramAdapter:
     """Single-process Telethon MTProto mirror, denylist firewall, backfill, and live tracker."""
 
@@ -890,6 +934,7 @@ class TelegramAdapter:
             ttl_sec=settings.media_cache_ttl_sec,
             max_bytes=settings.media_cache_max_bytes,
         )
+        self._sticker_media_cache = _StickerMediaCache()
 
         self._handlers: list[tuple[Callable[..., Any], Any]] = []
         self._peer_message_callbacks: list[Callable[[int, MessageRecord], Any]] = []
@@ -2546,6 +2591,323 @@ class TelegramAdapter:
             data=blob,
         )
         self._media_cache.put(downloaded, now_wall=float(self._wall_time()))
+        return downloaded
+
+    async def _resolve_live_sticker_document(
+        self,
+        client: Any,
+        record: StickerRecord,
+    ) -> tuple[Any | None, StickerRecord]:
+        """Resolve a live Telegram Document for a mirrored sticker without ever sending read receipts."""
+        live_doc: Any | None = None
+        if (
+            record.source_chat_id is not None
+            and record.source_msg_id is not None
+            and not self._is_blocked_chat_id(record.source_chat_id)
+        ):
+            try:
+                raw_msg = await self._call_rpc(
+                    client.get_messages,
+                    record.source_chat_id,
+                    ids=record.source_msg_id,
+                )
+            except _MEDIA_UNAVAILABLE_RPC_ERRORS:
+                raw_msg = None
+            if isinstance(raw_msg, (list, tuple)):
+                live_msg = raw_msg[0] if raw_msg else None
+            else:
+                live_msg = raw_msg
+            if live_msg is not None and not isinstance(
+                live_msg, (types.MessageEmpty, types.MessageService)
+            ):
+                live_media = getattr(live_msg, "media", None)
+                candidate = getattr(live_media, "document", None) if live_media is not None else None
+                if candidate is not None:
+                    live_doc = candidate
+
+        if live_doc is None and record.sticker_set_name and callable(client):
+            try:
+                result = await self._call_rpc(
+                    client,
+                    GetStickerSetRequest(
+                        stickerset=types.InputStickerSetShortName(
+                            short_name=record.sticker_set_name,
+                        ),
+                        hash=0,
+                    ),
+                )
+            except Exception:
+                result = None
+            docs = getattr(result, "documents", None) or []
+            for doc in docs:
+                if getattr(doc, "id", None) == record.document_id:
+                    live_doc = doc
+                    break
+
+        if live_doc is not None:
+            raw_ref = getattr(live_doc, "file_reference", None)
+            if (
+                isinstance(raw_ref, (bytes, bytearray))
+                and len(raw_ref) > 0
+                and bytes(raw_ref) != record.file_reference
+            ):
+                refreshed_doc_id = getattr(live_doc, "id", record.document_id)
+                if (
+                    isinstance(refreshed_doc_id, bool)
+                    or not isinstance(refreshed_doc_id, int)
+                    or refreshed_doc_id <= 0
+                ):
+                    refreshed_doc_id = record.document_id
+                refreshed_access_hash = getattr(live_doc, "access_hash", record.access_hash)
+                if isinstance(refreshed_access_hash, bool) or not isinstance(
+                    refreshed_access_hash, int
+                ):
+                    refreshed_access_hash = record.access_hash
+                updated = record.model_copy(
+                    update={
+                        "document_id": refreshed_doc_id,
+                        "access_hash": refreshed_access_hash,
+                        "file_reference": bytes(raw_ref),
+                        "updated_at": self._now_ts(),
+                    }
+                )
+                record = await self.store.upsert_sticker(updated)
+
+        return live_doc, record
+
+    async def _download_sticker_document_bytes(
+        self,
+        client: Any,
+        record: StickerRecord,
+        *,
+        thumb_size: str = "",
+        progress_guard: Callable[[int, int | None], None],
+    ) -> bytes | None:
+        """Download raw sticker or thumb bytes via InputDocumentFileLocation with one file_reference refresh retry."""
+        download_fn = getattr(client, "download_file", None)
+        if not callable(download_fn):
+            raise RuntimeError("Telegram client does not support download_file")
+
+        def _make_location(rec: StickerRecord) -> types.InputDocumentFileLocation:
+            return types.InputDocumentFileLocation(
+                id=rec.document_id,
+                access_hash=rec.access_hash,
+                file_reference=rec.file_reference,
+                thumb_size=thumb_size,
+            )
+
+        download_kwargs: dict[str, Any] = {"file": bytes}
+        if self._accepts_kwarg(download_fn, "progress_callback"):
+            download_kwargs["progress_callback"] = progress_guard
+
+        try:
+            return await self._call_rpc(download_fn, _make_location(record), **download_kwargs)
+        except errors.FileReferenceExpiredError as exc:
+            refreshed = await self._refresh_sticker_file_reference(client, record)
+            if refreshed is None:
+                _, refreshed_candidate = await self._resolve_live_sticker_document(client, record)
+                if (
+                    refreshed_candidate.file_reference
+                    and refreshed_candidate.file_reference != record.file_reference
+                ):
+                    refreshed = refreshed_candidate
+            if refreshed is None:
+                raise MediaDownloadError(
+                    0,
+                    0,
+                    "media_unavailable",
+                    f"Sticker sticker_id={record.sticker_id!r} file reference expired and could not be refreshed",
+                ) from exc
+            try:
+                return await self._call_rpc(
+                    download_fn, _make_location(refreshed), **download_kwargs
+                )
+            except _MEDIA_UNAVAILABLE_RPC_ERRORS as retry_exc:
+                raise MediaDownloadError(
+                    0,
+                    0,
+                    "media_unavailable",
+                    f"Sticker sticker_id={record.sticker_id!r} is unavailable: {retry_exc}",
+                ) from retry_exc
+        except _MEDIA_UNAVAILABLE_RPC_ERRORS as exc:
+            raise MediaDownloadError(
+                0,
+                0,
+                "media_unavailable",
+                f"Sticker sticker_id={record.sticker_id!r} is unavailable: {exc}",
+            ) from exc
+
+    async def download_sticker_media(
+        self,
+        sticker_id: str,
+        *,
+        max_bytes: int | None = None,
+        thumb_only: bool = False,
+    ) -> DownloadedMedia:
+        """Fetch read-only sticker bytes (or static preview thumbnail for animated stickers) by opaque sticker_id."""
+        if not isinstance(sticker_id, str) or not sticker_id.strip():
+            raise ValueError("sticker_id must be a non-empty string")
+        cleaned_sticker_id = sticker_id.strip()
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1
+        ):
+            raise ValueError("max_bytes must be a positive integer")
+        if not isinstance(thumb_only, bool):
+            raise ValueError("thumb_only must be a boolean")
+
+        effective_max_bytes = (
+            min(max_bytes, self.settings.media_max_bytes)
+            if max_bytes is not None
+            else self.settings.media_max_bytes
+        )
+
+        record = await self.store.get_sticker(cleaned_sticker_id)
+        if record is None:
+            raise MediaDownloadError(
+                0,
+                0,
+                "sticker_not_found",
+                f"Sticker sticker_id={cleaned_sticker_id!r} was not found in mirrored sticker store",
+            )
+
+        mime_lower = (record.mime_type or "").lower()
+        is_animated = bool(
+            record.animated or mime_lower in ("application/x-tgsticker", "video/webm")
+        )
+        want_thumb = thumb_only and is_animated
+        cache_key = (cleaned_sticker_id, want_thumb)
+
+        cached = self._sticker_media_cache.get(cache_key)
+        if cached is not None:
+            if len(cached.data) > effective_max_bytes:
+                raise MediaDownloadError(
+                    0,
+                    0,
+                    "media_too_large",
+                    f"Cached sticker size {len(cached.data)} bytes exceeds limit of {effective_max_bytes} bytes",
+                )
+            return cached
+
+        client = self._require_client()
+
+        def _progress_guard(received: int, total: int | None) -> None:
+            if received > effective_max_bytes or (
+                total is not None and total > 0 and total > effective_max_bytes
+            ):
+                raise MediaDownloadError(
+                    0,
+                    0,
+                    "media_too_large",
+                    f"Downloaded sticker exceeds limit of {effective_max_bytes} bytes",
+                )
+
+        async with self._media_semaphore:
+            if want_thumb:
+                live_doc, record = await self._resolve_live_sticker_document(client, record)
+                if live_doc is not None:
+                    if not self._has_downloadable_thumb(live_doc, live_doc):
+                        raise MediaDownloadError(
+                            0,
+                            0,
+                            "media_unavailable",
+                            "No static thumbnail available for animated sticker",
+                        )
+                    thumb_arg = self._select_thumb_arg(live_doc)
+                    download_kwargs: dict[str, Any] = {"file": bytes, "thumb": thumb_arg}
+                    if self._accepts_kwarg(client.download_media, "progress_callback"):
+                        download_kwargs["progress_callback"] = _progress_guard
+                    try:
+                        raw_bytes = await self._call_rpc(
+                            client.download_media, live_doc, **download_kwargs
+                        )
+                    except _MEDIA_UNAVAILABLE_RPC_ERRORS as exc:
+                        raise MediaDownloadError(
+                            0,
+                            0,
+                            "media_unavailable",
+                            f"No static thumbnail available for animated sticker: {exc}",
+                        ) from exc
+                elif callable(getattr(client, "download_file", None)):
+                    try:
+                        raw_bytes = await self._download_sticker_document_bytes(
+                            client,
+                            record,
+                            thumb_size="m",
+                            progress_guard=_progress_guard,
+                        )
+                    except MediaDownloadError as exc:
+                        if exc.reason == "media_too_large":
+                            raise
+                        raise MediaDownloadError(
+                            0,
+                            0,
+                            "media_unavailable",
+                            "No static thumbnail available for animated sticker",
+                        ) from exc
+                else:
+                    raise MediaDownloadError(
+                        0,
+                        0,
+                        "media_unavailable",
+                        "No static thumbnail available for animated sticker",
+                    )
+
+                if raw_bytes is None or not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+                    raise MediaDownloadError(
+                        0,
+                        0,
+                        "media_unavailable",
+                        "No static thumbnail available for animated sticker",
+                    )
+                blob = bytes(raw_bytes)
+                if len(blob) > effective_max_bytes:
+                    raise MediaDownloadError(
+                        0,
+                        0,
+                        "media_too_large",
+                        f"Downloaded sticker thumbnail {len(blob)} bytes exceeds limit of {effective_max_bytes} bytes",
+                    )
+                mime_type = self._sniff_raster_mime(blob) or "image/jpeg"
+                is_thumb_result = True
+            else:
+                raw_bytes = await self._download_sticker_document_bytes(
+                    client,
+                    record,
+                    thumb_size="",
+                    progress_guard=_progress_guard,
+                )
+                if raw_bytes is None or not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+                    raise MediaDownloadError(
+                        0,
+                        0,
+                        "media_unavailable",
+                        f"Telegram returned no bytes for sticker sticker_id={cleaned_sticker_id!r}",
+                    )
+                blob = bytes(raw_bytes)
+                if len(blob) > effective_max_bytes:
+                    raise MediaDownloadError(
+                        0,
+                        0,
+                        "media_too_large",
+                        f"Downloaded sticker payload {len(blob)} bytes exceeds limit of {effective_max_bytes} bytes",
+                    )
+                if is_animated:
+                    mime_type = record.mime_type or "application/x-tgsticker"
+                else:
+                    mime_type = self._sniff_raster_mime(blob) or record.mime_type or "image/webp"
+                is_thumb_result = False
+
+        downloaded = DownloadedMedia(
+            chat_id=0,
+            msg_id=0,
+            media_type="sticker",
+            mime_type=mime_type,
+            file_name=None,
+            size_bytes=len(blob),
+            is_thumb=is_thumb_result,
+            data=blob,
+        )
+        self._sticker_media_cache.put(cache_key, downloaded)
         return downloaded
 
     async def _invoke_callbacks(
