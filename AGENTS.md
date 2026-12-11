@@ -7,9 +7,16 @@
 Never speculate about code, configuration, or behavior you have not opened and read.
 During direct interactive pairing, state the root cause and cite the exact file and line that proves it before proposing or executing a fix.
 When preparing tasks for autonomous delegation, ground requirements against live core files and existing ADRs until zero open product, UX, or architectural decisions remain before writing a task brief.
-If a requirement has genuine ambiguity that changes data structures, public interfaces, runtime schemas, or user-visible behavior, stop and ask a brief, direct question before writing code.
+If a requirement has genuine ambiguity that changes data structures, governed contracts ([`rules/contract-change-gate.md`](rules/contract-change-gate.md)), runtime schemas, or user-visible behavior, stop and ask a brief, direct question before writing code.
 When implementing a non-obvious domain invariant or ADR decision in code, add a concise comment next to the code citing the governing doc or ADR during implementation.
-Do not gold-plate, add speculative abstractions, or refactor adjacent code outside the task scope.
+Do not gold-plate, add speculative abstractions, or refactor code your change does not require.
+Code your change *does* require is in scope:
+callers of signatures you changed, and tests or fixtures that construct changed types.
+Update them directly;
+never add compatibility shims (overloads, telescoping or defaulted constructors, optional parameters, or adapters) for in-repo callers.
+A default, overload, or optional dependency is legitimate only if production uses that default or absent branch as its real behavior (with an inline comment citing the conditional registration when a collaborator can be omitted in production), or if it is required by a governed external boundary or runtime framework;
+tests may override production defaults, but production must never be the only caller supplying what tests leave defaulted.
+Test convenience lives in test fixtures and builders, never in test-only production constructors, branches, or fallback re-implementations.
 
 ---
 
