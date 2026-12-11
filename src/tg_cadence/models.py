@@ -21,11 +21,13 @@ IMMUTABLE_DENYLIST_CHAT_IDS: frozenset[int] = frozenset({777000, 42777})
 
 TokenMode = Literal["ro", "rw", "control"]
 MessageOrigin = Literal["human", "daemon", "peer", "unknown"]
+# Cadence Protocol v1.5 / v1.10 §3.4 & §6: live motor-phase telemetry enum.
 MotorPhase = Literal[
     "idle",
     "reading_pause",
     "pre_typing_delay",
     "typing",
+    "choosing_sticker",
     "inter_bubble_pause",
     "yielding_to_peer_typing",
     "viewport_hold",

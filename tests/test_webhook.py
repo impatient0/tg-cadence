@@ -1903,3 +1903,119 @@ async def test_v16_draft_takeover_webhook_coalescing_upgrade_and_unsuppressed_pe
         finally:
             await adapter.close()
     await http_client.aclose()
+
+
+async def test_v110_daemon_activity_choosing_sticker_webhook(tmp_path: Path) -> None:
+    """Cadence Protocol v1.10: send_sticker emits V2-signed daemon_activity with motor_phase='choosing_sticker'."""
+    from tg_cadence.humanizer import Humanizer
+    from tg_cadence.models import StickerRecord
+
+    class _StickerWebhookStubClient(StubTelethonClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sent_files: list[int] = []
+            self.typing_requests: list[Any] = []
+
+        async def __call__(self, request: Any) -> bool:
+            self.typing_requests.append(request)
+            return True
+
+        async def send_file(self, chat_id: int, file: Any, **kwargs: Any) -> Any:
+            del chat_id, file, kwargs
+            msg_id = 700 + len(self.sent_files) + 1
+            self.sent_files.append(msg_id)
+            return SimpleNamespace(
+                id=msg_id,
+                date=datetime.fromtimestamp(int(clock.wall_time()), tz=timezone.utc),
+                sender_id=OWNER_ID,
+            )
+
+    clock = FakeClock(start_mono=2000.0, start_wall=1_795_980_000.0)
+    client = _StickerWebhookStubClient()
+    captured: list[tuple[httpx.Request, bytes, dict[str, Any]]] = []
+
+    async def handler(req: httpx.Request, body: bytes, parsed: dict[str, Any]) -> httpx.Response:
+        del req, body, parsed
+        return httpx.Response(202, json={"status": "accepted"})
+
+    http_client = _capture_transport(handler, captured)
+    settings = _make_settings(
+        tmp_path,
+        allowed_chat_ids=[PEER_ID],
+        default_typing_patience=0.0,
+    )
+
+    async with SqliteStore.from_settings(settings) as store:
+        now_ts = int(clock.wall_time())
+        await store.upsert_contact(PEER_ID, display_name="Alice", now=now_ts)
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_wh_1",
+                document_id=8801,
+                access_hash=-8801,
+                file_reference=b"ref-8801",
+                sticker_emoji="😂",
+                mime_type="image/webp",
+                updated_at=now_ts,
+            )
+        )
+        adapter = TelegramAdapter(
+            settings,
+            store,
+            client=client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        )
+        await adapter.connect()
+        try:
+            humanizer = Humanizer(
+                settings,
+                store,
+                adapter,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+                rng=random.Random(7),
+            )
+            await humanizer.start()
+            try:
+                async with WebhookDispatcher(
+                    settings,
+                    store,
+                    adapter,
+                    humanizer=humanizer,
+                    http_client=http_client,
+                    sleep_fn=clock.sleep,
+                    monotonic_fn=clock.monotonic,
+                    wall_time_fn=clock.wall_time,
+                ) as dispatcher:
+                    await humanizer.enqueue_send_sticker(
+                        PEER_ID,
+                        "tg_doc_wh_1",
+                        mark_read=False,
+                        hold_in_chat_sec=0.0,
+                        offline_delay_sec=1.0,
+                    )
+                    await clock.advance_until(lambda: len(client.sent_files) == 1, max_time=10.0)
+                    await clock.advance(2.0)
+                    await dispatcher.wait_for_idle()
+
+                    choosing_events = [
+                        p[2] for p in captured if p[2]["motor_phase"] == "choosing_sticker"
+                    ]
+                    assert len(choosing_events) >= 1
+                    assert choosing_events[0]["daemon_in_chat"] is True
+                    assert choosing_events[0]["daemon_typing"] is False
+                    assert any(p[2]["latest_msg_id"] == 701 for p in captured)
+                    for req, raw, parsed in captured:
+                        ts = req.headers[WEBHOOK_TIMESTAMP_HEADER.lower()]
+                        assert req.headers[WEBHOOK_SIGNATURE_V2_HEADER.lower()] == sign_webhook_payload_v2(
+                            WEBHOOK_SECRET, ts, raw
+                        )
+                        assert parsed["event"] == "daemon_activity"
+            finally:
+                await humanizer.close()
+        finally:
+            await adapter.close()
+    await http_client.aclose()

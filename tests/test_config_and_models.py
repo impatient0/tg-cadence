@@ -904,6 +904,7 @@ def test_v15_motor_telemetry_and_daemon_activity_webhook_models() -> None:
         "reading_pause",
         "pre_typing_delay",
         "typing",
+        "choosing_sticker",
         "inter_bubble_pause",
         "yielding_to_peer_typing",
         "viewport_hold",
@@ -962,6 +963,16 @@ def test_v15_motor_telemetry_and_daemon_activity_webhook_models() -> None:
     assert dumped["active_outbound_job"]["job_id"] == "job-1"
     assert dumped["latest_msg_id"] == 403
     assert dumped["timestamp"] == 1_795_975_912
+
+    sticker_payload = DaemonActivityWebhookPayload(
+        chat_id=101,
+        daemon_in_chat=True,
+        daemon_typing=False,
+        motor_phase="choosing_sticker",
+        timestamp=1_795_975_920,
+    )
+    assert sticker_payload.model_dump(mode="json")["motor_phase"] == "choosing_sticker"
+    assert sticker_payload.daemon_typing is False
 
     for bad_chat in (0, -1, True, False):
         with pytest.raises(ValidationError):
