@@ -19,7 +19,12 @@ from typing import Any, Literal
 from telethon import errors
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.messages import SendReactionRequest, SetTypingRequest
-from telethon.tl.types import ReactionEmoji, SendMessageCancelAction, SendMessageTypingAction
+from telethon.tl.types import (
+    ReactionEmoji,
+    SendMessageCancelAction,
+    SendMessageChooseStickerAction,
+    SendMessageTypingAction,
+)
 
 from tg_cadence.config import Settings
 from tg_cadence.db import ChatNotAllowedError, DenylistedChatError, SqliteStore
@@ -64,6 +69,8 @@ __all__ = [
     "INTER_BUBBLE_SHORT_MAX_SEC",
     "INTER_BUBBLE_SHORT_MIN_SEC",
     "INTER_BUBBLE_SHORT_THRESHOLD",
+    "INTER_JOB_PAUSE_MAX_SEC",
+    "INTER_JOB_PAUSE_MIN_SEC",
     "JobContext",
     "JobHandler",
     "MAX_HOLD_IN_CHAT_SEC",
@@ -71,6 +78,8 @@ __all__ = [
     "OFFLINE_TEARDOWN_MAX_SEC",
     "OFFLINE_TEARDOWN_MIN_SEC",
     "OutboundExecutionError",
+    "REACTION_PAUSE_MAX_SEC",
+    "REACTION_PAUSE_MIN_SEC",
     "READING_CHARS_PER_SEC_MAX",
     "READING_CHARS_PER_SEC_MIN",
     "READING_EXTRA_MAX_SEC",
@@ -79,6 +88,10 @@ __all__ = [
     "READING_PAUSE_MIN_SEC",
     "REACTIVE_READ_ACK_MAX_SEC",
     "REACTIVE_READ_ACK_MIN_SEC",
+    "STICKER_CHOOSE_MAX_SEC",
+    "STICKER_CHOOSE_MIN_SEC",
+    "STICKER_COMMIT_WINDOW_MAX_SEC",
+    "STICKER_COMMIT_WINDOW_MIN_SEC",
     "TYPING_CHARS_PER_MIN_MAX",
     "TYPING_CHARS_PER_MIN_MIN",
     "TYPING_DURATION_MAX_SEC",
@@ -108,6 +121,16 @@ TYPING_OVERLAP_MIN_FLOOR_SEC = 0.3
 PRE_SEND_TYPING_BEAT_SEC = 0.5
 _LEAVE_PROTECTED_JOB_TYPES: frozenset[OutboundJobType] = frozenset(
     {"send_message", "send_reaction", "send_sticker"}
+)
+# Cadence Protocol v1.10: All interruptible outbound write job types (strictly excluding mark_as_read).
+_INTERRUPTIBLE_WRITE_JOB_TYPES: frozenset[OutboundJobType] = frozenset(
+    {
+        "send_message",
+        "send_sticker",
+        "send_reaction",
+        "edit_message",
+        "delete_message",
+    }
 )
 
 READING_CHARS_PER_SEC_MIN = 15.0
@@ -143,6 +166,16 @@ EDIT_PAUSE_MIN_SEC = 1.0
 EDIT_PAUSE_MAX_SEC = 3.0
 DELETE_PAUSE_MIN_SEC = 1.0
 DELETE_PAUSE_MAX_SEC = 2.5
+
+# Cadence Protocol v1.10: Sticker-choosing, reaction tap, and inter-job pacing bounds.
+STICKER_CHOOSE_MIN_SEC = 1.0
+STICKER_CHOOSE_MAX_SEC = 3.0
+STICKER_COMMIT_WINDOW_MIN_SEC = 0.5
+STICKER_COMMIT_WINDOW_MAX_SEC = 1.0
+REACTION_PAUSE_MIN_SEC = 0.4
+REACTION_PAUSE_MAX_SEC = 1.2
+INTER_JOB_PAUSE_MIN_SEC = 0.4
+INTER_JOB_PAUSE_MAX_SEC = 1.2
 
 CONSECUTIVE_ABORT_DECAY_BASE = 0.7
 CONSECUTIVE_ABORT_RESET_SEC = 120.0
@@ -353,10 +386,12 @@ class _ChatWorkerState:
     hold_seq: int = 0
     pending_leave_override: tuple[float, float | None] | None = None
     is_typing_active: bool = False
+    is_choosing_sticker_active: bool = False
     pre_send_typing_task: asyncio.Task[None] | None = None
     pre_send_typing_active: bool = False
     in_pre_typing_delay: bool = False
     active_motor_phase: MotorPhase | None = None
+    inter_job_wake_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     hard_interrupt_status: OutboundJobStatus | None = None
     hard_interrupt_error: str | None = None
@@ -385,6 +420,7 @@ class _ChatWorkerState:
             self.hard_interrupt_status = status
             self.hard_interrupt_error = error
         self.hard_interrupt_event.set()
+        self.inter_job_wake_event.set()
 
     def clear_hard_interrupt(self) -> None:
         self.hard_interrupt_status = None
@@ -677,10 +713,13 @@ class JobContext:
         await self.humanizer._close_in_chat(self._state)
 
     async def _cancel_typing_on_abort(self) -> None:
-        """Best-effort SendMessageCancelAction only when aborting/cancelling mid-typing (ADR 0004 §3)."""
-        if not self._state.is_typing_active:
+        """Best-effort SendMessageCancelAction when aborting mid-typing or mid-sticker-choosing (ADR 0004 §3, Cadence Protocol v1.10)."""
+        if not (self._state.is_typing_active or self._state.is_choosing_sticker_active):
             return
         self._state.is_typing_active = False
+        self._state.is_choosing_sticker_active = False
+        if self._state.active_motor_phase == "choosing_sticker":
+            self._state.active_motor_phase = None
         self.humanizer._notify_activity(self._state)
         try:
             res = self.humanizer.adapter.client(
@@ -694,6 +733,56 @@ class JobContext:
                 self.chat_id,
                 exc,
             )
+
+    async def maybe_reading_pause(self) -> None:
+        """Apply length-scaled reading pause when unread_chars > 0 at job entry (ADR 0005 §2, Cadence Protocol v1.10)."""
+        if self.unread_chars <= 0:
+            return
+        reading_pause = compute_reading_pause(self.unread_chars, self.rng)
+        self._state.active_motor_phase = "reading_pause"
+        self.humanizer._notify_activity(self._state)
+        try:
+            await self.sleep_interruptible(
+                reading_pause, allow_peer_abort=True, count_as_wait=True
+            )
+        finally:
+            if self._state.active_motor_phase == "reading_pause":
+                self._state.active_motor_phase = None
+
+    async def _send_chat_action_with_retry(
+        self,
+        action: Any,
+        *,
+        allow_peer_abort: bool,
+        retries: int = 0,
+    ) -> int:
+        """Send SetTypingRequest(action) with bounded interruptible FloodWaitError retries."""
+        while True:
+            self.check_hard_interrupt()
+            try:
+                res = self.humanizer.adapter.client(
+                    SetTypingRequest(peer=self.chat_id, action=action)
+                )
+                if inspect.isawaitable(res):
+                    await res
+                return retries
+            except errors.FloodWaitError as exc:
+                if retries >= MAX_FLOOD_WAIT_RETRIES:
+                    raise FloodWaitExhaustedError(
+                        self.chat_id,
+                        float(getattr(exc, "seconds", 0) or 0),
+                        retries + 1,
+                    ) from exc
+                retries += 1
+                base_wait = max(0.0, float(getattr(exc, "seconds", 0) or 0))
+                if self._state.active_motor_phase is not None:
+                    self._state.active_motor_phase = None
+                    self.humanizer._notify_activity(self._state)
+                await self.sleep_interruptible(
+                    base_wait + self.rng.uniform(0.5, 2.0),
+                    allow_peer_abort=allow_peer_abort,
+                    count_as_wait=True,
+                )
 
     @asynccontextmanager
     async def in_chat(
@@ -856,37 +945,12 @@ class JobContext:
             duration = max(TYPING_OVERLAP_MIN_FLOOR_SEC, duration - typing_credit_sec)
         retries = 0
 
-        async def _send_typing_with_retry(*, allow_peer_abort: bool) -> None:
-            nonlocal retries
-            while True:
-                self.check_hard_interrupt()
-                try:
-                    res = self.humanizer.adapter.client(
-                        SetTypingRequest(peer=self.chat_id, action=SendMessageTypingAction())
-                    )
-                    if inspect.isawaitable(res):
-                        await res
-                    return
-                except errors.FloodWaitError as exc:
-                    if retries >= MAX_FLOOD_WAIT_RETRIES:
-                        raise FloodWaitExhaustedError(
-                            self.chat_id,
-                            float(getattr(exc, "seconds", 0) or 0),
-                            retries + 1,
-                        ) from exc
-                    retries += 1
-                    base_wait = max(0.0, float(getattr(exc, "seconds", 0) or 0))
-                    if self._state.active_motor_phase is not None:
-                        self._state.active_motor_phase = None
-                        self.humanizer._notify_activity(self._state)
-                    await self.sleep_interruptible(
-                        base_wait + self.rng.uniform(0.5, 2.0),
-                        allow_peer_abort=allow_peer_abort,
-                        count_as_wait=True,
-                    )
-
         # ADR 0004 §3: Sticky SetTypingRequest at start and refreshed every ~4.0s without inter-bubble cancel flicker.
-        await _send_typing_with_retry(allow_peer_abort=(duration > MOTOR_COMMIT_WINDOW_SEC))
+        retries = await self._send_chat_action_with_retry(
+            SendMessageTypingAction(),
+            allow_peer_abort=(duration > MOTOR_COMMIT_WINDOW_SEC),
+            retries=retries,
+        )
         self._state.is_typing_active = True
         self._state.active_motor_phase = None
         self.humanizer._notify_activity(self._state)
@@ -895,7 +959,11 @@ class JobContext:
         since_refresh = 0.0
         while remaining > 0.0:
             if since_refresh >= TYPING_REFRESH_INTERVAL_SEC:
-                await _send_typing_with_retry(allow_peer_abort=(remaining > MOTOR_COMMIT_WINDOW_SEC))
+                retries = await self._send_chat_action_with_retry(
+                    SendMessageTypingAction(),
+                    allow_peer_abort=(remaining > MOTOR_COMMIT_WINDOW_SEC),
+                    retries=retries,
+                )
                 since_refresh = 0.0
             chunk = min(remaining, TYPING_REFRESH_INTERVAL_SEC - since_refresh)
             if remaining > MOTOR_COMMIT_WINDOW_SEC:
@@ -951,6 +1019,10 @@ class JobContext:
                 sticker_id,
                 reply_to_msg_id=reply_to_msg_id,
             )
+            # Telegram clears sticker-choosing status automatically upon sticker delivery; no SendMessageCancelAction needed.
+            self._state.is_choosing_sticker_active = False
+            if self._state.active_motor_phase == "choosing_sticker":
+                self._state.active_motor_phase = None
             now_ts = self.humanizer._now_ts()
             self.sent_msg_ids.append(msg_id)
             updated_job = await self.humanizer.store.update_outbound_job(
@@ -1514,6 +1586,7 @@ class Humanizer:
                     "cancelled",
                     error="Cancelled during humanizer shutdown",
                 )
+            state.inter_job_wake_event.set()
             state.queue_ready.set()
             if state.worker_task is not None:
                 worker_tasks.append(state.worker_task)
@@ -1760,7 +1833,8 @@ class Humanizer:
         state = self._get_or_create_chat(chat_id)
         if state.active_job is None and not state.queue:
             state.clear_hard_interrupt()
-        if job.job_type == "send_message":
+        if job.job_type in _INTERRUPTIBLE_WRITE_JOB_TYPES:
+            # Cadence Protocol v1.10: track enqueue-time peer_msg_seq across all interruptible write types.
             self._job_enqueued_peer_seq[job.job_id] = enqueued_peer_seq
         state.queue.append(job)
         queue_position = len(state.queue) + (1 if state.active_job is not None else 0)
@@ -1906,7 +1980,7 @@ class Humanizer:
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
     ) -> OutboundJobQueuedResponse:
-        """Validate sticker presence and write firewall, then enqueue a zero-typing send_sticker job (Cadence Protocol v1.8)."""
+        """Validate sticker presence and write firewall, then enqueue a humanized send_sticker job (Cadence Protocol v1.8 / v1.10)."""
         self._require_started()
         if not isinstance(sticker_id, str) or not sticker_id.strip():
             raise ValueError("sticker_id must be a non-empty string")
@@ -2139,7 +2213,7 @@ class Humanizer:
         self,
         state: _ChatWorkerState,
     ) -> None:
-        """Advance peer_msg_seq and deterministically abort stale queued send_message jobs (ADR 0004)."""
+        """Advance peer_msg_seq and deterministically abort stale queued interruptible write jobs (ADR 0004, Cadence Protocol v1.10)."""
         state.record_peer_message()
         if not state.queue:
             return
@@ -2149,7 +2223,7 @@ class Humanizer:
         while not self._closing and state.hard_interrupt_status is None:
             stale_job: OutboundJobRecord | None = None
             for idx, queued_job in enumerate(state.queue):
-                if queued_job.job_type == "send_message":
+                if queued_job.job_type in _INTERRUPTIBLE_WRITE_JOB_TYPES:
                     enqueued_seq = self._job_enqueued_peer_seq.get(queued_job.job_id)
                     if enqueued_seq is not None and state.peer_msg_seq > enqueued_seq:
                         del state.queue[idx]
@@ -2167,7 +2241,40 @@ class Humanizer:
             )
             aborted_any = True
         if aborted_any:
+            state.inter_job_wake_event.set()
             self._notify_activity(state)
+
+    async def _drain_trailing_interruptible_jobs_on_new_message(
+        self,
+        state: _ChatWorkerState,
+    ) -> bool:
+        """Drain trailing queued interruptible write jobs when an active job exits with aborted_new_message (Cadence Protocol v1.10)."""
+        if not state.queue:
+            return False
+
+        now_ts = self._now_ts()
+        aborted_any = False
+        while not self._closing and state.hard_interrupt_status is None:
+            trailing_job: OutboundJobRecord | None = None
+            for idx, queued_job in enumerate(state.queue):
+                if queued_job.job_type in _INTERRUPTIBLE_WRITE_JOB_TYPES:
+                    del state.queue[idx]
+                    self._job_enqueued_peer_seq.pop(queued_job.job_id, None)
+                    self._job_presence_opts.pop(queued_job.job_id, None)
+                    trailing_job = queued_job
+                    break
+            if trailing_job is None:
+                break
+            await self.store.update_outbound_job(
+                trailing_job.job_id,
+                status="aborted_new_message",
+                sent_msg_ids=[],
+                updated_at=now_ts,
+            )
+            aborted_any = True
+        if aborted_any:
+            state.inter_job_wake_event.set()
+        return aborted_any
 
     async def on_peer_message(self, chat_id: int, message: MessageRecord) -> None:
         """TelegramAdapter callback notifying active per-chat workers and live viewports of a peer message."""
@@ -2234,12 +2341,85 @@ class Humanizer:
             )
             if updated is not None:
                 drained.append(updated)
+        if drained:
+            state.inter_job_wake_event.set()
         return drained
 
     def _ensure_worker(self, state: _ChatWorkerState) -> None:
         if state.worker_task is not None and not state.worker_task.done():
             return
         state.worker_task = asyncio.create_task(self._run_chat_worker(state))
+
+    async def _sleep_inter_job_beat(
+        self,
+        state: _ChatWorkerState,
+        *,
+        pending_offline_delay_sec: float | None = None,
+    ) -> None:
+        """Pause briefly and interruptibly between consecutive queued outbound write jobs (Cadence Protocol v1.10)."""
+        beat = self._rng.uniform(INTER_JOB_PAUSE_MIN_SEC, INTER_JOB_PAUSE_MAX_SEC)
+        if beat > 0.0:
+            seen_peer_seq = state.peer_msg_seq
+            remaining = beat
+            while remaining > 0.0:
+                if (
+                    self._closing
+                    or state.hard_interrupt_status is not None
+                    or not state.queue
+                    or state.queue[0].job_type == "mark_as_read"
+                ):
+                    break
+                state.inter_job_wake_event.clear()
+                if state.peer_msg_seq == seen_peer_seq:
+                    state.peer_msg_event.clear()
+
+                start_mono = self._monotonic()
+                sleep_task = asyncio.create_task(self._sleep(remaining))
+                hard_task = asyncio.create_task(state.hard_interrupt_event.wait())
+                wake_task = asyncio.create_task(state.inter_job_wake_event.wait())
+                peer_task = asyncio.create_task(state.peer_msg_event.wait())
+                wait_tasks = [sleep_task, hard_task, wake_task, peer_task]
+                try:
+                    done, _ = await asyncio.wait(
+                        wait_tasks,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in wait_tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*wait_tasks, return_exceptions=True)
+
+                elapsed = max(0.0, self._monotonic() - start_mono)
+                if sleep_task in done and elapsed == 0.0:
+                    elapsed = remaining
+
+                if self._closing or state.hard_interrupt_status is not None or not state.queue:
+                    break
+
+                if peer_task in done:
+                    state.peer_msg_event.clear()
+                    seen_peer_seq = state.peer_msg_seq
+                    if not state.queue:
+                        break
+
+                if sleep_task in done:
+                    break
+                remaining = max(0.0, remaining - elapsed)
+
+        # If all queued writes drained during the inter-job beat while in_chat stayed open,
+        # flush any reactive read ack and close in_chat cleanly so viewport never strands open.
+        if (
+            not self._closing
+            and not state.queue
+            and state.in_chat
+            and state.hold_task is None
+        ):
+            if state.in_chat_mark_read and state.hard_interrupt_status is None:
+                await self._flush_reactive_read_ack(state)
+            await self._close_in_chat(state)
+            if pending_offline_delay_sec is not None:
+                self._pending_offline_delay_sec = pending_offline_delay_sec
 
     async def _run_chat_worker(self, state: _ChatWorkerState) -> None:
         try:
@@ -2251,8 +2431,23 @@ class Humanizer:
                     await state.queue_ready.wait()
                     continue
 
+                self._pending_offline_delay_sec = None
                 job = state.queue.popleft()
-                await self._execute_job(state, job)
+                final_status, effective_offline_delay_sec = await self._execute_job(state, job)
+                # Cadence Protocol v1.10: brief interruptible inter-job beat between consecutive batched writes,
+                # skipping mark_as_read transitions to preserve early_read_before_llm handoff invariants.
+                if (
+                    not self._closing
+                    and state.queue
+                    and job.job_type != "mark_as_read"
+                    and state.queue[0].job_type != "mark_as_read"
+                    and final_status in ("sent", "completed")
+                    and state.hard_interrupt_status is None
+                ):
+                    await self._sleep_inter_job_beat(
+                        state,
+                        pending_offline_delay_sec=effective_offline_delay_sec,
+                    )
                 if (
                     not self._closing
                     and not self.open_chats
@@ -2413,7 +2608,11 @@ class Humanizer:
             return
         self._focus_owner_chat_id = None
 
-    async def _execute_job(self, state: _ChatWorkerState, job: OutboundJobRecord) -> None:
+    async def _execute_job(
+        self,
+        state: _ChatWorkerState,
+        job: OutboundJobRecord,
+    ) -> tuple[OutboundJobStatus, float | None]:
         state.clear_hard_interrupt()
         state.pending_leave_override = None
         state.active_job = job
@@ -2431,6 +2630,7 @@ class Humanizer:
         sent_msg_ids = list(job.sent_msg_ids)
         focus_acquired = False
         policy_passed = False
+        effective_offline_delay_sec = offline_delay_sec
 
         try:
             try:
@@ -2438,10 +2638,10 @@ class Humanizer:
                     raise _JobAborted("cancelled", "Cancelled during humanizer shutdown")
                 if state.hard_interrupt_status is not None:
                     raise _JobAborted(state.hard_interrupt_status, state.hard_interrupt_error)
-                # ADR 0004: Queued send_message jobs that have not started yet abort deterministically
-                # if any peer message arrived after enqueue, never entering in_chat or typing.
+                # ADR 0004 & Cadence Protocol v1.10: Queued interruptible outbound write jobs that have not started
+                # yet abort deterministically if any peer message arrived after enqueue, never entering in_chat.
                 if (
-                    job.job_type == "send_message"
+                    job.job_type in _INTERRUPTIBLE_WRITE_JOB_TYPES
                     and enqueued_peer_seq is not None
                     and state.peer_msg_seq > enqueued_peer_seq
                 ):
@@ -2455,10 +2655,10 @@ class Humanizer:
                 )
                 # Cancel any prior idle post-job hold timer for this chat so it cannot close in_chat mid-job.
                 await self._cancel_hold_task(state)
-                # ADR 0004 §3: Serialize cross-chat viewport focus before transitioning to in_progress.
+                # ADR 0004 §3 & Cadence Protocol v1.10: Serialize cross-chat viewport focus before transitioning to in_progress.
                 abort_on_peer_seq = (
                     enqueued_peer_seq
-                    if job.job_type == "send_message" and enqueued_peer_seq is not None
+                    if job.job_type in _INTERRUPTIBLE_WRITE_JOB_TYPES and enqueued_peer_seq is not None
                     else None
                 )
                 await self._acquire_focus(state, abort_on_peer_seq=abort_on_peer_seq)
@@ -2472,7 +2672,7 @@ class Humanizer:
                 if state.hard_interrupt_status is not None:
                     raise _JobAborted(state.hard_interrupt_status, state.hard_interrupt_error)
                 if (
-                    job.job_type == "send_message"
+                    job.job_type in _INTERRUPTIBLE_WRITE_JOB_TYPES
                     and enqueued_peer_seq is not None
                     and state.peer_msg_seq > enqueued_peer_seq
                 ):
@@ -2487,7 +2687,10 @@ class Humanizer:
                     error=final_error,
                     updated_at=self._now_ts(),
                 )
-                return
+                if final_status == "aborted_new_message":
+                    # Cadence Protocol v1.10: drain trailing queued interruptible writes on aborted_new_message.
+                    await self._drain_trailing_interruptible_jobs_on_new_message(state)
+                return final_status, effective_offline_delay_sec
             except WritePolicyError as exc:
                 final_status = (
                     "aborted_human_takeover"
@@ -2501,7 +2704,7 @@ class Humanizer:
                     error=final_error,
                     updated_at=self._now_ts(),
                 )
-                return
+                return final_status, effective_offline_delay_sec
 
             updated_job = await self.store.update_outbound_job(
                 job.job_id,
@@ -2570,12 +2773,17 @@ class Humanizer:
                 error=final_error,
                 updated_at=self._now_ts(),
             )
+            if final_status == "aborted_new_message":
+                # Cadence Protocol v1.10: drain trailing queued interruptible writes so orphaned stickers/reactions/edits never fire.
+                await self._drain_trailing_interruptible_jobs_on_new_message(state)
+            return final_status, effective_offline_delay_sec
         finally:
             leave_override = state.pending_leave_override
             state.pending_leave_override = None
             state.active_job = None
             state.active_ctx = None
             state.is_typing_active = False
+            state.is_choosing_sticker_active = False
             state.active_motor_phase = None
             state.last_peer_msg_id = None
 
@@ -2669,7 +2877,7 @@ class Humanizer:
         await self.store.update_message_reactions(chat_id, msg_id, updated)
 
     async def _handle_send_reaction(self, ctx: JobContext) -> OutboundJobStatus:
-        """Execute send_reaction inside unified in_chat focus lifecycle without typing status (ADR 0004 §3)."""
+        """Execute send_reaction inside unified in_chat focus lifecycle with reading pause and tap beat (ADR 0004 §3, Cadence Protocol v1.10)."""
         payload = ctx.job.payload or {}
         raw_msg_id = payload.get("msg_id")
         if isinstance(raw_msg_id, bool) or not isinstance(raw_msg_id, int) or raw_msg_id <= 0:
@@ -2684,12 +2892,20 @@ class Humanizer:
         cleaned_emoji = raw_emoji.strip() if isinstance(raw_emoji, str) and raw_emoji.strip() else None
 
         async with ctx.in_chat(allow_peer_abort=True):
+            # Cadence Protocol v1.10: length-scaled reading_pause when unread_chars > 0 plus brief interruptible tap beat (no typing/sticker RPCs).
+            await ctx.maybe_reading_pause()
+            tap_beat = ctx.rng.uniform(REACTION_PAUSE_MIN_SEC, REACTION_PAUSE_MAX_SEC)
+            await ctx.sleep_interruptible(
+                tap_beat,
+                allow_peer_abort=True,
+                count_as_wait=True,
+            )
             await ctx.send_reaction(raw_msg_id, cleaned_emoji)
 
         return "completed"
 
     async def _handle_send_sticker(self, ctx: JobContext) -> OutboundJobStatus:
-        """Execute send_sticker inside unified in_chat focus lifecycle with zero typing delay (Cadence Protocol v1.8)."""
+        """Execute humanized send_sticker with reading_pause, peer-typing yield, and choosing_sticker cadence (Cadence Protocol v1.10)."""
         payload = ctx.job.payload or {}
         raw_sticker_id = payload.get("sticker_id")
         if not isinstance(raw_sticker_id, str) or not raw_sticker_id.strip():
@@ -2709,6 +2925,30 @@ class Humanizer:
             )
 
         async with ctx.in_chat(allow_peer_abort=True):
+            # Cadence Protocol v1.10: reading_pause gated on unread_chars > 0, peer-typing yield, then choosing_sticker status.
+            await ctx.maybe_reading_pause()
+            await ctx.yield_for_peer_typing()
+
+            choose_duration = ctx.rng.uniform(STICKER_CHOOSE_MIN_SEC, STICKER_CHOOSE_MAX_SEC)
+            commit_window = min(
+                choose_duration,
+                ctx.rng.uniform(STICKER_COMMIT_WINDOW_MIN_SEC, STICKER_COMMIT_WINDOW_MAX_SEC),
+            )
+            await ctx._send_chat_action_with_retry(
+                SendMessageChooseStickerAction(),
+                allow_peer_abort=(choose_duration > commit_window),
+            )
+            ctx._state.is_choosing_sticker_active = True
+            ctx._state.active_motor_phase = "choosing_sticker"
+            self._notify_activity(ctx._state)
+
+            await ctx.sleep_interruptible(
+                choose_duration,
+                allow_peer_abort=True,
+                motor_commit_window=commit_window,
+                count_as_wait=False,
+            )
+            ctx.check_hard_interrupt()
             await ctx.send_sticker(cleaned_sticker_id, reply_to_msg_id=raw_reply_to)
 
         return "sent"
@@ -2723,17 +2963,7 @@ class Humanizer:
         async with ctx.in_chat(allow_peer_abort=True):
             # Step 4 (ADR 0005 §2): Gate reading pause strictly on unread_chars > 0 at job entry;
             # skip when messages were already read via early_read_before_llm or an open live viewport.
-            if ctx.unread_chars > 0:
-                reading_pause = compute_reading_pause(ctx.unread_chars, ctx.rng)
-                ctx._state.active_motor_phase = "reading_pause"
-                self._notify_activity(ctx._state)
-                try:
-                    await ctx.sleep_interruptible(
-                        reading_pause, allow_peer_abort=True, count_as_wait=True
-                    )
-                finally:
-                    if ctx._state.active_motor_phase == "reading_pause":
-                        ctx._state.active_motor_phase = None
+            await ctx.maybe_reading_pause()
 
             # Step 5: Sequential bubble delivery (Cadence Protocol v1.6: per-bubble reply_to_msg_id).
             total = len(bubbles)

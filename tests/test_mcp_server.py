@@ -4870,7 +4870,7 @@ async def test_mcp_send_sticker_multi_dialog_ro_and_enforcement(tmp_path: Path) 
                 dlg_101_ro = mint_dialog_token(MCP_SECRET, 101, mode="ro")
 
                 async with app.router.lifespan_context(app):
-                    # 1. /mcp/dialog send_sticker (no chat_id) -> zero typing RPCs, status='sent', surfaced in read_chat.
+                    # 1. /mcp/dialog send_sticker (no chat_id) -> choosing_sticker telemetry + SendMessageChooseStickerAction, status='sent', surfaced in read_chat.
                     async with _open_mcp_session(app, "/mcp/dialog", dlg_101_rw) as sess_dlg:
                         res = await sess_dlg.call_tool(
                             "send_sticker",
@@ -4879,13 +4879,23 @@ async def test_mcp_send_sticker_multi_dialog_ro_and_enforcement(tmp_path: Path) 
                         assert not res.is_error
                         job_id = res.structured_content["job_id"]
                         await clock.advance_until(
+                            lambda: humanizer.get_daemon_chat_telemetry(101).motor_phase == "choosing_sticker"
+                        )
+                        rc_choosing = await sess_dlg.call_tool("read_chat", {})
+                        assert rc_choosing.structured_content["motor_phase"] == "choosing_sticker"
+                        assert rc_choosing.structured_content["daemon_in_chat"] is True
+                        assert rc_choosing.structured_content["daemon_typing"] is False
+
+                        await clock.advance_until(
                             lambda: (
                                 len(fake_client.send_file_calls) == 1
                                 and humanizer._chats[101].active_job is None
                             )
                         )
                         await clock.flush()
-                        assert fake_client.typing_calls == []
+                        assert fake_client.typing_calls == [
+                            (101, types.SendMessageChooseStickerAction())
+                        ]
                         assert fake_client.send_file_calls[0]["chat_id"] == 101
                         assert fake_client.send_file_calls[0]["reply_to"] == 15
 

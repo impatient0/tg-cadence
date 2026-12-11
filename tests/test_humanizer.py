@@ -26,13 +26,21 @@ from tg_cadence.humanizer import (
     INTER_BUBBLE_LONG_MIN_SEC,
     INTER_BUBBLE_SHORT_MAX_SEC,
     INTER_BUBBLE_SHORT_MIN_SEC,
+    INTER_JOB_PAUSE_MAX_SEC,
+    INTER_JOB_PAUSE_MIN_SEC,
     MAX_HOLD_IN_CHAT_SEC,
     OFFLINE_TEARDOWN_MAX_SEC,
     OFFLINE_TEARDOWN_MIN_SEC,
+    REACTION_PAUSE_MAX_SEC,
+    REACTION_PAUSE_MIN_SEC,
     REACTIVE_READ_ACK_MAX_SEC,
     REACTIVE_READ_ACK_MIN_SEC,
     READING_PAUSE_MAX_SEC,
     READING_PAUSE_MIN_SEC,
+    STICKER_CHOOSE_MAX_SEC,
+    STICKER_CHOOSE_MIN_SEC,
+    STICKER_COMMIT_WINDOW_MAX_SEC,
+    STICKER_COMMIT_WINDOW_MIN_SEC,
     TYPING_CHARS_PER_MIN_MAX,
     TYPING_CHARS_PER_MIN_MIN,
     TYPING_DURATION_MAX_SEC,
@@ -109,6 +117,8 @@ class FakeTelethonClient:
     sent_messages: list[dict[str, Any]] = field(default_factory=list)
     sent_files: list[dict[str, Any]] = field(default_factory=list)
     reaction_calls: list[dict[str, Any]] = field(default_factory=list)
+    edited_messages: list[dict[str, Any]] = field(default_factory=list)
+    deleted_messages: list[dict[str, Any]] = field(default_factory=list)
     handlers: list[tuple[Callable[..., Any], Any]] = field(default_factory=list)
     send_message_errors: list[Exception] = field(default_factory=list)
     send_file_errors: list[Exception] = field(default_factory=list)
@@ -260,6 +270,31 @@ class FakeTelethonClient:
             media=None,
             peer_id=types.PeerUser(user_id=chat_id),
         )
+
+    async def edit_message(self, chat_id: int, msg_id: int, text: str) -> Any:
+        edit_dt = datetime.fromtimestamp(self.clock.wall_time(), tz=timezone.utc)
+        self.edited_messages.append(
+            {
+                "chat_id": chat_id,
+                "msg_id": msg_id,
+                "text": text,
+                "mono": self.clock.now_mono,
+            }
+        )
+        return SimpleNamespace(id=msg_id, chat_id=chat_id, text=text, edit_date=edit_dt)
+
+    async def delete_messages(
+        self, chat_id: int, msg_ids: list[int], *, revoke: bool = True
+    ) -> Any:
+        self.deleted_messages.append(
+            {
+                "chat_id": chat_id,
+                "msg_ids": list(msg_ids),
+                "revoke": revoke,
+                "mono": self.clock.now_mono,
+            }
+        )
+        return SimpleNamespace(pts_count=len(msg_ids))
 
 
 def _make_flood_wait(seconds: int) -> errors.FloodWaitError:
@@ -1280,8 +1315,8 @@ async def test_in_chat_focus_lifecycle_open_chats_and_teardown() -> None:
 
         await clock.advance_until(lambda: len(client.sent_messages) == 4, max_time=10.0)
         b4_t = client.sent_messages[3]["mono"]
-        # Second job has unread_chars == 0: 1.067s typing (8 chars @ 450 CPM) only!
-        assert (b4_t - b3_t) == pytest.approx(len("queued 2") / 7.5, abs=0.1)
+        # Second job has unread_chars == 0: 0.8s inter-job beat + 1.067s typing (8 chars @ 450 CPM).
+        assert (b4_t - b3_t) == pytest.approx(0.8 + len("queued 2") / 7.5, abs=0.1)
         assert humanizer._chats[PEER_ID].in_chat is False
         assert humanizer.open_chats == set()
         j3 = await store.get_outbound_job(r3.job_id)
@@ -1941,7 +1976,15 @@ async def test_daemon_chat_focus_state_transitions_and_abort_guards() -> None:
         assert humanizer.get_daemon_chat_focus(PEER_ID_2) == (True, None)
         # Enable READ_ONLY_MODE while Job 1 is finishing so Job 2 fails policy after Job 1 leaves in_chat=True.
         humanizer.settings = humanizer.settings.model_copy(update={"read_only_mode": True})
-        await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=20.0)
+        await clock.advance_until(
+            lambda: (
+                len(client.sent_messages) == 3
+                and humanizer._chats[PEER_ID_2].active_job is None
+                and not humanizer._chats[PEER_ID_2].queue
+                and not humanizer._chats[PEER_ID_2].in_chat
+            ),
+            max_time=20.0,
+        )
         await clock.flush()
         b2_exit_ts = int(clock.wall_time())
         j_b1 = await store.get_outbound_job(r_b1.job_id)
@@ -2584,7 +2627,7 @@ async def test_leave_chat_does_not_clobber_active_send_message_or_send_reaction_
 
         react_release.set()
         client.echo_read_ack_callback = None
-        await clock.advance_until(lambda: len(client.reaction_calls) == 1, max_time=2.0)
+        await clock.advance_until(lambda: len(client.reaction_calls) == 1, max_time=10.0)
         assert humanizer.get_daemon_chat_focus(PEER_ID)[0] is True
         assert PEER_ID in humanizer.open_chats
         await clock.advance(14.0)
@@ -3334,7 +3377,7 @@ async def test_v18_send_sticker_lifecycle_zero_typing_hold_takeover_and_firewall
             await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_missing")
         assert exc_missing.value.reason == "sticker_not_found"
 
-        # 2. Normal delivery with zero typing delay, mark_read=True, hold_in_chat_sec, offline_delay_sec
+        # 2. Humanized delivery with reading_pause + choosing_sticker (SendMessageChooseStickerAction), mark_read=True, hold_in_chat_sec, offline_delay_sec
         receipt = await humanizer.enqueue_send_sticker(
             PEER_ID,
             "  tg_doc_5001  ",
@@ -3347,12 +3390,13 @@ async def test_v18_send_sticker_lifecycle_zero_typing_hold_takeover_and_firewall
         assert receipt.status == "queued"
         assert receipt.queue_position == 1
 
-        # Delivery completes immediately without any typing delay or typing RPCs
-        await clock.advance(0.1)
+        # Reading pause (2.6s for 12 unread chars) + choosing_sticker (2.0s midpoint) -> 4.6s total
+        await clock.advance_until(lambda: len(client.sent_files) == 1, max_time=10.0)
+        await clock.flush()
         assert len(client.sent_files) == 1
         assert client.sent_files[0]["chat_id"] == PEER_ID
         assert client.sent_files[0]["reply_to"] == 10
-        assert client.typing_events == []
+        assert [ev[0] for ev in client.typing_events] == ["SendMessageChooseStickerAction"]
         assert [(cid, mid) for cid, mid, _ in client.read_acks] == [(PEER_ID, 10)]
         assert client.status_calls == [(False, 1000.0)]
 
@@ -3411,7 +3455,11 @@ async def test_v18_send_sticker_lifecycle_zero_typing_hold_takeover_and_firewall
         assert len(client.sent_files) == 1
         # leave_chat on PEER_ID_2 while send_sticker is queued does not drop hold.
         await humanizer.leave_chat(PEER_ID_2, after_sec=0.0)
-        await clock.advance(10.0)
+        await clock.advance_until(
+            lambda: len(client.sent_files) == 2 and humanizer._chats[PEER_ID_2].active_job is None,
+            max_time=20.0,
+        )
+        await clock.flush()
         j_peer2 = await store.get_outbound_job(r_peer2.job_id)
         assert j_peer2 is not None and j_peer2.status == "sent"
         assert len(client.sent_files) == 2
@@ -3448,6 +3496,421 @@ async def test_v18_send_sticker_lifecycle_zero_typing_hold_takeover_and_firewall
         with pytest.raises(WritePolicyError) as exc_ro:
             await humanizer.enqueue_send_sticker(PEER_ID_2, "tg_doc_5001")
         assert exc_ro.value.reason == "read_only_mode"
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_v110_per_chat_fifo_batch_continuity_and_bridge_hold_preemption() -> None:
+    """Cadence Protocol v1.10: strict FIFO across mixed write batches, continuous in_chat, and bridge-hold preemption."""
+    clock, client, store, adapter, humanizer = await _build_stack(
+        rng=ScriptedRandom(uniform_midpoint=True),
+        default_typing_patience=0.85,
+    )
+    activity_events: list[DaemonActivityWebhookPayload] = []
+    humanizer.on_daemon_activity(activity_events.append)
+    try:
+        now_ts = int(clock.wall_time())
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi")])
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_v110",
+                document_id=9110,
+                access_hash=-9110,
+                file_reference=b"ref-9110",
+                sticker_set_id=10,
+                sticker_set_name="v110_pack",
+                sticker_emoji="🔥",
+                mime_type="image/webp",
+                animated=False,
+                source_chat_id=PEER_ID,
+                source_msg_id=10,
+                updated_at=now_ts,
+            )
+        )
+        await humanizer.start()
+
+        # 1. Ordered mixed batch: send_reaction -> send_message -> send_sticker -> send_message
+        #    with intermediate bridge holds (5.0s) kept open without starting viewport_hold or offline_teardown.
+        r1 = await humanizer.enqueue_send_reaction(
+            PEER_ID, 10, "👍", mark_read=True, hold_in_chat_sec=5.0, offline_delay_sec=4.0
+        )
+        r2 = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "hey!"}], mark_read=True, hold_in_chat_sec=5.0, offline_delay_sec=4.0
+        )
+        r3 = await humanizer.enqueue_send_sticker(
+            PEER_ID, "tg_doc_v110", mark_read=True, hold_in_chat_sec=5.0, offline_delay_sec=4.0
+        )
+        r4 = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "lol"}], mark_read=False, hold_in_chat_sec=0.0, offline_delay_sec=2.0
+        )
+        assert (r1.queue_position, r2.queue_position, r3.queue_position, r4.queue_position) == (1, 2, 3, 4)
+
+        await clock.advance_until(
+            lambda: (
+                len(client.reaction_calls) == 1
+                and len(client.sent_messages) == 2
+                and len(client.sent_files) == 1
+                and humanizer._chats[PEER_ID].active_job is None
+                and not humanizer._chats[PEER_ID].in_chat
+            ),
+            max_time=30.0,
+        )
+        await clock.flush()
+
+        # Strict FIFO delivery timestamps with inter-job beats (~0.8s) between consecutive writes.
+        t_rxn = client.reaction_calls[0]["mono"]
+        t_msg1 = client.sent_messages[0]["mono"]
+        t_stk = client.sent_files[0]["mono"]
+        t_msg2 = client.sent_messages[1]["mono"]
+        assert t_rxn < t_msg1 < t_stk < t_msg2
+        assert (t_stk - t_msg1) == pytest.approx(
+            ((INTER_JOB_PAUSE_MIN_SEC + INTER_JOB_PAUSE_MAX_SEC) / 2.0)
+            + ((STICKER_CHOOSE_MIN_SEC + STICKER_CHOOSE_MAX_SEC) / 2.0),
+            abs=0.15,
+        )
+        # Only one online=False at batch start, zero offline=True during batch, zero intermediate viewport_hold!
+        assert [s[0] for s in client.status_calls] == [False]
+        assert all(ev.motor_phase != "viewport_hold" for ev in activity_events)
+        for jid, expected_status in (
+            (r1.job_id, "completed"),
+            (r2.job_id, "sent"),
+            (r3.job_id, "sent"),
+            (r4.job_id, "sent"),
+        ):
+            job = await store.get_outbound_job(jid)
+            assert job is not None and job.status == expected_status
+
+        # 2. Bridge-hold preemption: 5.0s hold after send_message is immediately cancelled when send_sticker queues.
+        batch1_exit_ts = humanizer.get_daemon_chat_focus(PEER_ID)[1]
+        assert batch1_exit_ts is not None
+        await clock.advance(3.0)
+        assert any(s[0] is True for s in client.status_calls)
+        client.status_calls.clear()
+        activity_events.clear()
+
+        await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "first"}], mark_read=False, hold_in_chat_sec=5.0, offline_delay_sec=4.0
+        )
+        await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=10.0)
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "viewport_hold"
+        assert humanizer.get_daemon_chat_focus(PEER_ID) == (True, batch1_exit_ts)
+
+        # Enqueue send_sticker 0.2s into the 5.0s bridge hold -> must preempt hold immediately (0 delay penalty).
+        await clock.advance(0.2)
+        preempt_start = clock.now_mono
+        r_stk_preempt = await humanizer.enqueue_send_sticker(
+            PEER_ID, "tg_doc_v110", mark_read=False, hold_in_chat_sec=0.0, offline_delay_sec=1.5
+        )
+        await clock.advance_until(lambda: len(client.sent_files) == 2, max_time=10.0)
+        sticker_elapsed = client.sent_files[1]["mono"] - preempt_start
+        # Completed in ~2.0s (choosing_sticker midpoint), NOT 4.8s + 2.0s!
+        assert sticker_elapsed == pytest.approx(
+            (STICKER_CHOOSE_MIN_SEC + STICKER_CHOOSE_MAX_SEC) / 2.0, abs=0.15
+        )
+        # in_chat remained continuously open across the bridge hold without exiting/re-entering.
+        assert [s[0] for s in client.status_calls] == [False]
+        j_stk = await store.get_outbound_job(r_stk_preempt.job_id)
+        assert j_stk is not None and j_stk.status == "sent"
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_v110_batch_wide_peer_message_interruption_and_trailing_queue_drain() -> None:
+    """Cadence Protocol v1.10: batch-wide stale/pre-start aborts and trailing-queue drain excluding mark_as_read."""
+    clock, client, store, adapter, humanizer = await _build_stack(
+        rng=ScriptedRandom(uniform_midpoint=True),
+        default_typing_patience=0.0,
+    )
+    try:
+        now_ts = int(clock.wall_time())
+        await _seed_contact(store, clock, PEER_ID, unread_texts=[(10, "hi")])
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=PEER_ID,
+                msg_id=50,
+                sender_id=OWNER_ID,
+                is_outgoing=True,
+                origin="daemon",
+                text="daemon msg to edit",
+                timestamp=now_ts,
+                ingested_at=now_ts,
+            )
+        )
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=PEER_ID,
+                msg_id=51,
+                sender_id=OWNER_ID,
+                is_outgoing=True,
+                origin="daemon",
+                text="daemon msg to delete",
+                timestamp=now_ts,
+                ingested_at=now_ts,
+            )
+        )
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_v110",
+                document_id=9110,
+                access_hash=-9110,
+                file_reference=b"ref-9110",
+                updated_at=now_ts,
+            )
+        )
+        await humanizer.start()
+
+        # 1. Stale-queue abort on peer message across ALL interruptible write types (excluding mark_as_read).
+        r_active = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "active bubble holding queue"}], mark_read=False, patience=0.0
+        )
+        await clock.advance(0.5)
+        r_stk = await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_v110", mark_read=False)
+        r_rxn = await humanizer.enqueue_send_reaction(PEER_ID, 10, "👍", mark_read=False)
+        r_edit = await humanizer.enqueue_edit_message(PEER_ID, 50, "edited text")
+        r_del = await humanizer.enqueue_delete_message(PEER_ID, 51)
+        r_read = await humanizer.enqueue_mark_as_read(PEER_ID, 10)
+
+        await _emit_peer_message(adapter, clock, PEER_ID, 101, "new peer message")
+        await clock.flush()
+
+        for jid in (r_stk.job_id, r_rxn.job_id, r_edit.job_id, r_del.job_id):
+            aborted_job = await store.get_outbound_job(jid)
+            assert aborted_job is not None and aborted_job.status == "aborted_new_message"
+            assert jid not in humanizer._job_enqueued_peer_seq
+        # mark_as_read remains queued while active job finishes, then completes normally.
+        assert [j.job_id for j in humanizer._chats[PEER_ID].queue] == [r_read.job_id]
+
+        await clock.advance_until(
+            lambda: (
+                len(client.sent_messages) == 1
+                and humanizer._chats[PEER_ID].active_job is None
+                and not humanizer._chats[PEER_ID].queue
+            ),
+            max_time=15.0,
+        )
+        assert (await store.get_outbound_job(r_active.job_id)).status == "sent"  # type: ignore[union-attr]
+        assert (await store.get_outbound_job(r_read.job_id)).status == "completed"  # type: ignore[union-attr]
+        assert client.sent_files == []
+        assert client.reaction_calls == []
+        assert client.edited_messages == []
+        assert client.deleted_messages == []
+
+        # 2. Pre-start _execute_job dequeue guard aborts all interruptible write types (excluding mark_as_read).
+        for enqueue_coro in (
+            humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_v110", mark_read=False),
+            humanizer.enqueue_send_reaction(PEER_ID, 10, "🔥", mark_read=False),
+            humanizer.enqueue_edit_message(PEER_ID, 50, "edited again"),
+            humanizer.enqueue_delete_message(PEER_ID, 51),
+        ):
+            r_guard = await enqueue_coro
+            humanizer._chats[PEER_ID].record_peer_message()
+            await clock.advance_until(
+                lambda: (
+                    humanizer._chats[PEER_ID].active_job is None
+                    and not humanizer._chats[PEER_ID].queue
+                ),
+                max_time=5.0,
+            )
+            j_guard = await store.get_outbound_job(r_guard.job_id)
+            assert j_guard is not None and j_guard.status == "aborted_new_message"
+        assert client.sent_files == []
+        assert client.reaction_calls == []
+        assert client.edited_messages == []
+        assert client.deleted_messages == []
+
+        # mark_as_read survives peer_msg_seq advancing before start.
+        r_read2 = await humanizer.enqueue_mark_as_read(PEER_ID, 101)
+        humanizer._chats[PEER_ID].record_peer_message()
+        await clock.advance_until(
+            lambda: (
+                humanizer._chats[PEER_ID].active_job is None
+                and not humanizer._chats[PEER_ID].queue
+            ),
+            max_time=5.0,
+        )
+        assert (await store.get_outbound_job(r_read2.job_id)).status == "completed"  # type: ignore[union-attr]
+
+        # 3. Trailing-queue drain when active job exits with aborted_new_message (including jobs enqueued
+        #    during active execution that would otherwise survive an earlier peer_msg_seq).
+        humanizer.settings = humanizer.settings.model_copy(update={"default_typing_patience": 1.0})
+        r_head = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "draft that will abort"}], mark_read=False, patience=1.0
+        )
+        await clock.advance(0.5)
+        # Queue trailing writes + a mark_as_read behind the active job, then simulate active job aborting
+        # on an incoming peer message before queued items were popped.
+        r_trail_stk = await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_v110", mark_read=False)
+        r_trail_rxn = await humanizer.enqueue_send_reaction(PEER_ID, 101, "👍", mark_read=False)
+        r_trail_read = await humanizer.enqueue_mark_as_read(PEER_ID, 101)
+        # Advance peer_msg_seq directly and set peer_msg_event (as if an active wait woke on peer msg
+        # and aborted active job while trailing jobs were queued with same/newer seq).
+        state = humanizer._chats[PEER_ID]
+        for jid in (r_trail_stk.job_id, r_trail_rxn.job_id):
+            humanizer._job_enqueued_peer_seq[jid] = state.peer_msg_seq + 1
+        state.record_peer_message()
+        await clock.advance_until(
+            lambda: state.active_job is None and not state.queue and not state.in_chat,
+            max_time=10.0,
+        )
+        await clock.flush()
+
+        assert (await store.get_outbound_job(r_head.job_id)).status == "aborted_new_message"  # type: ignore[union-attr]
+        assert (await store.get_outbound_job(r_trail_stk.job_id)).status == "aborted_new_message"  # type: ignore[union-attr]
+        assert (await store.get_outbound_job(r_trail_rxn.job_id)).status == "aborted_new_message"  # type: ignore[union-attr]
+        assert (await store.get_outbound_job(r_trail_read.job_id)).status == "completed"  # type: ignore[union-attr]
+        assert r_trail_stk.job_id not in humanizer._job_enqueued_peer_seq
+        assert r_trail_rxn.job_id not in humanizer._job_enqueued_peer_seq
+        assert client.sent_files == []
+        assert client.reaction_calls == []
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_v110_sticker_reaction_and_inter_job_motor_cadence() -> None:
+    """Cadence Protocol v1.10: choosing_sticker telemetry/commit-window/cancel, reaction pause, and inter-job beat."""
+    clock, client, store, adapter, humanizer = await _build_stack(
+        rng=ScriptedRandom(uniform_midpoint=True),
+        default_typing_patience=1.0,
+    )
+    events: list[DaemonActivityWebhookPayload] = []
+    humanizer.on_daemon_activity(events.append)
+    try:
+        now_ts = int(clock.wall_time())
+        await _seed_contact(
+            store, clock, PEER_ID, read_inbox_max_id=0, unread_texts=[(10, "x" * 100)]
+        )
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_v110",
+                document_id=9110,
+                access_hash=-9110,
+                file_reference=b"ref-9110",
+                updated_at=now_ts,
+            )
+        )
+        await humanizer.start()
+
+        # 1. send_sticker with unread_chars > 0 + peer typing -> reading_pause -> yielding_to_peer_typing -> choosing_sticker -> sent
+        adapter.ephemeral.mark_typing(PEER_ID)
+        r_stk = await humanizer.enqueue_send_sticker(PEER_ID, "tg_doc_v110", mark_read=True)
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "reading_pause"
+        )
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).daemon_typing is False
+
+        while humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "reading_pause":
+            adapter.ephemeral.mark_typing(PEER_ID)
+            await clock.advance(1.0)
+        assert humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "yielding_to_peer_typing"
+        adapter.ephemeral.clear_typing(PEER_ID)
+
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "choosing_sticker"
+        )
+        t_choose = humanizer.get_daemon_chat_telemetry(PEER_ID)
+        assert t_choose.daemon_in_chat is True
+        assert t_choose.daemon_typing is False
+        assert client.typing_events == [("SendMessageChooseStickerAction", PEER_ID, client.typing_events[0][2])]
+
+        await clock.advance_until(lambda: len(client.sent_files) == 1, max_time=10.0)
+        await clock.flush()
+        assert (await store.get_outbound_job(r_stk.job_id)).status == "sent"  # type: ignore[union-attr]
+        # Normal sticker delivery clears status automatically without SendMessageCancelAction.
+        assert [ev[0] for ev in client.typing_events] == ["SendMessageChooseStickerAction"]
+
+        # 2. send_sticker with unread_chars == 0 skips reading_pause and protects 0.75s motor-commit window.
+        events.clear()
+        client.typing_events.clear()
+        r_commit = await humanizer.enqueue_send_sticker(
+            PEER_ID, "tg_doc_v110", mark_read=False, patience=1.0
+        )
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "choosing_sticker"
+        )
+        assert all(e.motor_phase != "reading_pause" for e in events)
+        # Advance 1.5s into 2.0s choosing_sticker (inside final 0.75s motor-commit window) -> peer message does NOT abort!
+        await clock.advance(1.5)
+        await _emit_peer_message(adapter, clock, PEER_ID, 201, "late interjection")
+        await clock.advance_until(lambda: len(client.sent_files) == 2, max_time=5.0)
+        assert (await store.get_outbound_job(r_commit.job_id)).status == "sent"  # type: ignore[union-attr]
+
+        # 3. Abort BEFORE motor-commit window during choosing_sticker emits SendMessageCancelAction.
+        client.typing_events.clear()
+        r_abort_stk = await humanizer.enqueue_send_sticker(
+            PEER_ID, "tg_doc_v110", mark_read=True, patience=1.0
+        )
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "choosing_sticker"
+        )
+        await clock.advance(0.2)  # Before final 0.75s commit window
+        await _emit_peer_message(adapter, clock, PEER_ID, 202, "wait!")
+        await clock.flush()
+        assert (await store.get_outbound_job(r_abort_stk.job_id)).status == "aborted_new_message"  # type: ignore[union-attr]
+        assert [ev[0] for ev in client.typing_events] == [
+            "SendMessageChooseStickerAction",
+            "cancel",
+        ]
+        assert len(client.sent_files) == 2
+
+        # 4. send_reaction: reading_pause when unread_chars > 0 + tap beat; skipped when unread_chars == 0; zero typing/sticker RPCs.
+        client.typing_events.clear()
+        await _emit_peer_message(adapter, clock, PEER_ID, 203, "unread text")
+        react_start = clock.now_mono
+        r_rxn_unread = await humanizer.enqueue_send_reaction(PEER_ID, 203, "🔥", mark_read=True)
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "reading_pause"
+        )
+        await clock.advance_until(lambda: len(client.reaction_calls) == 1, max_time=10.0)
+        rxn_unread_elapsed = client.reaction_calls[0]["mono"] - react_start
+        expected_read = compute_reading_pause(len("unread text"), ScriptedRandom(uniform_midpoint=True))
+        expected_tap = (REACTION_PAUSE_MIN_SEC + REACTION_PAUSE_MAX_SEC) / 2.0
+        assert rxn_unread_elapsed == pytest.approx(expected_read + expected_tap, abs=0.1)
+        assert (await store.get_outbound_job(r_rxn_unread.job_id)).status == "completed"  # type: ignore[union-attr]
+
+        react_read_start = clock.now_mono
+        r_rxn_read = await humanizer.enqueue_send_reaction(PEER_ID, 203, "👍", mark_read=False)
+        await clock.advance_until(lambda: len(client.reaction_calls) == 2, max_time=5.0)
+        assert (client.reaction_calls[1]["mono"] - react_read_start) == pytest.approx(
+            expected_tap, abs=0.1
+        )
+        assert (await store.get_outbound_job(r_rxn_read.job_id)).status == "completed"  # type: ignore[union-attr]
+        assert client.typing_events == []
+
+        # 5. Inter-job beat is interruptible between batched writes and flushes reactive ack + closes in_chat.
+        r_batch_1 = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "ok"}], mark_read=True, patience=1.0, offline_delay_sec=2.0
+        )
+        r_batch_2 = await humanizer.enqueue_send_sticker(
+            PEER_ID, "tg_doc_v110", mark_read=False, patience=1.0
+        )
+        await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
+        # Now inside the 0.8s inter-job beat before send_sticker starts!
+        assert humanizer._chats[PEER_ID].in_chat is True
+        assert humanizer._chats[PEER_ID].active_job is None
+        assert len(humanizer._chats[PEER_ID].queue) == 1
+        await clock.advance(0.2)
+        await _emit_peer_message(adapter, clock, PEER_ID, 204, "stop before sticker")
+        await clock.advance(0.4)  # Allows reactive read ack (0.1-0.3s) & close_in_chat
+        assert (await store.get_outbound_job(r_batch_1.job_id)).status == "sent"  # type: ignore[union-attr]
+        assert (await store.get_outbound_job(r_batch_2.job_id)).status == "aborted_new_message"  # type: ignore[union-attr]
+        assert humanizer._chats[PEER_ID].in_chat is False
+        assert any(cid == PEER_ID and mid == 204 for cid, mid, _ in client.read_acks)
+        assert len(client.sent_files) == 2
+
+        # 6. early_read_before_llm preservation: back-to-back mark_as_read -> send_message has ZERO inter-job beat.
+        await _emit_peer_message(adapter, clock, PEER_ID, 205, "fresh question")
+        await humanizer.enqueue_mark_as_read(PEER_ID, 205, hold_in_chat_sec=10.0)
+        t_seq_start = clock.now_mono
+        await humanizer.enqueue_send_message(PEER_ID, [{"text": "ок"}], mark_read=False)
+        await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=5.0)
+        # 0.6s typing only (no 0.8s inter-job beat after mark_as_read!).
+        assert (client.sent_messages[1]["mono"] - t_seq_start) == pytest.approx(0.6, abs=0.1)
     finally:
         await humanizer.close()
         await adapter.close()
