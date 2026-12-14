@@ -59,6 +59,7 @@ from tg_cadence.models import (
     OutboundJobRecord,
     PacingHistoryResponse,
     PatienceFloat,
+    PositiveFiniteFloat,
     ReadChatResponse,
     SearchChatHistoryResponse,
     SendHumanMessageResponse,
@@ -715,6 +716,8 @@ class _McpServiceContext:
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
         typing_credit_sec: float | None = None,
+        reading_pause_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         claims = get_current_claims()
         owner_id = self._owner_id()
@@ -731,6 +734,8 @@ class _McpServiceContext:
                 hold_in_chat_sec=hold_in_chat_sec,
                 offline_delay_sec=offline_delay_sec,
                 typing_credit_sec=typing_credit_sec,
+                reading_pause_sec=reading_pause_sec,
+                media_ingestion_speed=media_ingestion_speed,
             )
         except (
             TokenAuthError,
@@ -751,6 +756,7 @@ class _McpServiceContext:
         offline_delay_sec: float | None = None,
         start_typing: bool = False,
         typing_delay_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         claims = get_current_claims()
         owner_id = self._owner_id()
@@ -766,6 +772,7 @@ class _McpServiceContext:
                 offline_delay_sec=offline_delay_sec,
                 start_typing=start_typing,
                 typing_delay_sec=typing_delay_sec,
+                media_ingestion_speed=media_ingestion_speed,
             )
         except (
             TokenAuthError,
@@ -843,6 +850,8 @@ class _McpServiceContext:
         patience: float | None = None,
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
+        reading_pause_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         claims = get_current_claims()
         owner_id = self._owner_id()
@@ -859,6 +868,8 @@ class _McpServiceContext:
                 patience=patience,
                 hold_in_chat_sec=hold_in_chat_sec,
                 offline_delay_sec=offline_delay_sec,
+                reading_pause_sec=reading_pause_sec,
+                media_ingestion_speed=media_ingestion_speed,
             )
         except (
             TokenAuthError,
@@ -880,6 +891,8 @@ class _McpServiceContext:
         patience: float | None = None,
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
+        reading_pause_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         claims = get_current_claims()
         owner_id = self._owner_id()
@@ -896,6 +909,8 @@ class _McpServiceContext:
                 patience=patience,
                 hold_in_chat_sec=hold_in_chat_sec,
                 offline_delay_sec=offline_delay_sec,
+                reading_pause_sec=reading_pause_sec,
+                media_ingestion_speed=media_ingestion_speed,
             )
         except (
             TokenAuthError,
@@ -1566,6 +1581,8 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
         typing_credit_sec: NonNegativeFiniteFloat | None = None,
+        reading_pause_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue a humanized single- or multi-bubble outbound message (requires rw/control mode)."""
         target_chat_id = service.authorize_multi_chat(chat_id)
@@ -1577,6 +1594,8 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
             typing_credit_sec=typing_credit_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
@@ -1587,6 +1606,7 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
         start_typing: bool = False,
         typing_delay_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue an explicit humanized read acknowledgement up to up_to_msg_id (requires rw/control mode)."""
         target_chat_id = service.authorize_multi_chat(chat_id)
@@ -1597,6 +1617,7 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
             offline_delay_sec=offline_delay_sec,
             start_typing=start_typing,
             typing_delay_sec=typing_delay_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
@@ -1634,6 +1655,8 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
         patience: PatienceFloat | None = None,
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
+        reading_pause_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue a humanized reaction (or clear when emoji is None/empty) on msg_id (requires rw/control mode)."""
         target_chat_id = service.authorize_multi_chat(chat_id)
@@ -1645,6 +1668,8 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
             patience=patience,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
@@ -1656,6 +1681,8 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
         patience: PatienceFloat | None = None,
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
+        reading_pause_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue a humanized sticker send with zero typing delay (requires rw/control mode)."""
         target_chat_id = service.authorize_multi_chat(chat_id)
@@ -1667,6 +1694,8 @@ def _register_multi_chat_write_tools(server: MCPServer, service: _McpServiceCont
             patience=patience,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
@@ -1783,6 +1812,8 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
         typing_credit_sec: NonNegativeFiniteFloat | None = None,
+        reading_pause_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue a humanized outbound message for the token-bound dialog (requires rw/control mode)."""
         bound_chat_id = service.bind_dialog_chat()
@@ -1794,6 +1825,8 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
             typing_credit_sec=typing_credit_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
@@ -1803,6 +1836,7 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
         start_typing: bool = False,
         typing_delay_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue an explicit humanized read acknowledgement for the token-bound dialog (requires rw/control mode)."""
         bound_chat_id = service.bind_dialog_chat()
@@ -1813,6 +1847,7 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
             offline_delay_sec=offline_delay_sec,
             start_typing=start_typing,
             typing_delay_sec=typing_delay_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
@@ -1847,6 +1882,8 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
         patience: PatienceFloat | None = None,
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
+        reading_pause_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue a humanized reaction (or clear when emoji is None/empty) for the token-bound dialog (requires rw/control mode)."""
         bound_chat_id = service.bind_dialog_chat()
@@ -1858,6 +1895,8 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
             patience=patience,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))
@@ -1868,6 +1907,8 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
         patience: PatienceFloat | None = None,
         hold_in_chat_sec: NonNegativeFiniteFloat | None = None,
         offline_delay_sec: NonNegativeFiniteFloat | None = None,
+        reading_pause_sec: NonNegativeFiniteFloat | None = None,
+        media_ingestion_speed: PositiveFiniteFloat | None = None,
     ) -> OutboundJobQueuedResponse:
         """Enqueue a humanized sticker send with zero typing delay for the token-bound dialog (requires rw/control mode)."""
         bound_chat_id = service.bind_dialog_chat()
@@ -1879,6 +1920,8 @@ def _register_dialog_tools(server: MCPServer, service: _McpServiceContext) -> No
             patience=patience,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False))

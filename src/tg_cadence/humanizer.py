@@ -18,7 +18,11 @@ from typing import Any, Literal
 
 from telethon import errors
 from telethon.tl.functions.account import UpdateStatusRequest
-from telethon.tl.functions.messages import SendReactionRequest, SetTypingRequest
+from telethon.tl.functions.messages import (
+    ReadMessageContentsRequest,
+    SendReactionRequest,
+    SetTypingRequest,
+)
 from telethon.tl.types import (
     ReactionEmoji,
     SendMessageCancelAction,
@@ -52,6 +56,7 @@ from tg_cadence.tg_client import MAX_FLOOD_WAIT_RETRIES, TelegramAdapter
 __all__ = [
     "CONSECUTIVE_ABORT_DECAY_BASE",
     "CONSECUTIVE_ABORT_RESET_SEC",
+    "DEFAULT_MEDIA_INGESTION_SPEED",
     "DELETE_PAUSE_MAX_SEC",
     "DELETE_PAUSE_MIN_SEC",
     "DaemonChatTelemetry",
@@ -73,6 +78,10 @@ __all__ = [
     "INTER_JOB_PAUSE_MIN_SEC",
     "JobContext",
     "JobHandler",
+    "LISTEN_COOLDOWN_JITTER_MAX_SEC",
+    "LISTEN_COOLDOWN_JITTER_MIN_SEC",
+    "LISTEN_TAP_PLAY_MAX_SEC",
+    "LISTEN_TAP_PLAY_MIN_SEC",
     "MAX_HOLD_IN_CHAT_SEC",
     "MOTOR_COMMIT_WINDOW_SEC",
     "OFFLINE_TEARDOWN_MAX_SEC",
@@ -177,6 +186,13 @@ REACTION_PAUSE_MAX_SEC = 1.2
 INTER_JOB_PAUSE_MIN_SEC = 0.4
 INTER_JOB_PAUSE_MAX_SEC = 1.2
 
+# Cadence Protocol v1.11: Connector-native async listen-receipt timing bounds.
+DEFAULT_MEDIA_INGESTION_SPEED = 1.25
+LISTEN_TAP_PLAY_MIN_SEC = 0.6
+LISTEN_TAP_PLAY_MAX_SEC = 1.4
+LISTEN_COOLDOWN_JITTER_MIN_SEC = 0.2
+LISTEN_COOLDOWN_JITTER_MAX_SEC = 0.6
+
 CONSECUTIVE_ABORT_DECAY_BASE = 0.7
 CONSECUTIVE_ABORT_RESET_SEC = 120.0
 IN_JOB_WAIT_DECAY_WINDOW_SEC = 24.0
@@ -228,6 +244,15 @@ def _validate_non_negative_sec(value: Any, name: str) -> float:
     numeric = float(value)
     if not math.isfinite(numeric) or numeric < 0.0:
         raise ValueError(f"{name} must be a finite non-negative number")
+    return numeric
+
+
+def _validate_positive_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number")
     return numeric
 
 
@@ -381,6 +406,10 @@ class _ChatWorkerState:
     latest_in_chat_peer_msg_id: int | None = None
     reactive_ack_task: asyncio.Task[None] | None = None
     reactive_ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    media_ingestion_speed: float = DEFAULT_MEDIA_INGESTION_SPEED
+    listen_receipt_queue: deque[tuple[int, float]] = field(default_factory=deque)
+    listen_receipt_enqueued_ids: set[int] = field(default_factory=set)
+    listen_receipt_task: asyncio.Task[None] | None = None
     hold_task: asyncio.Task[None] | None = None
     hold_deadline_mono: float | None = None
     hold_seq: int = 0
@@ -439,6 +468,8 @@ class _JobPresenceOptions:
     start_typing: bool = False
     typing_delay_sec: float | None = None
     typing_credit_sec: float | None = None
+    reading_pause_sec: float | None = None
+    media_ingestion_speed: float | None = None
 
 
 class JobContext:
@@ -458,6 +489,7 @@ class JobContext:
         consecutive_peer_aborts: int,
         hold_in_chat_sec: float | None = None,
         typing_credit_sec: float | None = None,
+        reading_pause_sec: float | None = None,
     ) -> None:
         self.humanizer = humanizer
         self._state = state
@@ -470,6 +502,7 @@ class JobContext:
         self.consecutive_peer_aborts = consecutive_peer_aborts
         self.hold_in_chat_sec: float | None = hold_in_chat_sec
         self.typing_credit_sec: float | None = typing_credit_sec
+        self.reading_pause_sec: float | None = reading_pause_sec
 
         self.sent_msg_ids: list[int] = list(job.sent_msg_ids)
         self.elapsed_wait_sec: float = 0.0
@@ -735,10 +768,15 @@ class JobContext:
             )
 
     async def maybe_reading_pause(self) -> None:
-        """Apply length-scaled reading pause when unread_chars > 0 at job entry (ADR 0005 §2, Cadence Protocol v1.10)."""
-        if self.unread_chars <= 0:
-            return
-        reading_pause = compute_reading_pause(self.unread_chars, self.rng)
+        """Apply Envoy-supplied reading_pause_sec or legacy length-scaled fallback when unread_chars > 0 (ADR 0005 §2, Cadence Protocol v1.11)."""
+        if self.reading_pause_sec is not None:
+            if self.reading_pause_sec <= 0.0:
+                return
+            reading_pause = self.reading_pause_sec
+        else:
+            if self.unread_chars <= 0:
+                return
+            reading_pause = compute_reading_pause(self.unread_chars, self.rng)
         self._state.active_motor_phase = "reading_pause"
         self.humanizer._notify_activity(self._state)
         try:
@@ -838,6 +876,7 @@ class JobContext:
 
         # ADR 0004 §1: pre-register daemon read-ack marker BEFORE the RPC so fast UpdateReadHistoryInbox
         # callbacks can never misclassify the daemon's own read receipt as a manual human takeover.
+        prev_read_max_id = self.contact.read_inbox_max_id
         self._state.in_non_cancellable_rpc = True
         try:
             self.humanizer.adapter.record_daemon_read_ack(self.chat_id, target_max_id)
@@ -854,9 +893,21 @@ class JobContext:
             )
             if updated_contact is not None:
                 self.contact = updated_contact
-            return True
         finally:
             self._state.in_non_cancellable_rpc = False
+
+        if (
+            self._state.in_chat
+            and not self.humanizer._closing
+            and self._state.hard_interrupt_status is None
+        ):
+            playable = await self.humanizer.store.list_playable_media_in_range(
+                self.chat_id,
+                after_msg_id=prev_read_max_id,
+                up_to_msg_id=target_max_id,
+            )
+            self.humanizer._enqueue_listen_receipts(self._state, playable)
+        return True
 
     async def send_text_bubble(
         self,
@@ -1511,8 +1562,10 @@ class Humanizer:
         was_in_chat = state.in_chat
         state.in_chat_mark_read = False
         state.in_chat = False
+        state.media_ingestion_speed = DEFAULT_MEDIA_INGESTION_SPEED
         if was_in_chat:
             state.last_in_chat_at = self._now_ts()
+        await self._cancel_listen_receipt_task(state)
         await self._cancel_pre_send_typing(state, send_cancel_action=True, notify=False)
         await self._cancel_hold_task(state)
         await self._cancel_reactive_ack_task(state, clear_pending=True)
@@ -1754,6 +1807,8 @@ class Humanizer:
         start_typing: bool = False,
         typing_delay_sec: float | None = None,
         typing_credit_sec: float | None = None,
+        reading_pause_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         """Validate write firewall, persist a queued outbound_jobs row, and schedule on chat FIFO."""
         self._require_started()
@@ -1788,6 +1843,16 @@ class Humanizer:
                 _validate_non_negative_sec(typing_credit_sec, "typing_credit_sec"),
                 MAX_TYPING_CREDIT_SEC,
             )
+        validated_reading_pause: float | None = None
+        if reading_pause_sec is not None:
+            validated_reading_pause = _validate_non_negative_sec(
+                reading_pause_sec, "reading_pause_sec"
+            )
+        validated_media_speed: float | None = None
+        if media_ingestion_speed is not None:
+            validated_media_speed = _validate_positive_finite_float(
+                media_ingestion_speed, "media_ingestion_speed"
+            )
         if up_to_msg_id is not None:
             up_to_msg_id = _validate_int(up_to_msg_id, "up_to_msg_id")
             if up_to_msg_id <= 0:
@@ -1821,6 +1886,8 @@ class Humanizer:
             or start_typing
             or validated_typing_delay is not None
             or validated_typing_credit is not None
+            or validated_reading_pause is not None
+            or validated_media_speed is not None
         ):
             self._job_presence_opts[job.job_id] = _JobPresenceOptions(
                 hold_in_chat_sec=validated_hold,
@@ -1828,6 +1895,8 @@ class Humanizer:
                 start_typing=start_typing,
                 typing_delay_sec=validated_typing_delay,
                 typing_credit_sec=validated_typing_credit,
+                reading_pause_sec=validated_reading_pause,
+                media_ingestion_speed=validated_media_speed,
             )
 
         state = self._get_or_create_chat(chat_id)
@@ -1859,6 +1928,8 @@ class Humanizer:
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
         typing_credit_sec: float | None = None,
+        reading_pause_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         """Validate and enqueue a humanized send_message job with structured per-bubble quote-replies (Cadence Protocol v1.6)."""
         normalized_bubbles = normalize_bubbles(bubbles)
@@ -1871,6 +1942,8 @@ class Humanizer:
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
             typing_credit_sec=typing_credit_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     async def enqueue_mark_as_read(
@@ -1882,6 +1955,7 @@ class Humanizer:
         offline_delay_sec: float | None = None,
         start_typing: bool = False,
         typing_delay_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         """Validate and enqueue a humanized mark_as_read job."""
         validated_id = _validate_int(up_to_msg_id, "up_to_msg_id")
@@ -1896,6 +1970,7 @@ class Humanizer:
             offline_delay_sec=offline_delay_sec,
             start_typing=start_typing,
             typing_delay_sec=typing_delay_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     async def enqueue_edit_message(
@@ -1947,6 +2022,8 @@ class Humanizer:
         patience: float | None = None,
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
+        reading_pause_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         """Validate and enqueue a humanized send_reaction job (set or clear reaction)."""
         validated_msg_id = _validate_int(msg_id, "msg_id")
@@ -1967,6 +2044,8 @@ class Humanizer:
             patience=patience,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     async def enqueue_send_sticker(
@@ -1979,6 +2058,8 @@ class Humanizer:
         patience: float | None = None,
         hold_in_chat_sec: float | None = None,
         offline_delay_sec: float | None = None,
+        reading_pause_sec: float | None = None,
+        media_ingestion_speed: float | None = None,
     ) -> OutboundJobQueuedResponse:
         """Validate sticker presence and write firewall, then enqueue a humanized send_sticker job (Cadence Protocol v1.8 / v1.10)."""
         self._require_started()
@@ -2000,6 +2081,10 @@ class Humanizer:
             _validate_non_negative_sec(hold_in_chat_sec, "hold_in_chat_sec")
         if offline_delay_sec is not None:
             _validate_non_negative_sec(offline_delay_sec, "offline_delay_sec")
+        if reading_pause_sec is not None:
+            _validate_non_negative_sec(reading_pause_sec, "reading_pause_sec")
+        if media_ingestion_speed is not None:
+            _validate_positive_finite_float(media_ingestion_speed, "media_ingestion_speed")
 
         await self.check_write_policy(chat_id)
         sticker = await self.store.get_sticker(cleaned_sticker_id)
@@ -2018,6 +2103,8 @@ class Humanizer:
             patience=patience,
             hold_in_chat_sec=hold_in_chat_sec,
             offline_delay_sec=offline_delay_sec,
+            reading_pause_sec=reading_pause_sec,
+            media_ingestion_speed=media_ingestion_speed,
         )
 
     async def leave_chat(
@@ -2157,6 +2244,8 @@ class Humanizer:
         had_viewport = (
             state.in_chat or state.hold_task is not None or chat_id in self.open_chats
         )
+        # Cadence Protocol v1.11: cancel pending async listen receipts immediately on takeover or cancel.
+        await self._cancel_listen_receipt_task(state)
         drained = await self._drain_queued_jobs(state, status=status, error=error)
         cancelled_count = len(drained)
         active_job = state.active_job
@@ -2624,6 +2713,8 @@ class Humanizer:
         start_typing = presence_opts.start_typing
         typing_delay_sec = presence_opts.typing_delay_sec
         typing_credit_sec = presence_opts.typing_credit_sec
+        reading_pause_sec = presence_opts.reading_pause_sec
+        media_ingestion_speed = presence_opts.media_ingestion_speed
 
         final_status: OutboundJobStatus = "failed"
         final_error: str | None = None
@@ -2647,10 +2738,15 @@ class Humanizer:
                 ):
                     raise _JobAborted("aborted_new_message")
 
-                # Hand off seamlessly to send_message without cancel flicker; cancel pre-send typing for other jobs.
+                # Hand off seamlessly to send_message without cancel flicker unless an explicit reading pause delays typing;
+                # cancel pre-send typing for other job types or when reading_pause_sec > 0 (Cadence Protocol v1.11).
+                should_cancel_pre_typing = (
+                    job.job_type != "send_message"
+                    or (reading_pause_sec is not None and reading_pause_sec > 0.0)
+                )
                 await self._cancel_pre_send_typing(
                     state,
-                    send_cancel_action=(job.job_type != "send_message"),
+                    send_cancel_action=should_cancel_pre_typing,
                     notify=False,
                 )
                 # Cancel any prior idle post-job hold timer for this chat so it cannot close in_chat mid-job.
@@ -2678,6 +2774,8 @@ class Humanizer:
                 ):
                     raise _JobAborted("aborted_new_message")
                 policy_passed = True
+                if media_ingestion_speed is not None:
+                    state.media_ingestion_speed = media_ingestion_speed
             except _JobAborted as aborted:
                 final_status = aborted.status
                 final_error = aborted.error
@@ -2736,6 +2834,7 @@ class Humanizer:
                 consecutive_peer_aborts=self._effective_consecutive_peer_aborts(state),
                 hold_in_chat_sec=hold_in_chat_sec,
                 typing_credit_sec=typing_credit_sec,
+                reading_pause_sec=reading_pause_sec,
             )
             state.active_ctx = ctx
 
@@ -3168,6 +3267,7 @@ class Humanizer:
                 or state.hard_interrupt_status is not None
             ):
                 return False
+            prev_read_max_id = contact.read_inbox_max_id
             state.in_non_cancellable_rpc = True
             try:
                 self.adapter.record_daemon_read_ack(state.chat_id, target_max_id)
@@ -3184,9 +3284,21 @@ class Humanizer:
                 )
                 if updated_contact is not None and state.active_ctx is not None:
                     state.active_ctx.contact = updated_contact
-                return True
             finally:
                 state.in_non_cancellable_rpc = False
+
+            if (
+                not self._closing
+                and state.in_chat
+                and state.hard_interrupt_status is None
+            ):
+                playable = await self.store.list_playable_media_in_range(
+                    state.chat_id,
+                    after_msg_id=prev_read_max_id,
+                    up_to_msg_id=target_max_id,
+                )
+                self._enqueue_listen_receipts(state, playable)
+            return True
 
     async def _flush_reactive_read_ack(self, state: _ChatWorkerState) -> None:
         """Flush any unacknowledged live-viewport peer messages before closing in_chat."""
@@ -3211,6 +3323,119 @@ class Humanizer:
                     target_id,
                     exc,
                 )
+
+    def _enqueue_listen_receipts(
+        self,
+        state: _ChatWorkerState,
+        items: Sequence[tuple[int, float]],
+    ) -> None:
+        """Schedule sequential async ReadMessageContents receipts for newly read voice/video_note messages (Cadence Protocol v1.11)."""
+        if (
+            not items
+            or self._closing
+            or not state.in_chat
+            or state.hard_interrupt_status is not None
+        ):
+            return
+        added = False
+        for msg_id, duration_sec in items:
+            if msg_id <= 0 or msg_id in state.listen_receipt_enqueued_ids:
+                continue
+            state.listen_receipt_enqueued_ids.add(msg_id)
+            state.listen_receipt_queue.append((msg_id, max(0.0, float(duration_sec))))
+            added = True
+        if added and (state.listen_receipt_task is None or state.listen_receipt_task.done()):
+            state.listen_receipt_task = asyncio.create_task(self._run_listen_receipt_loop(state))
+
+    async def _cancel_listen_receipt_task(self, state: _ChatWorkerState) -> None:
+        """Immediately cancel and clear any pending listen-receipt tasks for chat_id (Cadence Protocol v1.11)."""
+        state.listen_receipt_queue.clear()
+        state.listen_receipt_enqueued_ids.clear()
+        task = state.listen_receipt_task
+        state.listen_receipt_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def _run_listen_receipt_loop(self, state: _ChatWorkerState) -> None:
+        """Execute sequential per-chat ReadMessageContentsRequest playback with tap-play jitter and cooldown."""
+        current = asyncio.current_task()
+        first_item = True
+        try:
+            while (
+                not self._closing
+                and state.in_chat
+                and state.hard_interrupt_status is None
+                and state.listen_receipt_queue
+            ):
+                msg_id, duration_sec = state.listen_receipt_queue.popleft()
+                speed = (
+                    state.media_ingestion_speed
+                    if state.media_ingestion_speed > 0.0
+                    else DEFAULT_MEDIA_INGESTION_SPEED
+                )
+                if first_item:
+                    first_item = False
+                    tap_jitter = (
+                        self._rng.uniform(LISTEN_TAP_PLAY_MIN_SEC, LISTEN_TAP_PLAY_MAX_SEC)
+                        / speed
+                    )
+                    if tap_jitter > 0.0:
+                        await self._sleep(tap_jitter)
+                    if (
+                        self._closing
+                        or not state.in_chat
+                        or state.hard_interrupt_status is not None
+                    ):
+                        return
+                    speed = (
+                        state.media_ingestion_speed
+                        if state.media_ingestion_speed > 0.0
+                        else DEFAULT_MEDIA_INGESTION_SPEED
+                    )
+
+                try:
+                    await self._call_mtproto(
+                        state.chat_id,
+                        self.adapter.client,
+                        ReadMessageContentsRequest(id=[msg_id]),
+                    )
+                except (OutboundExecutionError, errors.RPCError, RuntimeError, OSError) as exc:
+                    logger.warning(
+                        "Async listen receipt (ReadMessageContents) failed for chat_id=%s msg_id=%s: %s",
+                        state.chat_id,
+                        msg_id,
+                        exc,
+                    )
+                    return
+
+                if (
+                    self._closing
+                    or not state.in_chat
+                    or state.hard_interrupt_status is not None
+                ):
+                    return
+
+                speed = (
+                    state.media_ingestion_speed
+                    if state.media_ingestion_speed > 0.0
+                    else DEFAULT_MEDIA_INGESTION_SPEED
+                )
+                if state.listen_receipt_queue or duration_sec > 0.0:
+                    cooldown = (max(0.0, duration_sec) / speed) + self._rng.uniform(
+                        LISTEN_COOLDOWN_JITTER_MIN_SEC,
+                        LISTEN_COOLDOWN_JITTER_MAX_SEC,
+                    )
+                    if cooldown > 0.0:
+                        await self._sleep(cooldown)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if state.listen_receipt_task is current:
+                state.listen_receipt_task = None
 
     async def _call_mtproto(
         self,
