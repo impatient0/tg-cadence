@@ -16,11 +16,16 @@ from typing import Any
 import httpx
 import httpx2
 import pytest
+from pydantic import TypeAdapter, ValidationError
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from telethon.tl import types
 from telethon.tl.functions.account import UpdateStatusRequest
-from telethon.tl.functions.messages import SendReactionRequest, SetTypingRequest
+from telethon.tl.functions.messages import (
+    ReadMessageContentsRequest,
+    SendReactionRequest,
+    SetTypingRequest,
+)
 
 from _clock import VirtualClock
 from tg_cadence import cli
@@ -34,8 +39,10 @@ from tg_cadence.models import (
     MediaMetadata,
     MessageReaction,
     MessageRecord,
+    NonNegativeFiniteFloat,
     OutboundBubble,
     OutboundJobRecord,
+    PositiveFiniteFloat,
     StickerRecord,
 )
 from tg_cadence.tg_client import TelegramAdapter
@@ -160,6 +167,7 @@ class FakeTelethonClient:
         self.handlers: list[tuple[Any, Any]] = []
         self.get_messages_calls: list[dict[str, Any]] = []
         self.send_read_acknowledge_calls: list[Any] = []
+        self.read_contents_calls: list[list[int]] = []
         self.send_message_calls: list[dict[str, Any]] = []
         self.send_file_calls: list[dict[str, Any]] = []
         self.reaction_calls: list[dict[str, Any]] = []
@@ -253,6 +261,9 @@ class FakeTelethonClient:
                 }
             )
             return True
+        if isinstance(request, ReadMessageContentsRequest):
+            self.read_contents_calls.append(list(request.id))
+            return types.messages.AffectedMessages(pts=1, pts_count=len(request.id))
         raise AssertionError(f"Unexpected TL request: {request!r}")
 
     @contextlib.asynccontextmanager
@@ -5107,3 +5118,202 @@ async def test_mcp_ro_v19_reaction_pragmatics_and_style_profile(tmp_path: Path) 
                 sp_102 = await sess_ro.call_tool("get_style_profile", {"chat_id": 102})
                 assert not sp_102.is_error
                 assert sp_102.structured_content == {"result": None}
+
+
+@pytest.mark.asyncio
+async def test_mcp_dialog_v111_reading_pause_and_media_ingestion_speed(tmp_path: Path) -> None:
+    """Verify /mcp/dialog v1.11 validation & forwarding for reading_pause_sec and media_ingestion_speed."""
+    clock = VirtualClock()
+    settings = _make_settings(tmp_path)
+    fake_client = FakeTelethonClient()
+
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", read_inbox_max_id=0, now=1000)
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=1,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="voice",
+                    media_meta=MediaMetadata(duration_sec=2.0),
+                    timestamp=1000,
+                    ingested_at=1000,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=2,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    text="hi",
+                    timestamp=1001,
+                    ingested_at=1001,
+                ),
+            ]
+        )
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="stk_v111",
+                document_id=777,
+                access_hash=-777,
+                file_reference=b"ref",
+                updated_at=1000,
+            )
+        )
+        async with TelegramAdapter(
+            settings,
+            store,
+            client=fake_client,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        ) as adapter:
+            async with Humanizer(
+                settings,
+                store,
+                adapter,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                wall_time_fn=clock.wall_time,
+            ) as humanizer:
+                app = create_asgi_app(settings, store, adapter=adapter, humanizer=humanizer)
+                dlg_rw = mint_dialog_token(MCP_SECRET, 101, "rw")
+
+                async with app.router.lifespan_context(app):
+                    async with _open_mcp_session(app, "/mcp/dialog", dlg_rw) as sess:
+                        # 1. Invalid reading_pause_sec values are rejected as MCP tool errors (and NaN/inf at schema level).
+                        pause_adapter = TypeAdapter(NonNegativeFiniteFloat)
+                        for bad_py in (-0.5, float("nan"), float("inf"), float("-inf"), True):
+                            with pytest.raises(ValidationError):
+                                pause_adapter.validate_python(bad_py)
+                        for bad_pause in (-0.5, "nan", "inf", True):
+                            for tool_name, base_args in (
+                                ("send_message", {"bubbles": [{"text": "yo"}]}),
+                                ("send_reaction", {"msg_id": 2, "emoji": "👍"}),
+                                ("send_sticker", {"sticker_id": "stk_v111"}),
+                            ):
+                                err = await sess.call_tool(
+                                    tool_name, {**base_args, "reading_pause_sec": bad_pause}
+                                )
+                                assert err.is_error
+
+                        # 2. Invalid media_ingestion_speed values are rejected as MCP tool errors (and NaN/inf at schema level).
+                        speed_adapter = TypeAdapter(PositiveFiniteFloat)
+                        for bad_py in (0.0, -1.5, float("nan"), float("inf"), float("-inf"), True):
+                            with pytest.raises(ValidationError):
+                                speed_adapter.validate_python(bad_py)
+                        for bad_speed in (0.0, -1.5, "nan", "inf", True):
+                            for tool_name, base_args in (
+                                ("mark_as_read", {"up_to_msg_id": 2}),
+                                ("send_message", {"bubbles": [{"text": "yo"}]}),
+                                ("send_reaction", {"msg_id": 2, "emoji": "👍"}),
+                                ("send_sticker", {"sticker_id": "stk_v111"}),
+                            ):
+                                err = await sess.call_tool(
+                                    tool_name, {**base_args, "media_ingestion_speed": bad_speed}
+                                )
+                                assert err.is_error
+
+                        # 3. Valid mark_as_read with media_ingestion_speed triggers async ReadMessageContentsRequest while held open.
+                        res_read = await sess.call_tool(
+                            "mark_as_read",
+                            {
+                                "up_to_msg_id": 2,
+                                "hold_in_chat_sec": 10.0,
+                                "media_ingestion_speed": 2.0,
+                            },
+                        )
+                        assert not res_read.is_error
+                        await clock.advance_until(
+                            lambda: len(fake_client.read_contents_calls) == 1, max_time=5.0
+                        )
+                        assert fake_client.read_contents_calls == [[1]]
+
+                        # 4. Valid send_message, send_reaction, send_sticker with reading_pause_sec=0.0 & media_ingestion_speed=1.5 succeed.
+                        res_msg = await sess.call_tool(
+                            "send_message",
+                            {
+                                "bubbles": [{"text": "ok"}],
+                                "mark_read": False,
+                                "reading_pause_sec": 0.0,
+                                "media_ingestion_speed": 1.5,
+                            },
+                        )
+                        assert not res_msg.is_error
+                        res_rxn = await sess.call_tool(
+                            "send_reaction",
+                            {
+                                "msg_id": 2,
+                                "emoji": "🔥",
+                                "mark_read": False,
+                                "reading_pause_sec": 0.0,
+                                "media_ingestion_speed": 1.5,
+                            },
+                        )
+                        assert not res_rxn.is_error
+                        res_stk = await sess.call_tool(
+                            "send_sticker",
+                            {
+                                "sticker_id": "stk_v111",
+                                "mark_read": False,
+                                "reading_pause_sec": 0.0,
+                                "media_ingestion_speed": 1.5,
+                            },
+                        )
+                        assert not res_stk.is_error
+                        await clock.advance_until(
+                            lambda: len(fake_client.send_message_calls) == 1
+                            and len(fake_client.reaction_calls) == 1
+                            and len(fake_client.send_file_calls) == 1,
+                            max_time=10.0,
+                        )
+
+
+@pytest.mark.asyncio
+async def test_mcp_ro_get_pacing_history_v111_media_fields(tmp_path: Path) -> None:
+    """Verify /mcp/ro get_pacing_history emits privacy-safe media_type & media_duration_sec without raw media_meta."""
+    settings = _make_settings(tmp_path)
+    async with SqliteStore.from_settings(settings) as store:
+        await store.upsert_contact(101, display_name="Alice", now=1000)
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=1,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="voice",
+                    media_meta=MediaMetadata(duration_sec=42.0, file_name="private_note.ogg"),
+                    timestamp=1010,
+                    ingested_at=1010,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=2,
+                    sender_id=OWNER_ID,
+                    is_outgoing=True,
+                    origin="human",
+                    text="heard it!",
+                    timestamp=1020,
+                    ingested_at=1020,
+                ),
+            ]
+        )
+        app = create_asgi_app(settings, store)
+        wild_ro = mint_token(MCP_SECRET, "*", "ro")
+        async with app.router.lifespan_context(app):
+            async with _open_mcp_session(app, "/mcp/ro", wild_ro) as sess:
+                res = await sess.call_tool("get_pacing_history", {"chat_ids": [101]})
+                assert not res.is_error
+                raw = res.content[0].text
+                assert "private_note.ogg" not in raw
+                assert "heard it!" not in raw
+                msgs = res.structured_content["chats"][0]["messages"]
+                assert [(m["msg_id"], m["media_type"], m["media_duration_sec"]) for m in msgs] == [
+                    (1, "voice", 42.0),
+                    (2, None, None),
+                ]

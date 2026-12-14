@@ -2197,6 +2197,8 @@ async def test_pacing_history_privacy_origins_questions_and_bounds(tmp_path: Pat
                     "timestamp",
                     "char_len",
                     "ends_with_question",
+                    "media_type",
+                    "media_duration_sec",
                 }
 
         c101 = res.chats[0]
@@ -2213,6 +2215,8 @@ async def test_pacing_history_privacy_origins_questions_and_bounds(tmp_path: Pat
             0,
         ]
         assert [m.ends_with_question for m in c101.messages] == [True, False, True, False, False]
+        assert [m.media_type for m in c101.messages] == [None, None, None, None, "voice"]
+        assert [m.media_duration_sec for m in c101.messages] == [None, None, None, None, 12.0]
 
         # Non-outgoing unknown message is NOT reclassified to 'daemon' and mid-sentence '?' is False
         c103 = res.chats[1]
@@ -2310,6 +2314,123 @@ async def test_pacing_history_truncation_fairness_and_validation(tmp_path: Path)
         for kwargs in invalid_calls:
             with pytest.raises(ValueError):
                 await store.get_pacing_history(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_pacing_history_media_metadata_and_playable_media_range(tmp_path: Path) -> None:
+    """Verify v1.11 media_type/media_duration_sec privacy-safe normalization and list_playable_media_in_range."""
+    db_path = tmp_path / "pacing_media.db"
+    async with SqliteStore(db_path) as store:
+        await store.upsert_contact(101, display_name="Alice", now=1000)
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=1,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="voice",
+                    media_meta=MediaMetadata(
+                        duration_sec=14.5,
+                        file_name="secret_voice.ogg",
+                        mime_type="audio/ogg",
+                    ),
+                    timestamp=1010,
+                    ingested_at=1010,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=2,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="video_note",
+                    media_meta=MediaMetadata(duration_sec=9),
+                    timestamp=1020,
+                    ingested_at=1020,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=3,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="sticker",
+                    media_meta=MediaMetadata(
+                        sticker_id="secret_stk_id",
+                        sticker_emoji="🔥",
+                        sticker_set_name="secret_pack",
+                    ),
+                    timestamp=1030,
+                    ingested_at=1030,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=4,
+                    sender_id=9999,
+                    is_outgoing=True,
+                    origin="human",
+                    media_type="voice",
+                    media_meta=MediaMetadata(duration_sec=5.0),
+                    timestamp=1040,
+                    ingested_at=1040,
+                ),
+                MessageRecord(
+                    chat_id=101,
+                    msg_id=5,
+                    sender_id=101,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="voice",
+                    media_meta=MediaMetadata(duration_sec=7.0),
+                    timestamp=1050,
+                    ingested_at=1050,
+                ),
+            ]
+        )
+        await store.mark_messages_deleted([5], chat_id=101, deleted_at=1055)
+        # Inject malformed duration_sec directly in SQLite to verify defensive normalization.
+        await store.connection.execute(
+            """
+            INSERT INTO messages (
+                chat_id, msg_id, sender_id, is_outgoing, origin, text,
+                media_type, media_meta_json, timestamp, ingested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                101,
+                6,
+                101,
+                0,
+                "peer",
+                None,
+                "voice",
+                '{"duration_sec": -3.0}',
+                1060,
+                1060,
+            ),
+        )
+        await store.connection.commit()
+
+        res = await store.get_pacing_history(chat_ids=[101])
+        dumped_json = res.model_dump_json()
+        for forbidden in ("secret_voice.ogg", "audio/ogg", "secret_stk_id", "secret_pack"):
+            assert forbidden not in dumped_json
+
+        msgs = res.chats[0].messages
+        assert [(m.msg_id, m.media_type, m.media_duration_sec) for m in msgs] == [
+            (1, "voice", 14.5),
+            (2, "video_note", 9.0),
+            (3, "sticker", None),
+            (4, "voice", 5.0),
+            (6, "voice", None),
+        ]
+
+        # list_playable_media_in_range includes only non-deleted incoming voice/video_note in (after, up_to].
+        playable = await store.list_playable_media_in_range(101, after_msg_id=0, up_to_msg_id=6)
+        assert playable == [(1, 14.5), (2, 9.0), (6, 0.0)]
+        assert await store.list_playable_media_in_range(101, after_msg_id=2, up_to_msg_id=2) == []
 
 
 async def test_read_chat_active_outbound_job_priority_and_fifo_order() -> None:

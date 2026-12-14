@@ -408,6 +408,19 @@ NonNegativeFiniteFloat = Annotated[
 ]
 
 
+def _reject_bool_positive_float(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("value must be a finite positive number, not a boolean")
+    return value
+
+
+PositiveFiniteFloat = Annotated[
+    float,
+    Field(gt=0.0, allow_inf_nan=False),
+    BeforeValidator(_reject_bool_positive_float),
+]
+
+
 class ReadChatResponse(BaseModel):
     """Response payload for read_chat across /mcp, /mcp/ro, and /mcp/dialog (ADR 0003 §2, ADR 0006 §4, Cadence Protocol v1.6)."""
 
@@ -568,7 +581,7 @@ class StickerEmojiContextResponse(BaseModel):
 
 
 class PacingHistoryMessage(BaseModel):
-    """Privacy-safe message timing entry for get_pacing_history (Cadence Protocol v1.4 §5)."""
+    """Privacy-safe message timing entry for get_pacing_history (Cadence Protocol v1.4 / v1.11 §5)."""
 
     msg_id: int
     is_outgoing: bool
@@ -576,6 +589,8 @@ class PacingHistoryMessage(BaseModel):
     timestamp: int
     char_len: StrictInt = Field(ge=0)
     ends_with_question: bool
+    media_type: str | None = None
+    media_duration_sec: NonNegativeFiniteFloat | None = None
 
 
 class PacingHistoryChat(BaseModel):

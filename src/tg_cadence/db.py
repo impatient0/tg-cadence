@@ -88,6 +88,26 @@ _RETIRED_CONTACT_COLUMNS: frozenset[str] = frozenset(
     }
 )
 _KNOWN_ORIGINS: frozenset[str] = frozenset({"human", "daemon", "peer"})
+_PLAYABLE_MEDIA_TYPES: tuple[str, str] = ("voice", "video_note")
+
+
+def _parse_media_duration_sec(raw_meta_json: str | None) -> float | None:
+    """Safely extract non-negative finite duration_sec from stored media_meta_json (Cadence Protocol v1.11)."""
+    if not isinstance(raw_meta_json, str) or not raw_meta_json:
+        return None
+    try:
+        parsed = json.loads(raw_meta_json)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_duration = parsed.get("duration_sec")
+    if isinstance(raw_duration, bool) or not isinstance(raw_duration, (int, float)):
+        return None
+    numeric = float(raw_duration)
+    if not math.isfinite(numeric) or numeric < 0.0:
+        return None
+    return numeric
 
 _STYLE_MAX_LOOKBACK_DAYS = 365
 # Scan enough recent authentic owner messages so multi-week history stays visible on high-volume chats
@@ -1749,6 +1769,47 @@ class SqliteStore:
                 await conn.commit()
                 return await self._fetch_contact_row(conn, target_chat_id)
             return existing
+
+    async def list_playable_media_in_range(
+        self,
+        chat_id: int,
+        *,
+        after_msg_id: int,
+        up_to_msg_id: int,
+    ) -> list[tuple[int, float]]:
+        """Return chronological (msg_id, duration_sec) pairs for newly read peer voice/video_note messages (Cadence Protocol v1.11)."""
+        conn = self.connection
+        target_chat_id = self._require_allowed_chat_id(chat_id)
+        validated_after = _validate_int(after_msg_id, "after_msg_id")
+        validated_up_to = _validate_int(up_to_msg_id, "up_to_msg_id")
+        if validated_after < 0:
+            raise ValueError("after_msg_id must be >= 0")
+        if validated_up_to < 0:
+            raise ValueError("up_to_msg_id must be >= 0")
+        if validated_up_to <= validated_after:
+            return []
+
+        async with conn.execute(
+            """
+            SELECT msg_id, media_meta_json
+            FROM messages
+            WHERE chat_id = ?
+              AND is_outgoing = 0
+              AND deleted_at IS NULL
+              AND msg_id > ?
+              AND msg_id <= ?
+              AND media_type IN (?, ?)
+            ORDER BY msg_id ASC
+            """,
+            (target_chat_id, validated_after, validated_up_to, *_PLAYABLE_MEDIA_TYPES),
+        ) as cur:
+            rows = await cur.fetchall()
+
+        results: list[tuple[int, float]] = []
+        for row in rows:
+            duration = _parse_media_duration_sec(row["media_meta_json"])
+            results.append((int(row["msg_id"]), duration if duration is not None else 0.0))
+        return results
 
     async def record_human_activity(
         self,
@@ -4168,7 +4229,7 @@ class SqliteStore:
             if total_in_window > 0 and chat_budget > 0:
                 async with conn.execute(
                     f"""
-                    SELECT msg_id, is_outgoing, origin, text, timestamp
+                    SELECT msg_id, is_outgoing, origin, text, timestamp, media_type, media_meta_json
                     FROM messages
                     WHERE {plain_window_sql}
                     ORDER BY timestamp DESC, msg_id DESC
@@ -4206,6 +4267,18 @@ class SqliteStore:
                     char_len = 0
                     ends_with_question = False
 
+                raw_media_type = row["media_type"]
+                normalized_media_type = (
+                    raw_media_type.strip()
+                    if isinstance(raw_media_type, str) and raw_media_type.strip()
+                    else None
+                )
+                media_duration_sec = (
+                    _parse_media_duration_sec(row["media_meta_json"])
+                    if normalized_media_type is not None
+                    else None
+                )
+
                 messages.append(
                     PacingHistoryMessage(
                         msg_id=msg_id,
@@ -4214,6 +4287,8 @@ class SqliteStore:
                         timestamp=int(row["timestamp"]),
                         char_len=char_len,
                         ends_with_question=ends_with_question,
+                        media_type=normalized_media_type,
+                        media_duration_sec=media_duration_sec,
                     )
                 )
 

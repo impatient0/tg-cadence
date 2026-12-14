@@ -15,12 +15,17 @@ import pytest
 from telethon import errors
 from telethon.tl import types
 from telethon.tl.functions.account import UpdateStatusRequest
-from telethon.tl.functions.messages import SendReactionRequest, SetTypingRequest
+from telethon.tl.functions.messages import (
+    ReadMessageContentsRequest,
+    SendReactionRequest,
+    SetTypingRequest,
+)
 
 from _clock import VirtualClock as FakeClock
 from tg_cadence.config import Settings
 from tg_cadence.db import SqliteStore
 from tg_cadence.humanizer import (
+    DEFAULT_MEDIA_INGESTION_SPEED,
     HOLD_TYPING_POLL_SEC,
     INTER_BUBBLE_LONG_MAX_SEC,
     INTER_BUBBLE_LONG_MIN_SEC,
@@ -28,6 +33,10 @@ from tg_cadence.humanizer import (
     INTER_BUBBLE_SHORT_MIN_SEC,
     INTER_JOB_PAUSE_MAX_SEC,
     INTER_JOB_PAUSE_MIN_SEC,
+    LISTEN_COOLDOWN_JITTER_MAX_SEC,
+    LISTEN_COOLDOWN_JITTER_MIN_SEC,
+    LISTEN_TAP_PLAY_MAX_SEC,
+    LISTEN_TAP_PLAY_MIN_SEC,
     MAX_HOLD_IN_CHAT_SEC,
     OFFLINE_TEARDOWN_MAX_SEC,
     OFFLINE_TEARDOWN_MIN_SEC,
@@ -61,6 +70,7 @@ from tg_cadence.humanizer import (
 )
 from tg_cadence.models import (
     DaemonActivityWebhookPayload,
+    MediaMetadata,
     MessageReaction,
     MessageRecord,
     OutboundBubble,
@@ -113,6 +123,7 @@ class FakeTelethonClient:
     next_msg_id: int = 500
     status_calls: list[tuple[bool, float]] = field(default_factory=list)
     read_acks: list[tuple[int, int, float]] = field(default_factory=list)
+    read_contents_calls: list[tuple[list[int], float]] = field(default_factory=list)
     typing_events: list[tuple[str, int, float]] = field(default_factory=list)
     sent_messages: list[dict[str, Any]] = field(default_factory=list)
     sent_files: list[dict[str, Any]] = field(default_factory=list)
@@ -180,6 +191,9 @@ class FakeTelethonClient:
                 }
             )
             return True
+        if isinstance(request, ReadMessageContentsRequest):
+            self.read_contents_calls.append((list(request.id), self.clock.now_mono))
+            return SimpleNamespace(pts=1, pts_count=len(request.id))
         raise AssertionError(f"Unexpected TL request: {request!r}")
 
     async def send_read_acknowledge(self, chat_id: int, max_id: int = 0) -> bool:
@@ -3911,6 +3925,356 @@ async def test_v110_sticker_reaction_and_inter_job_motor_cadence() -> None:
         await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=5.0)
         # 0.6s typing only (no 0.8s inter-job beat after mark_as_read!).
         assert (client.sent_messages[1]["mono"] - t_seq_start) == pytest.approx(0.6, abs=0.1)
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_v111_reading_pause_sec_override_skip_fallback_and_pre_send_typing_cancel() -> None:
+    """Cadence Protocol v1.11: reading_pause_sec override, 0.0 skip, legacy fallback, and pre_send_typing non-double-counting."""
+    clock, client, store, adapter, humanizer = await _build_stack(
+        rng=ScriptedRandom(uniform_midpoint=True),
+        default_typing_patience=1.0,
+    )
+    events: list[DaemonActivityWebhookPayload] = []
+    humanizer.on_daemon_activity(events.append)
+    try:
+        now_ts = int(clock.wall_time())
+        await _seed_contact(store, clock, PEER_ID, read_inbox_max_id=0)
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_v111",
+                document_id=9111,
+                access_hash=-9111,
+                file_reference=b"ref-9111",
+                updated_at=now_ts,
+            )
+        )
+        await humanizer.start()
+
+        # Validation: rejects negative, NaN, inf, bool on send_message / send_reaction / send_sticker.
+        for bad_val in (-0.1, float("nan"), float("inf"), float("-inf"), True):
+            with pytest.raises(ValueError, match="reading_pause_sec"):
+                await humanizer.enqueue_send_message(
+                    PEER_ID, [{"text": "hi"}], reading_pause_sec=bad_val
+                )
+            with pytest.raises(ValueError, match="reading_pause_sec"):
+                await humanizer.enqueue_send_reaction(
+                    PEER_ID, 1, "👍", reading_pause_sec=bad_val
+                )
+            with pytest.raises(ValueError, match="reading_pause_sec"):
+                await humanizer.enqueue_send_sticker(
+                    PEER_ID, "tg_doc_v111", reading_pause_sec=bad_val
+                )
+
+        # 1. Explicit reading_pause_sec > 0 executes exact reading_pause even when unread_chars == 0.
+        events.clear()
+        t_start = clock.now_mono
+        r1 = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "ок"}], mark_read=False, reading_pause_sec=3.0
+        )
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "reading_pause"
+        )
+        await clock.advance_until(lambda: len(client.sent_messages) == 1, max_time=10.0)
+        assert (await store.get_outbound_job(r1.job_id)).status == "sent"  # type: ignore[union-attr]
+        assert any(e.motor_phase == "reading_pause" for e in events)
+        # 3.0s reading_pause + 0.6s min typing duration = 3.6s
+        assert (client.sent_messages[0]["mono"] - t_start) == pytest.approx(3.6, abs=0.05)
+
+        # 2. Explicit reading_pause_sec=0.0 skips reading_pause even when unread_chars > 0 (send_message, send_reaction, send_sticker).
+        await _emit_peer_message(adapter, clock, PEER_ID, 300, "x" * 120)
+        events.clear()
+        t_skip_msg = clock.now_mono
+        r2 = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "ок"}], mark_read=False, reading_pause_sec=0.0
+        )
+        await clock.advance_until(lambda: len(client.sent_messages) == 2, max_time=5.0)
+        assert (await store.get_outbound_job(r2.job_id)).status == "sent"  # type: ignore[union-attr]
+        assert all(e.motor_phase != "reading_pause" for e in events)
+        assert (client.sent_messages[1]["mono"] - t_skip_msg) == pytest.approx(0.6, abs=0.05)
+
+        events.clear()
+        t_skip_rxn = clock.now_mono
+        r3 = await humanizer.enqueue_send_reaction(
+            PEER_ID, 300, "🔥", mark_read=False, reading_pause_sec=0.0
+        )
+        await clock.advance_until(lambda: len(client.reaction_calls) == 1, max_time=5.0)
+        assert (await store.get_outbound_job(r3.job_id)).status == "completed"  # type: ignore[union-attr]
+        assert all(e.motor_phase != "reading_pause" for e in events)
+        expected_tap = (REACTION_PAUSE_MIN_SEC + REACTION_PAUSE_MAX_SEC) / 2.0
+        assert (client.reaction_calls[0]["mono"] - t_skip_rxn) == pytest.approx(expected_tap, abs=0.05)
+
+        events.clear()
+        t_skip_stk = clock.now_mono
+        r4 = await humanizer.enqueue_send_sticker(
+            PEER_ID, "tg_doc_v111", mark_read=False, reading_pause_sec=0.0
+        )
+        await clock.advance_until(lambda: len(client.sent_files) == 1, max_time=5.0)
+        assert (await store.get_outbound_job(r4.job_id)).status == "sent"  # type: ignore[union-attr]
+        assert all(e.motor_phase != "reading_pause" for e in events)
+        expected_choose = (STICKER_CHOOSE_MIN_SEC + STICKER_CHOOSE_MAX_SEC) / 2.0
+        assert (client.sent_files[0]["mono"] - t_skip_stk) == pytest.approx(expected_choose, abs=0.05)
+
+        # 3. Legacy fallback when reading_pause_sec is omitted (None) still uses compute_reading_pause.
+        events.clear()
+        t_fallback = clock.now_mono
+        r5 = await humanizer.enqueue_send_reaction(PEER_ID, 300, "👍", mark_read=True)
+        await clock.advance_until(lambda: len(client.reaction_calls) == 2, max_time=15.0)
+        assert (await store.get_outbound_job(r5.job_id)).status == "completed"  # type: ignore[union-attr]
+        assert any(e.motor_phase == "reading_pause" for e in events)
+        expected_fallback = compute_reading_pause(120, ScriptedRandom(uniform_midpoint=True))
+        assert (client.reaction_calls[1]["mono"] - t_fallback) == pytest.approx(
+            expected_fallback + expected_tap, abs=0.05
+        )
+
+        # 4. Pending pre_send_typing delay from mark_as_read is cancelled when send_message(..., reading_pause_sec=...) starts (no double-counting).
+        await _emit_peer_message(adapter, clock, PEER_ID, 301, "long incoming")
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 301, hold_in_chat_sec=15.0, start_typing=True, typing_delay_sec=4.0
+        )
+        await clock.advance_until(
+            lambda: humanizer.get_daemon_chat_telemetry(PEER_ID).motor_phase == "pre_typing_delay"
+        )
+        client.typing_events.clear()
+        await clock.advance(0.5)
+        t_msg_start = clock.now_mono
+        r_nodup = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "ок"}], mark_read=False, reading_pause_sec=2.0
+        )
+        await clock.advance_until(lambda: len(client.sent_messages) == 3, max_time=10.0)
+        assert (await store.get_outbound_job(r_nodup.job_id)).status == "sent"  # type: ignore[union-attr]
+        # Total time from enqueue is exactly 2.0s reading_pause + 0.6s typing = 2.6s (not 3.5s + 2.6s!).
+        assert (client.sent_messages[2]["mono"] - t_msg_start) == pytest.approx(2.6, abs=0.05)
+        # pre_send_typing was still in delay (not typing yet), so no spurious cancel before typing started.
+        assert [ev[0] for ev in client.typing_events] == ["typing"]
+
+        # 5. If pre_send_typing WAS already active and reading_pause_sec > 0 runs, cancel is emitted so typing stops during reading_pause.
+        await _emit_peer_message(adapter, clock, PEER_ID, 302, "another msg")
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 302, hold_in_chat_sec=15.0, start_typing=True, typing_delay_sec=0.1
+        )
+        await clock.advance_until(
+            lambda: any(ev[0] == "typing" for ev in client.typing_events[1:]), max_time=5.0
+        )
+        client.typing_events.clear()
+        r_cancel_pre = await humanizer.enqueue_send_message(
+            PEER_ID, [{"text": "ок"}], mark_read=False, reading_pause_sec=1.5
+        )
+        await clock.advance_until(lambda: len(client.sent_messages) == 4, max_time=10.0)
+        assert (await store.get_outbound_job(r_cancel_pre.job_id)).status == "sent"  # type: ignore[union-attr]
+        assert [ev[0] for ev in client.typing_events] == ["cancel", "typing"]
+    finally:
+        await humanizer.close()
+        await adapter.close()
+        await store.close()
+
+
+async def test_v111_async_listen_receipts_and_media_ingestion_speed() -> None:
+    """Cadence Protocol v1.11: media_ingestion_speed validation, tap-play jitter, sequential cooldown, reactive ack memory, and safety cancellations."""
+    clock, client, store, adapter, humanizer = await _build_stack(
+        rng=ScriptedRandom(uniform_midpoint=True),
+        default_typing_patience=1.0,
+    )
+    try:
+        now_ts = int(clock.wall_time())
+        await _seed_contact(store, clock, PEER_ID, read_inbox_max_id=0)
+        await store.upsert_sticker(
+            StickerRecord(
+                sticker_id="tg_doc_v111_media",
+                document_id=9112,
+                access_hash=-9112,
+                file_reference=b"ref-9112",
+                updated_at=now_ts,
+            )
+        )
+        await humanizer.start()
+
+        # 1. Validation: media_ingestion_speed rejects 0, negative, NaN, Inf, bool across tools.
+        for bad_speed in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+            with pytest.raises(ValueError, match="media_ingestion_speed"):
+                await humanizer.enqueue_mark_as_read(
+                    PEER_ID, 1, media_ingestion_speed=bad_speed
+                )
+            with pytest.raises(ValueError, match="media_ingestion_speed"):
+                await humanizer.enqueue_send_message(
+                    PEER_ID, [{"text": "hi"}], media_ingestion_speed=bad_speed
+                )
+            with pytest.raises(ValueError, match="media_ingestion_speed"):
+                await humanizer.enqueue_send_reaction(
+                    PEER_ID, 1, "👍", media_ingestion_speed=bad_speed
+                )
+            with pytest.raises(ValueError, match="media_ingestion_speed"):
+                await humanizer.enqueue_send_sticker(
+                    PEER_ID, "tg_doc_v111_media", media_ingestion_speed=bad_speed
+                )
+
+        # Seed two playable peer messages (voice + video_note) and one non-playable photo.
+        await store.upsert_messages(
+            [
+                MessageRecord(
+                    chat_id=PEER_ID,
+                    msg_id=10,
+                    sender_id=PEER_ID,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="voice",
+                    media_meta=MediaMetadata(duration_sec=4.0),
+                    timestamp=now_ts,
+                    ingested_at=now_ts,
+                ),
+                MessageRecord(
+                    chat_id=PEER_ID,
+                    msg_id=11,
+                    sender_id=PEER_ID,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="photo",
+                    timestamp=now_ts + 1,
+                    ingested_at=now_ts + 1,
+                ),
+                MessageRecord(
+                    chat_id=PEER_ID,
+                    msg_id=12,
+                    sender_id=PEER_ID,
+                    is_outgoing=False,
+                    origin="peer",
+                    media_type="video_note",
+                    media_meta=MediaMetadata(duration_sec=6.0),
+                    timestamp=now_ts + 2,
+                    ingested_at=now_ts + 2,
+                ),
+            ]
+        )
+
+        # 2. mark_as_read with media_ingestion_speed=2.0 and long hold executes sequential ReadMessageContentsRequest.
+        tap_mid = (LISTEN_TAP_PLAY_MIN_SEC + LISTEN_TAP_PLAY_MAX_SEC) / 2.0  # 1.0s
+        jitter_mid = (LISTEN_COOLDOWN_JITTER_MIN_SEC + LISTEN_COOLDOWN_JITTER_MAX_SEC) / 2.0  # 0.4s
+        t0 = clock.now_mono
+        await humanizer.enqueue_mark_as_read(
+            PEER_ID, 12, hold_in_chat_sec=20.0, media_ingestion_speed=2.0
+        )
+        await clock.advance_until(lambda: len(client.read_contents_calls) == 1, max_time=5.0)
+        assert client.read_contents_calls[0][0] == [10]
+        assert (client.read_contents_calls[0][1] - t0) == pytest.approx(tap_mid / 2.0, abs=0.05)
+
+        # Next queued item (msg 12) waits duration(4.0)/2.0 + 0.4 = 2.4s before ReadMessageContentsRequest([12]).
+        await clock.advance(2.0)
+        assert len(client.read_contents_calls) == 1
+        await clock.advance_until(lambda: len(client.read_contents_calls) == 2, max_time=5.0)
+        assert client.read_contents_calls[1][0] == [12]
+        assert (client.read_contents_calls[1][1] - client.read_contents_calls[0][1]) == pytest.approx(
+            (4.0 / 2.0) + jitter_mid, abs=0.05
+        )
+
+        # 3. Reactive live-viewport ack during the same in_chat hold remembers media_ingestion_speed=2.0!
+        # Wait for msg 12's 6.0/2.0 + 0.4 = 3.4s cooldown to complete cleanly first.
+        await clock.advance(4.0)
+        reactive_voice = MessageRecord(
+            chat_id=PEER_ID,
+            msg_id=13,
+            sender_id=PEER_ID,
+            is_outgoing=False,
+            origin="peer",
+            media_type="voice",
+            media_meta=MediaMetadata(duration_sec=2.0),
+            timestamp=now_ts + 10,
+            ingested_at=now_ts + 10,
+        )
+        await store.upsert_message(reactive_voice)
+        t_reactive = clock.now_mono
+        await humanizer.on_peer_message(PEER_ID, reactive_voice)
+        await clock.advance_until(lambda: len(client.read_contents_calls) == 3, max_time=5.0)
+        assert client.read_contents_calls[2][0] == [13]
+        reactive_ack_mid = (REACTIVE_READ_ACK_MIN_SEC + REACTIVE_READ_ACK_MAX_SEC) / 2.0
+        assert (client.read_contents_calls[2][1] - t_reactive) == pytest.approx(
+            reactive_ack_mid + (tap_mid / 2.0), abs=0.05
+        )
+
+        # 4. Mandatory cancellation on leave_chat (and verify speed resets to default 1.25 next session).
+        await clock.advance(2.0)
+        voice_leave = MessageRecord(
+            chat_id=PEER_ID,
+            msg_id=14,
+            sender_id=PEER_ID,
+            is_outgoing=False,
+            origin="peer",
+            media_type="voice",
+            media_meta=MediaMetadata(duration_sec=5.0),
+            timestamp=now_ts + 15,
+            ingested_at=now_ts + 15,
+        )
+        await store.upsert_message(voice_leave)
+        await humanizer.on_peer_message(PEER_ID, voice_leave)
+        # Let reactive ack fire (0.2s), enqueueing listen receipt [14], then close immediately via leave_chat before tap_jitter completes!
+        await clock.advance(0.25)
+        assert any(cid == PEER_ID and mid == 14 for cid, mid, _ in client.read_acks)
+        assert len(client.read_contents_calls) == 3
+        await humanizer.leave_chat(PEER_ID, after_sec=0.0)
+        await clock.advance(5.0)
+        assert len(client.read_contents_calls) == 3
+        assert humanizer._chats[PEER_ID].media_ingestion_speed == DEFAULT_MEDIA_INGESTION_SPEED
+
+        # 5. Mandatory cancellation on viewport hold expiry (omitted speed defaults to 1.25).
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=PEER_ID,
+                msg_id=15,
+                sender_id=PEER_ID,
+                is_outgoing=False,
+                origin="peer",
+                media_type="voice",
+                media_meta=MediaMetadata(duration_sec=3.0),
+                timestamp=now_ts + 20,
+                ingested_at=now_ts + 20,
+            )
+        )
+        # Hold is 0.4s, while tap_jitter at default speed 1.25 is 1.0/1.25 = 0.8s -> hold expires first!
+        await humanizer.enqueue_mark_as_read(PEER_ID, 15, hold_in_chat_sec=0.4)
+        await clock.advance(2.0)
+        assert humanizer._chats[PEER_ID].in_chat is False
+        assert len(client.read_contents_calls) == 3
+
+        # 6. Mandatory cancellation on human_takeover.
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=PEER_ID,
+                msg_id=16,
+                sender_id=PEER_ID,
+                is_outgoing=False,
+                origin="peer",
+                media_type="voice",
+                media_meta=MediaMetadata(duration_sec=4.0),
+                timestamp=now_ts + 25,
+                ingested_at=now_ts + 25,
+            )
+        )
+        await humanizer.enqueue_mark_as_read(PEER_ID, 16, hold_in_chat_sec=10.0)
+        await clock.advance(0.2)
+        await humanizer.on_human_takeover(PEER_ID, "outgoing_message")
+        await clock.advance(5.0)
+        assert len(client.read_contents_calls) == 3
+
+        # 7. Mandatory cancellation on cancel_outbound_jobs (pause_autonomy).
+        await store.upsert_message(
+            MessageRecord(
+                chat_id=PEER_ID,
+                msg_id=17,
+                sender_id=PEER_ID,
+                is_outgoing=False,
+                origin="peer",
+                media_type="video_note",
+                media_meta=MediaMetadata(duration_sec=4.0),
+                timestamp=now_ts + 30,
+                ingested_at=now_ts + 30,
+            )
+        )
+        await humanizer.enqueue_mark_as_read(PEER_ID, 17, hold_in_chat_sec=10.0)
+        await clock.advance(0.2)
+        await humanizer.cancel_outbound_jobs(PEER_ID, reason="pause_autonomy")
+        await clock.advance(5.0)
+        assert len(client.read_contents_calls) == 3
     finally:
         await humanizer.close()
         await adapter.close()
